@@ -1,0 +1,96 @@
+apiVersion: v1alpha1
+kind: Role
+metadata:
+  name: role-template-goodnight-anonymous
+  labels:
+    halo.run/hidden: "true"
+    halo.run/role-template: "true"
+    rbac.authorization.halo.run/aggregate-to-anonymous: "true"
+  annotations:
+    rbac.authorization.halo.run/module: "晚安计划"
+    rbac.authorization.halo.run/display-name: "晚安计划公开访问"
+rules:
+  # GET /plugins/PluginGoodnight/config -> resource=plugins/config, verb=get
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/config" ]
+    resourceNames: [ "PluginGoodnight" ]
+    verbs: [ "get" ]
+  # POST /plugins/PluginGoodnight/send-code -> resource=plugins/send-code, verb=create
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/send-code" ]
+    resourceNames: [ "PluginGoodnight" ]
+    verbs: [ "create" ]
+  # POST /plugins/PluginGoodnight/signups -> resource=plugins/signups, verb=create
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/signups" ]
+    resourceNames: [ "PluginGoodnight" ]
+    verbs: [ "create" ]
+  # 发信台：网页 + 登录 + 业务接口（业务接口内部用授权码会话 token 二次校验）
+  # PUT 请求在 Halo 里按「父资源 plugins/console + 末段作为对象名」鉴权，
+  # 所以 update 必须挂在 plugins/console 上，否则 /console/content、/console/schedule 的保存会 403。
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/console", "plugins/console/login" ]
+    resourceNames: [ "PluginGoodnight" ]
+    verbs: [ "get", "create", "update" ]
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/console/signups", "plugins/console/stats", "plugins/console/content", "plugins/console/schedule" ]
+    resourceNames: [ "PluginGoodnight" ]
+    verbs: [ "get", "update" ]
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/console/send" ]
+    resourceNames: [ "PluginGoodnight" ]
+    verbs: [ "create" ]
+---
+apiVersion: v1alpha1
+kind: Role
+metadata:
+  name: role-template-goodnight-view
+  labels:
+    halo.run/role-template: "true"
+  annotations:
+    rbac.authorization.halo.run/module: "晚安计划"
+    rbac.authorization.halo.run/display-name: "晚安计划查看"
+    rbac.authorization.halo.run/ui-permissions: |
+      ["plugin:goodnight:view"]
+rules:
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "signups", "goodnightschedules" ]
+    verbs: [ "get", "list" ]
+  # 导出报名的动作端点：GET /signups/-/export.csv
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "signups/-/export.csv" ]
+    verbs: [ "get" ]
+  # 配置读取：GET /settings、GET /settings/text-labels
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "settings", "settings/text-labels" ]
+    verbs: [ "get" ]
+  # 内容交换：GET /signups/-/swap
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "signups/-/swap" ]
+    verbs: [ "get" ]
+---
+apiVersion: v1alpha1
+kind: Role
+metadata:
+  name: role-template-goodnight-manage
+  labels:
+    halo.run/role-template: "true"
+  annotations:
+    rbac.authorization.halo.run/module: "晚安计划"
+    rbac.authorization.halo.run/display-name: "晚安计划管理"
+    rbac.authorization.halo.run/ui-permissions: |
+      ["plugin:goodnight:manage"]
+    rbac.authorization.halo.run/dependencies: |
+      ["role-template-goodnight-view"]
+rules:
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "signups", "goodnightschedules" ]
+    verbs: [ "update", "delete", "deletecollection" ]
+  # 立即发送 / 测试邮件动作端点
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "signups/-/send-now", "mail/test" ]
+    verbs: [ "create" ]
+  # 配置保存：PUT /settings
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "settings" ]
+    verbs: [ "update" ]

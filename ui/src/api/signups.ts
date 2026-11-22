@@ -1,0 +1,192 @@
+import { axiosInstance } from "@halo-dev/api-client";
+import type {
+  SignupList,
+  GoodnightSchedule,
+  ScheduleSpec,
+  GoodnightSettings,
+} from "@/types/signup";
+
+const SIGNUPS_URL = "/apis/goodnight.plugin.halo.run/v1alpha1/signups";
+const SCHEDULE_URL =
+  "/apis/goodnight.plugin.halo.run/v1alpha1/goodnightschedules/goodnight-mail-schedule";
+const ADMIN_URL = "/apis/goodnight.plugin.halo.run/v1alpha1";
+
+export interface PublicConfig {
+  signupOpen: boolean;
+  /** 报名起止时间与当前窗口错误提示（由后端按北京时间计算） */
+  signupStartAt: string;
+  signupEndAt: string;
+  signupWindowMessage: string;
+  /** 报名状态：open / notStarted / ended / closed */
+  signupState: string;
+  allowedSchools: string[];
+  notAllowedMessage: string;
+  totalQuota: number;
+  totalUsed: number;
+  perSchoolQuota: number;
+  perSchoolUsed: Record<string, number>;
+  texts: Record<string, string>;
+  quotaMode: "total" | "perSchool";
+  schoolQuotas: Record<string, number>;
+  quotaFullMessage: string;
+  schoolQuotaFullMessage: string;
+}
+
+/** 所有成员校墙（用于后台白名单勾选） */
+export interface MemberItem {
+  name: string;
+  spec: {
+    displayName?: string;
+    school?: string;
+    avatar?: string;
+  };
+}
+
+export async function listMembers(): Promise<MemberItem[]> {
+  try {
+    const { data } = await axiosInstance.get(
+      "/apis/api.plugin.halo.run/v1alpha1/plugins/PluginMembers/members",
+      { params: { size: 100 } }
+    );
+    return (data?.items || []) as MemberItem[];
+  } catch {
+    return [];
+  }
+}
+
+/** 读取插件全部设置 */
+export async function getSettings(): Promise<GoodnightSettings> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/settings`);
+  return data as GoodnightSettings;
+}
+
+/** 保存插件全部设置 */
+export async function saveSettings(settings: GoodnightSettings): Promise<void> {
+  await axiosInstance.put(`${ADMIN_URL}/settings`, settings, {
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+/** 前台文案项的中文说明 */
+export async function getTextLabels(): Promise<Record<string, string>> {
+  try {
+    const { data } = await axiosInstance.get(`${ADMIN_URL}/settings/text-labels`);
+    return data as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+/** 读取公开配置（含名额使用情况），后台进度卡片与前台报名页共用。 */
+export async function getPublicConfig(): Promise<PublicConfig | undefined> {
+  try {
+    const { data } = await axiosInstance.get(
+      "/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/config"
+    );
+    return data as PublicConfig;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function listSignups(page: number, size: number): Promise<SignupList> {
+  const { data } = await axiosInstance.get(SIGNUPS_URL, {
+    params: { page: page - 1, size }, // Halo 分页从 0 开始
+  });
+  return data as SignupList;
+}
+
+export async function deleteSignup(name: string): Promise<void> {
+  await axiosInstance.delete(`${SIGNUPS_URL}/${name}`);
+}
+
+/** 下载导出 CSV（带 BOM），用 blob 触发浏览器下载。 */
+export async function exportCsv(): Promise<void> {
+  const { data } = await axiosInstance.get(`${SIGNUPS_URL}/-/export.csv`, {
+    responseType: "blob",
+  });
+  const blob = new Blob([data], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  const now = new Date();
+  const p = (n: number) => String(n).padStart(2, "0");
+  a.download = `goodnight-signups-${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export async function sendNow(subject?: string, body?: string): Promise<{
+  sent: number;
+  failed: number;
+  total: number;
+}> {
+  const { data } = await axiosInstance.post(
+    `${SIGNUPS_URL}/-/send-now`,
+    { subject: subject || null, body: body || null },
+    { headers: { "Content-Type": "application/json" } }
+  );
+  return data;
+}
+
+/** 内容交换：随机打乱报名内容后返回配对结果（不落库） */
+export interface SwapPair {
+  to: string;
+  school: string;
+  email: string;
+  wish: string;
+  /** 这条晚安来自哪条报名（改动写回该报名） */
+  name: string;
+  from: string;
+}
+
+export async function getSwapPairs(): Promise<SwapPair[]> {
+  const { data } = await axiosInstance.get(`${SIGNUPS_URL}/-/swap`);
+  return (data || []) as SwapPair[];
+}
+
+/** 修改某条报名的晚安内容（先取回完整对象再整体写回，避免丢字段）。 */
+export async function updateSignupWish(name: string, wish: string): Promise<void> {
+  const { data } = await axiosInstance.get(`${SIGNUPS_URL}/${name}`);
+  await axiosInstance.put(
+    `${SIGNUPS_URL}/${name}`,
+    { ...data, spec: { ...(data?.spec || {}), wish } },
+    { headers: { "Content-Type": "application/json" } }
+  );
+}
+
+export async function testMail(email: string, school?: string): Promise<boolean> {
+  const { data } = await axiosInstance.post(
+    `${ADMIN_URL}/mail/test`,
+    { email, school: school || null },
+    { headers: { "Content-Type": "application/json" } }
+  );
+  return data?.ok === true;
+}
+
+export async function getSchedule(): Promise<GoodnightSchedule | undefined> {
+  try {
+    const { data } = await axiosInstance.get(SCHEDULE_URL);
+    return data as GoodnightSchedule;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function updateSchedule(spec: ScheduleSpec, resourceVersion?: string): Promise<void> {
+  await axiosInstance.put(
+    SCHEDULE_URL,
+    {
+      apiVersion: "goodnight.plugin.halo.run/v1alpha1",
+      kind: "GoodnightSchedule",
+      metadata: {
+        name: "goodnight-mail-schedule",
+        ...(resourceVersion ? { resourceVersion } : {}),
+      },
+      spec,
+    },
+    { headers: { "Content-Type": "application/json" } }
+  );
+}

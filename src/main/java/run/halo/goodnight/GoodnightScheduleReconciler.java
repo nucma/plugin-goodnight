@@ -1,0 +1,193 @@
+package run.halo.goodnight;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.Objects;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.scheduling.support.CronExpression;
+import org.springframework.stereotype.Component;
+import run.halo.app.extension.ExtensionClient;
+import run.halo.app.extension.ExtensionUtil;
+import run.halo.app.extension.controller.Controller;
+import run.halo.app.extension.controller.ControllerBuilder;
+import run.halo.app.extension.controller.Reconciler;
+
+/**
+ * 定时发信控制器：按 GoodnightSchedule.spec.cron 计算下次执行时间，
+ * 到点调用 {@link GoodnightSendExecutor} 批量发信，并把执行结果写回 status。
+ *
+ * <p>采用 Halo Reconciler 的 requeueAt 机制（与成员插件的 CronMemberSubmitReconciler 一致），
+ * 不使用 Spring @Scheduled——插件 reload 时控制器会重新拉起，cron 改动即时生效。</p>
+ */
+@Slf4j
+@Component
+public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Request> {
+
+    /** 单例任务资源名，后台固定编辑这一条。 */
+    public static final String SCHEDULE_NAME = "goodnight-mail-schedule";
+    static final ZoneId ZONE_ID = ZoneId.of("Asia/Shanghai");
+
+    private final ExtensionClient client;
+    private final GoodnightSendExecutor executor;
+
+    public GoodnightScheduleReconciler(ExtensionClient client, GoodnightSendExecutor executor) {
+        this.client = client;
+        this.executor = executor;
+    }
+
+    @Override
+    public Result reconcile(Request request) {
+        return client.fetch(GoodnightSchedule.class, request.name())
+            .map(this::reconcileTask)
+            .orElseGet(Result::doNotRetry);
+    }
+
+    private Result reconcileTask(GoodnightSchedule task) {
+        if (ExtensionUtil.isDeleted(task)) {
+            return Result.doNotRetry();
+        }
+        var spec = task.getSpec();
+        if (spec == null) {
+            return Result.doNotRetry();
+        }
+        var status = task.getStatus();
+        if (status == null) {
+            status = new GoodnightSchedule.Status();
+            task.setStatus(status);
+        }
+
+        if (!spec.isEnabled()) {
+            if (status.getNextRunAt() != null || !"定时发信已停用".equals(status.getMessage())) {
+                status.setNextRunAt(null);
+                status.setMessage("定时发信已停用");
+                client.update(task);
+            }
+            return Result.doNotRetry();
+        }
+
+        var now = Instant.now();
+
+        // sendAt 模式：一次性定点发送，优先于 cron；发完自动停用（用 lastRunAt + 发送时间标识防重复）。
+        // 必须先于 cron 校验：前端用 sendAt 模式时会把 cron 清空，若先校验 cron 会被误判为表达式无效。
+        var sendAt = spec.getSendAt();
+        if (sendAt != null && !sendAt.isBlank()) {
+            return reconcileOnce(task, spec, status, sendAt.trim(), now);
+        }
+
+        String cron = spec.getCron();
+        if (cron == null || !CronExpression.isValidExpression(cron)) {
+            if (!"定时表达式无效".equals(status.getMessage())) {
+                status.setNextRunAt(null);
+                status.setMessage("定时表达式无效");
+                client.update(task);
+            }
+            return Result.doNotRetry();
+        }
+
+        var reference = status.getLastRunAt() == null
+            ? task.getMetadata().getCreationTimestamp() : Instant.parse(status.getLastRunAt());
+        if (reference == null) {
+            reference = now;
+        }
+
+        var expression = CronExpression.parse(cron);
+        var dueAt = expression.next(reference.atZone(ZONE_ID));
+        if (dueAt == null) {
+            return Result.doNotRetry();
+        }
+        if (dueAt.toInstant().isAfter(now)) {
+            var nextIso = dueAt.toInstant().toString();
+            if (!Objects.equals(status.getNextRunAt(), nextIso)) {
+                status.setNextRunAt(nextIso);
+                status.setMessage("等待下次执行");
+                client.update(task);
+            }
+            return requeueAt(now, dueAt.toInstant());
+        }
+
+        // 到点：批量发信（阻塞等待结果），再写回状态。
+        var result = executor.sendToAll(spec.getMailSubject(), spec.getMailBody()).block();
+        var next = expression.next(now.atZone(ZONE_ID));
+        var nextIso = next == null ? null : next.toInstant().toString();
+        status.setLastRunAt(now.toString());
+        status.setNextRunAt(nextIso);
+        status.setLastSentCount(result == null ? 0 : result.sent());
+        status.setLastFailedCount(result == null ? 0 : result.failed());
+        status.setMessage("上次发送成功 " + (result == null ? 0 : result.sent())
+            + " 封，失败 " + (result == null ? 0 : result.failed()) + " 封");
+        client.update(task);
+        log.info("晚安计划定时发信完成：{}", status.getMessage());
+        return nextIso == null ? Result.doNotRetry()
+            : requeueAt(now, Instant.parse(nextIso));
+    }
+
+    /** 一次性定点发信：解析 sendAt，到点发送一次后自动停用，避免重复发。 */
+    private Result reconcileOnce(GoodnightSchedule task, GoodnightSchedule.Spec spec,
+                                 GoodnightSchedule.Status status, String sendAt, Instant now) {
+        Instant due;
+        try {
+            var local = LocalDateTime.parse(sendAt, DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+            due = local.atZone(ZONE_ID).toInstant();
+        } catch (DateTimeParseException e) {
+            if (!"发送时间格式无效".equals(status.getMessage())) {
+                status.setNextRunAt(null);
+                status.setMessage("发送时间格式无效，应为 yyyy-MM-ddTHH:mm");
+                client.update(task);
+            }
+            return Result.doNotRetry();
+        }
+
+        // 已执行过（lastRunAt 晚于计划时间）则不再重复发送
+        var lastRun = status.getLastRunAt() == null ? null : Instant.parse(status.getLastRunAt());
+        if (lastRun != null && !lastRun.isBefore(due)) {
+            if (!"本次定时发信已完成".equals(status.getMessage())) {
+                status.setNextRunAt(null);
+                status.setMessage("本次定时发信已完成");
+                client.update(task);
+            }
+            return Result.doNotRetry();
+        }
+
+        if (due.isAfter(now)) {
+            var dueIso = due.toString();
+            if (!Objects.equals(status.getNextRunAt(), dueIso)) {
+                status.setNextRunAt(dueIso);
+                status.setMessage("等待指定时间发送");
+                client.update(task);
+            }
+            return requeueAt(now, due);
+        }
+
+        // 到点：批量发信 → 写回状态 → 自动停用
+        var result = executor.sendToAll(spec.getMailSubject(), spec.getMailBody()).block();
+        var sent = result == null ? 0 : result.sent();
+        var failed = result == null ? 0 : result.failed();
+        status.setLastRunAt(now.toString());
+        status.setNextRunAt(null);
+        status.setLastSentCount(sent);
+        status.setLastFailedCount(failed);
+        status.setMessage("定时发送成功 " + sent + " 封，失败 " + failed + " 封（已自动停用）");
+        spec.setEnabled(false);
+        client.update(task);
+        log.info("晚安计划定点发信完成：{}", status.getMessage());
+        return Result.doNotRetry();
+    }
+
+    private static Result requeueAt(Instant now, Instant next) {
+        var delay = Duration.between(now, next);
+        if (delay.isNegative() || delay.isZero()) {
+            delay = Duration.ofSeconds(1);
+        }
+        return new Result(true, delay);
+    }
+
+    @Override
+    public Controller setupWith(ControllerBuilder builder) {
+        return builder.extension(new GoodnightSchedule()).workerCount(1).build();
+    }
+}

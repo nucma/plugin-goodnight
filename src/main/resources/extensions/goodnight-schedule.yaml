@@ -1,0 +1,9 @@
+apiVersion: goodnight.plugin.halo.run/v1alpha1
+kind: GoodnightSchedule
+metadata:
+  name: goodnight-mail-schedule
+spec:
+  enabled: false
+  cron: "0 0 21 * * *"
+  mailSubject: "今晚，也祝你晚安 · 全国高校自媒体联盟"
+  mailBody: ""

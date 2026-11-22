@@ -1,0 +1,47 @@
+apiVersion: notification.halo.run/v1alpha1
+kind: NotificationTemplate
+metadata:
+  name: template-goodnight-verify-code
+spec:
+  reasonSelector:
+    reasonType: goodnight-verify-code
+    language: default
+  template:
+    title: "晚安计划 · 邮箱验证码 [(${code})]"
+    rawBody: |
+      你的晚安计划报名验证码是：[(${code})]
+      验证码 10 分钟内有效，请勿转发给他人。
+      若非本人操作，请忽略此邮件。
+    htmlBody: |
+      <div style="max-width:600px;margin:0 auto;padding:32px 24px;color:#2b2340;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;line-height:1.8;background:linear-gradient(180deg,#2b2a5e,#6b4a7a);border-radius:14px;">
+        <div style="background:rgba(255,255,255,.96);border-radius:10px;padding:28px;">
+          <div style="font-size:13px;color:#8a7fa8;">全国高校自媒体联盟 · 晚安计划</div>
+          <h2 style="margin:8px 0 18px;font-size:20px;color:#4a3a6a;">邮箱验证码</h2>
+          <p style="margin:0 0 16px;font-size:15px;">你的报名验证码是：</p>
+          <div style="display:inline-block;padding:12px 22px;background:#f5eef8;border-radius:8px;font-size:28px;letter-spacing:6px;font-weight:700;color:#d13e43;">[(${code})]</div>
+          <p style="margin:18px 0 0;font-size:13px;color:#8a7fa8;">验证码 10 分钟内有效，请勿转发给他人。若非本人操作，请忽略此邮件。</p>
+        </div>
+      </div>
+---
+apiVersion: notification.halo.run/v1alpha1
+kind: NotificationTemplate
+metadata:
+  name: template-goodnight-mail
+spec:
+  reasonSelector:
+    reasonType: goodnight-mail
+    language: default
+  template:
+    title: "[(${mailSubject})]"
+    rawBody: |
+      [(${mailBody})]
+
+      —— 全国高校自媒体联盟（NUCMA）
+    htmlBody: |
+      <div style="max-width:640px;margin:0 auto;padding:8px;background:linear-gradient(180deg,#2b2a5e 0%,#6b4a7a 55%,#c8786a 100%);border-radius:14px;">
+        <div style="background:rgba(255,255,255,.97);border-radius:10px;padding:32px 28px;">
+          <div style="font-size:12px;letter-spacing:2px;color:#a99bbd;">NUCMA · 晚安计划</div>
+          <div style="margin:18px 0;padding-top:18px;border-top:1px solid #eee;white-space:pre-wrap;font-size:15px;line-height:1.9;color:#3b3450;" th:text="${mailBody}"></div>
+          <div style="margin-top:24px;font-size:13px;color:#9a8fae;text-align:right;">—— 全国高校自媒体联盟</div>
+        </div>
+      </div>

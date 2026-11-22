@@ -1,0 +1,40 @@
+apiVersion: notification.halo.run/v1alpha1
+kind: ReasonType
+metadata:
+  name: goodnight-verify-code
+spec:
+  displayName: "晚安计划验证码"
+  description: "游客报名晚安计划时，向其邮箱发送 6 位验证码"
+  properties:
+    - name: receiptEmail
+      type: string
+      description: "收件邮箱（订阅表达式按它匹配）"
+    - name: code
+      type: string
+      description: "6 位验证码"
+    - name: email
+      type: string
+      optional: true
+      description: "报名邮箱"
+---
+apiVersion: notification.halo.run/v1alpha1
+kind: ReasonType
+metadata:
+  name: goodnight-mail
+spec:
+  displayName: "晚安计划群发邮件"
+  description: "定时或手动给报名者群发的晚安邮件"
+  properties:
+    - name: receiptEmail
+      type: string
+      description: "收件邮箱（订阅表达式按它匹配）"
+    - name: mailSubject
+      type: string
+      description: "邮件主题"
+    - name: mailBody
+      type: string
+      description: "邮件正文"
+    - name: email
+      type: string
+      optional: true
+      description: "报名邮箱"

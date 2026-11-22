@@ -1,0 +1,487 @@
+package run.halo.goodnight;
+
+import static org.springdoc.webflux.core.fn.SpringdocRouteBuilder.route;
+import static run.halo.app.extension.index.query.Queries.equal;
+
+import io.github.resilience4j.ratelimiter.RateLimiter;
+import io.github.resilience4j.ratelimiter.RateLimiterConfig;
+import io.github.resilience4j.ratelimiter.RateLimiterRegistry;
+import io.github.resilience4j.reactor.ratelimiter.operator.RateLimiterOperator;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.regex.Pattern;
+import org.apache.commons.lang3.StringUtils;
+import org.springframework.http.MediaType;
+import org.springframework.stereotype.Component;
+import org.springframework.web.reactive.function.server.RouterFunction;
+import org.springframework.web.reactive.function.server.ServerRequest;
+import org.springframework.web.reactive.function.server.ServerResponse;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import reactor.core.publisher.Mono;
+import run.halo.app.core.extension.endpoint.CustomEndpoint;
+import run.halo.app.extension.GroupVersion;
+import run.halo.app.extension.ListOptions;
+import run.halo.app.extension.Metadata;
+import run.halo.app.extension.ReactiveExtensionClient;
+import run.halo.app.plugin.ApiVersion;
+
+/**
+ * 晚安计划公开 API（游客可访问）：
+ *
+ * <ul>
+ *   <li>GET  /plugins/PluginGoodnight/config  → 报名开关、参与校墙白名单、未参与提示文案</li>
+ *   <li>POST /plugins/PluginGoodnight/send-code → 发送邮箱验证码</li>
+ *   <li>POST /plugins/PluginGoodnight/signups → 提交报名（校验验证码 + 校墙白名单）</li>
+ * </ul>
+ *
+ * <p>校墙白名单是准入核心：后台勾选的参与学校列表由 /config 下发给前端用于选择器过滤；
+ * 提交时后端再做一次强校验——不在名单里的学校直接拒绝，返回指定提示文案，
+ * 避免绕过前端直接调接口。</p>
+ */
+@Slf4j
+@Component
+@RequiredArgsConstructor
+@ApiVersion("api.plugin.halo.run/v1alpha1")
+public class GoodnightPublicEndpoint implements CustomEndpoint {
+
+    private static final Pattern EMAIL_PATTERN =
+        Pattern.compile("^[^@\\s,;]+@[^@\\s,;]+\\.[^@\\s,;]{2,}$");
+
+    private static final ZoneId ZONE_SHANGHAI = ZoneId.of("Asia/Shanghai");
+    private static final DateTimeFormatter TIME_FORMATTER =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+
+    static final int NICK_MAX = 60;
+    static final int WISH_MAX = 20000;
+    static final int SCHOOL_MAX = 120;
+    static final int WALL_MAX = 120;
+
+    /** 同一 IP 每分钟最多提交 5 次（含发码），防刷。 */
+    static final RateLimiterConfig RATE_CONFIG = RateLimiterConfig.custom()
+        .limitForPeriod(5)
+        .limitRefreshPeriod(Duration.ofMinutes(1))
+        .timeoutDuration(Duration.ZERO)
+        .build();
+
+    private final ReactiveExtensionClient client;
+    private final GoodnightSetting setting;
+    private final VerificationCodeService codeService;
+    private final RateLimiterRegistry rateLimiterRegistry;
+
+    @Override
+    public RouterFunction<ServerResponse> endpoint() {
+        var tag = "api.plugin.halo.run/v1alpha1/GoodnightPublic";
+        return route()
+            .GET("/plugins/PluginGoodnight/config", this::getConfig,
+                builder -> builder.operationId("GetGoodnightConfig")
+                    .description("报名开关、参与校墙白名单与提示文案（公开）")
+                    .tag(tag))
+            .POST("/plugins/PluginGoodnight/send-code", this::sendCode,
+                builder -> builder.operationId("SendGoodnightCode")
+                    .description("发送报名邮箱验证码（公开）")
+                    .tag(tag))
+            .POST("/plugins/PluginGoodnight/signups", this::createSignup,
+                builder -> builder.operationId("CreateGoodnightSignup")
+                    .description("提交晚安计划报名（公开）")
+                    .tag(tag))
+            .build();
+    }
+
+    @Override
+    public GroupVersion groupVersion() {
+        return GroupVersion.parseAPIVersion("api.plugin.halo.run/v1alpha1");
+    }
+
+    /** 公开配置：下发白名单、开关与名额余量，不含任何隐私信息（不回显报名者邮箱/设备）。 */
+    private Mono<ServerResponse> getConfig(ServerRequest request) {
+        return Mono.zip(setting.get(),
+                client.listAll(Signup.class, null, null).collectList())
+            .map(tuple -> {
+                var cfg = tuple.getT1();
+                var signups = tuple.getT2();
+                var allowed = cfg.getAllowedSchools() == null
+                    ? List.<String>of() : cfg.getAllowedSchools();
+                var totalUsed = signups.size();
+                var perSchoolUsed = new java.util.HashMap<String, Integer>();
+                for (var s : signups) {
+                    if (s.getSpec() != null && s.getSpec().getSchool() != null) {
+                        perSchoolUsed.merge(s.getSpec().getSchool(), 1, Integer::sum);
+                    }
+                }
+                var windowError = signupWindowError(cfg);
+                return new ConfigView(cfg.isSignupOpen() && windowError == null, allowed, notBlank(
+                        cfg.getNotAllowedMessage(),
+                        "您在的学校未参与，请联系您学校的校墙加入！"),
+                    cfg.getTotalQuota(), totalUsed, cfg.getPerSchoolQuota(), perSchoolUsed,
+                    GoodnightTexts.merge(cfg.getTexts()),
+                    isPerSchool(cfg) ? "perSchool" : "total",
+                    cfg.getSchoolQuotas() == null ? Map.<String, Integer>of() : cfg.getSchoolQuotas(),
+                    notBlank(cfg.getQuotaFullMessage(), "本次晚安计划报名名额已满，感谢你的热情支持！"),
+                    notBlank(cfg.getSchoolQuotaFullMessage(),
+                        "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。"),
+                    nz(cfg.getSignupStartAt()), nz(cfg.getSignupEndAt()),
+                    windowError == null ? "" : windowError,
+                    signupState(cfg));
+            })
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(view))
+            .onErrorResume(error -> ServerResponse.ok()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ConfigView(true, List.of(),
+                    "您在的学校未参与，请联系您学校的校墙加入！", 0, 0, 0, Map.of(),
+                    GoodnightTexts.defaults(), "total", Map.of(),
+                    "本次晚安计划报名名额已满，感谢你的热情支持！",
+                    "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。",
+                    "", "", "", "open")));
+    }
+
+    private Mono<ServerResponse> sendCode(ServerRequest request) {
+        return withRateLimit(request, request.bodyToMono(EmailRequest.class)
+            .flatMap(body -> {
+                var email = body.email() == null ? "" : body.email().trim();
+                if (!isEmail(email)) {
+                    return Mono.error(new IllegalArgumentException("请填写正确的邮箱地址"));
+                }
+                var school = body.school() == null ? "" : body.school().trim();
+                // 前置校验收制在发码之前：名额满/学校未参与时直接拦截，不发送验证码邮件，减轻邮件负担
+                var probe = new SignupRequest(email, null, null, school, null, null, null);
+                return ensureSignupOpen(probe)
+                    .then(ensureSchoolAllowed(probe, request))
+                    .then(ensureQuotaAvailable(probe))
+                    .then(Mono.defer(() -> codeService.sendCode(email, school)));
+            })
+            .flatMap(sent -> sent
+                ? ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new OkView(true, "验证码已发送，请查收邮件"))
+                : ServerResponse.status(429).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorResponse("发送过于频繁，请 60 秒后再试")))
+            .onErrorResume(SchoolNotAllowedException.class, e -> ServerResponse.status(403)
+                .contentType(MediaType.APPLICATION_JSON).bodyValue(new ErrorResponse(e.getMessage())))
+            .onErrorResume(QuotaFullException.class, e -> ServerResponse.status(403)
+                .contentType(MediaType.APPLICATION_JSON).bodyValue(new ErrorResponse(e.getMessage())))
+            .onErrorResume(SignupClosedException.class, e -> ServerResponse.status(403)
+                .contentType(MediaType.APPLICATION_JSON).bodyValue(new ErrorResponse(e.getMessage())))
+            .onErrorResume(IllegalArgumentException.class, e -> ServerResponse.badRequest()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage()))));
+    }
+
+    private Mono<ServerResponse> createSignup(ServerRequest request) {
+        return withRateLimit(request, request.bodyToMono(SignupRequest.class)
+            .flatMap(this::ensureSignupOpen)
+            .flatMap(this::validateFields)
+            .flatMap(body -> ensureSchoolAllowed(body, request))
+            .flatMap(body -> ensureNotDuplicate(body).thenReturn(body))
+            .flatMap(body -> ensureDeviceAllowed(body).thenReturn(body))
+            .flatMap(body -> ensureQuotaAvailable(body).thenReturn(body))
+            .flatMap(this::verifyCode)
+            .flatMap(body -> client.create(toEntity(body, clientIp(request))))
+            .map(signup -> new OkView(true, "报名成功"))
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(view))
+            .onErrorResume(SchoolNotAllowedException.class, e -> ServerResponse.status(403)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())))
+            .onErrorResume(QuotaFullException.class, e -> ServerResponse.status(403)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())))
+            .onErrorResume(DeviceDuplicateException.class, e -> ServerResponse.status(409)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())))
+            .onErrorResume(SignupClosedException.class, e -> ServerResponse.status(403)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())))
+            .onErrorResume(IllegalArgumentException.class, e -> ServerResponse.badRequest()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())))
+            .onErrorResume(error -> {
+                log.error("提交晚安计划报名失败", error);
+                return ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorResponse("提交失败，请稍后重试"));
+            }));
+    }
+
+    /** 校墙白名单准入：名单为空表示不限制；非空时学校全称必须精确命中。 */
+    private Mono<SignupRequest> ensureSchoolAllowed(SignupRequest body, ServerRequest request) {
+        return setting.get().flatMap(cfg -> {
+            var allowed = cfg.getAllowedSchools();
+            if (allowed == null || allowed.isEmpty()) {
+                return Mono.just(body); // 未配置名单时不限制
+            }
+            var school = StringUtils.trimToNull(body.school());
+            var hit = allowed.stream()
+                .anyMatch(s -> s != null && s.trim().equals(school));
+            if (hit) {
+                return Mono.just(body);
+            }
+            return Mono.<SignupRequest>error(new SchoolNotAllowedException(notBlank(
+                cfg.getNotAllowedMessage(),
+                "您在的学校未参与，请联系您学校的校墙加入！")));
+        });
+    }
+
+    private Mono<SignupRequest> ensureSignupOpen(SignupRequest body) {
+        return setting.get()
+            .flatMap(cfg -> {
+                var error = cfg.isSignupOpen() ? signupWindowError(cfg) : "报名暂未开放，请稍后再来";
+                return error == null
+                    ? Mono.just(body)
+                    : Mono.error(new SignupClosedException(error));
+            })
+            .switchIfEmpty(Mono.just(body));
+    }
+
+    /** 报名起止时间校验：yyyy-MM-dd'T'HH:mm（北京时间），留空不限制；返回 null 表示在时段内。 */
+    static String signupWindowError(GoodnightSetting.BasicConfig cfg) {
+        var now = LocalDateTime.now(ZONE_SHANGHAI);
+        var start = parseLocal(cfg.getSignupStartAt());
+        var end = parseLocal(cfg.getSignupEndAt());
+        if (start != null && now.isBefore(start)) {
+            return "报名尚未开始，将于 " + TIME_FORMATTER.format(start) + " 开启，敬请期待！";
+        }
+        if (end != null && now.isAfter(end)) {
+            return "本次报名已于 " + TIME_FORMATTER.format(end) + " 结束，感谢你的关注！";
+        }
+        return null;
+    }
+
+    /** 报名状态：open=可报名；notStarted=未到开始时间；ended=已过结束时间；closed=后台手动关闭。 */
+    static String signupState(GoodnightSetting.BasicConfig cfg) {
+        if (!cfg.isSignupOpen()) {
+            return "closed";
+        }
+        var now = LocalDateTime.now(ZONE_SHANGHAI);
+        var start = parseLocal(cfg.getSignupStartAt());
+        var end = parseLocal(cfg.getSignupEndAt());
+        if (start != null && now.isBefore(start)) {
+            return "notStarted";
+        }
+        if (end != null && now.isAfter(end)) {
+            return "ended";
+        }
+        return "open";
+    }
+
+    private static LocalDateTime parseLocal(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            return LocalDateTime.parse(value.trim().replace(' ', 'T'));
+        } catch (DateTimeParseException e) {
+            return null;
+        }
+    }
+
+    /** 字段格式校验（不含验证码）：让校墙准入、名额等前置校验先于验证码执行。 */
+    private Mono<SignupRequest> validateFields(SignupRequest body) {
+        var email = StringUtils.trimToNull(body.email());
+        if (email == null || !isEmail(email)) {
+            return Mono.error(new IllegalArgumentException("请填写正确的邮箱地址"));
+        }
+        var nickname = StringUtils.trimToNull(body.nickname());
+        var school = StringUtils.trimToNull(body.school());
+        var wall = StringUtils.trimToNull(body.wall());
+        if (nickname == null || school == null || wall == null) {
+            return Mono.error(new IllegalArgumentException("称呼、学校、校墙均不能为空"));
+        }
+        if (nickname.length() > NICK_MAX || school.length() > SCHOOL_MAX
+            || wall.length() > WALL_MAX) {
+            return Mono.error(new IllegalArgumentException("填写内容过长"));
+        }
+        var wish = body.wish() == null ? "" : body.wish().trim();
+        if (wish.length() > WISH_MAX) {
+            return Mono.error(new IllegalArgumentException("晚安内容不能超过 "
+                + WISH_MAX + " 字"));
+        }
+        var deviceId = StringUtils.trimToNull(body.deviceId());
+        if (deviceId != null && deviceId.length() > 128) {
+            deviceId = deviceId.substring(0, 128);
+        }
+        return Mono.just(new SignupRequest(email, body.code(), nickname, school, wall, wish, deviceId));
+    }
+
+    /** 验证码校验放在最后：前面准入都通过才消费验证码，用户体验更好。 */
+    private Mono<SignupRequest> verifyCode(SignupRequest body) {
+        if (!codeService.verify(body.email(), body.code() == null ? "" : body.code())) {
+            return Mono.error(new IllegalArgumentException("验证码错误或已过期，请重新获取"));
+        }
+        return Mono.just(body);
+    }
+
+    /** 同一邮箱只允许报名一次。 */
+    private Mono<Void> ensureNotDuplicate(SignupRequest body) {
+        var options = ListOptions.builder()
+            .andQuery(equal("spec.email", body.email()))
+            .build();
+        return client.listAll(Signup.class, options, null)
+            .collectList()
+            .flatMap(existing -> existing.isEmpty()
+                ? Mono.empty()
+                : Mono.error(new IllegalArgumentException("该邮箱已报名，请勿重复提交")));
+    }
+
+    /** 同一设备去重：开关开启时，deviceId 已存在即拒绝。 */
+    private Mono<Void> ensureDeviceAllowed(SignupRequest body) {
+        return setting.get().flatMap(cfg -> {
+            if (!cfg.isDeviceDedupe() || StringUtils.isBlank(body.deviceId())) {
+                return Mono.empty();
+            }
+            var options = ListOptions.builder()
+                .andQuery(equal("spec.deviceId", body.deviceId()))
+                .build();
+            return client.listAll(Signup.class, options, null)
+                .collectList()
+                .flatMap(existing -> existing.isEmpty()
+                    ? Mono.<Void>empty()
+                    : Mono.error(new DeviceDuplicateException(notBlank(
+                        cfg.getDeviceDuplicateMessage(), "该设备已报名，请勿重复提交！"))));
+        });
+    }
+
+    /** 名额模式：perSchool=按各校名额（总名额失效）；其余按总名额。 */
+    private static boolean isPerSchool(GoodnightSetting.BasicConfig cfg) {
+        return "perSchool".equalsIgnoreCase(cfg.getQuotaMode());
+    }
+
+    /**
+     * 名额校验：两种模式互斥。
+     * <ul>
+     *   <li>total：只校验总名额，超限用 quotaFullMessage；</li>
+     *   <li>perSchool：只校验该校名额（单独配置优先、回落全局每校名额），
+     *       超限用 schoolQuotaFullMessage（引导联系校墙/申请加名额）。</li>
+     * </ul>
+     */
+    private Mono<Void> ensureQuotaAvailable(SignupRequest body) {
+        return setting.get().flatMap(cfg -> {
+            final boolean perSchool = isPerSchool(cfg);
+            final String school = body.school();
+            final int limit;
+            if (perSchool) {
+                int quota = cfg.getPerSchoolQuota();
+                var overrides = cfg.getSchoolQuotas();
+                if (school != null && overrides != null && overrides.containsKey(school)) {
+                    var specific = overrides.get(school);
+                    quota = specific == null ? 0 : specific;
+                }
+                limit = quota;
+            } else {
+                limit = cfg.getTotalQuota();
+            }
+            if (limit <= 0) {
+                return Mono.empty(); // 不限
+            }
+            return client.listAll(Signup.class, null, null).collectList().flatMap(all -> {
+                long used;
+                if (perSchool && school != null) {
+                    used = all.stream()
+                        .filter(s -> s.getSpec() != null && school.equals(s.getSpec().getSchool()))
+                        .count();
+                } else if (!perSchool) {
+                    used = all.size();
+                } else {
+                    return Mono.empty();
+                }
+                if (used >= limit) {
+                    String msg = perSchool
+                        ? notBlank(cfg.getSchoolQuotaFullMessage(),
+                            "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。")
+                        : notBlank(cfg.getQuotaFullMessage(),
+                            "本次晚安计划报名名额已满，感谢你的热情支持！");
+                    return Mono.<Void>error(new QuotaFullException(msg));
+                }
+                return Mono.empty();
+            });
+        });
+    }
+
+    private static Signup toEntity(SignupRequest body, String ip) {
+        var signup = new Signup();
+        var metadata = new Metadata();
+        metadata.setName(UUID.randomUUID().toString());
+        metadata.setCreationTimestamp(Instant.now());
+        signup.setMetadata(metadata);
+        var spec = new Signup.SignupSpec();
+        spec.setEmail(body.email());
+        spec.setNickname(body.nickname());
+        spec.setSchool(body.school());
+        spec.setWall(body.wall());
+        spec.setWish(body.wish());
+        spec.setStatus("PENDING");
+        spec.setIp(ip);
+        spec.setDeviceId(body.deviceId());
+        signup.setSpec(spec);
+        return signup;
+    }
+
+    private <T> Mono<T> withRateLimit(ServerRequest request, Mono<T> source) {
+        var name = "goodnight-ip-" + clientIp(request);
+        RateLimiter limiter = rateLimiterRegistry.rateLimiter(name, RATE_CONFIG);
+        return source.transformDeferred(RateLimiterOperator.of(limiter))
+            .onErrorResume(io.github.resilience4j.ratelimiter.RequestNotPermitted.class,
+                e -> Mono.error(new IllegalArgumentException("操作过于频繁，请稍后再试")));
+    }
+
+    /** 取客户端 IP（直连 socket 地址；可信代理读 XFF 右值）。 */
+    private static String clientIp(ServerRequest request) {
+        var xff = request.headers().firstHeader("X-Forwarded-For");
+        if (xff != null && !xff.isBlank()) {
+            var parts = xff.split(",");
+            var candidate = parts[parts.length - 1].trim();
+            if (!candidate.isEmpty()) {
+                return candidate;
+            }
+        }
+        var remote = request.remoteAddress().orElse(null);
+        return remote == null ? "unknown" : remote.getAddress().getHostAddress();
+    }
+
+    private static boolean isEmail(String value) {
+        return value != null && EMAIL_PATTERN.matcher(value.trim()).matches();
+    }
+
+    private static String notBlank(String value, String fallback) {
+        return value == null || value.isBlank() ? fallback : value;
+    }
+
+    private static String nz(String value) {
+        return value == null ? "" : value;
+    }
+
+    public record ConfigView(boolean signupOpen, List<String> allowedSchools,
+                             String notAllowedMessage,
+                             int totalQuota, int totalUsed,
+                             int perSchoolQuota, Map<String, Integer> perSchoolUsed,
+                             Map<String, String> texts,
+                             String quotaMode, Map<String, Integer> schoolQuotas,
+                             String quotaFullMessage, String schoolQuotaFullMessage,
+                             String signupStartAt, String signupEndAt, String signupWindowMessage,
+                             String signupState) {}
+    public record EmailRequest(String email, String school) {}
+    public record SignupRequest(String email, String code, String nickname,
+                                String school, String wall, String wish, String deviceId) {}
+    public record OkView(boolean ok, String message) {}
+    public record ErrorResponse(String message) {}
+
+    static class SchoolNotAllowedException extends RuntimeException {
+        SchoolNotAllowedException(String message) { super(message); }
+    }
+    static class QuotaFullException extends RuntimeException {
+        QuotaFullException(String message) { super(message); }
+    }
+    static class DeviceDuplicateException extends RuntimeException {
+        DeviceDuplicateException(String message) { super(message); }
+    }
+    static class SignupClosedException extends RuntimeException {
+        SignupClosedException() { super("报名暂未开放，请稍后再来"); }
+        SignupClosedException(String message) { super(message); }
+    }
+}

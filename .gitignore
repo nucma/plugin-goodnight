@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+ui/node_modules/
+
+# Build outputs
+bin/
+build/
+out/
+target/
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+*.tsbuildinfo
+
+# 前端构建生成物：由 Gradle 关联的 UI 构建任务重新生成，不入库
+/src/main/resources/console/
+workplace/
+
+# IDE files
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+.gradle/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# 本地项目数据与临时文件
+.workbuddy/
+*.zip
+*.bak
+*.bak-*

@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>发信台 · GN 晚安计划</title>
+<style>
+:root{--primary:#d13e43;--ink:#2b2340;--muted:#8a7fa8;--line:#ebe4f3;--bg:#f6f3fa}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;color:var(--ink);background:var(--bg);min-height:100vh}
+button,input,textarea{font-family:inherit}
+a{color:var(--primary);text-decoration:none}
+/* 登录 */
+.login-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;
+  background:radial-gradient(circle at 70% 20%,#4a3a70,#2b2a5e 55%,#141a38);position:relative;overflow:hidden}
+.login-wrap::before{content:'';position:absolute;inset:0;opacity:.5;
+  background-image:radial-gradient(1.5px 1.5px at 20% 30%,#fff8 50%,transparent),radial-gradient(1.5px 1.5px at 70% 60%,#fff6 50%,transparent),radial-gradient(2px 2px at 40% 80%,#ffd08a88 50%,transparent);
+  background-size:180px 180px,240px 240px,300px 300px}
+.login{position:relative;width:100%;max-width:380px;padding:38px 32px;border-radius:18px;color:#fff;
+  background:linear-gradient(160deg,rgba(255,255,255,.14),rgba(255,255,255,.05));border:1px solid rgba(255,255,255,.22);
+  box-shadow:0 24px 70px rgba(0,0,0,.45);backdrop-filter:blur(10px)}
+.login .logo{font-size:13px;letter-spacing:3px;color:#ffd08a;margin-bottom:8px}
+.login h1{font-size:28px;margin:0 0 6px;font-weight:600}
+.login .sub{font-size:13px;color:#c3c9e4;margin:0 0 26px;line-height:1.7}
+.login input{width:100%;height:48px;padding:0 14px;border-radius:10px;border:1px solid rgba(255,255,255,.3);
+  background:rgba(0,0,0,.18);color:#fff;font-size:16px;outline:none;letter-spacing:1px}
+.login input:focus{border-color:#ffd08a;box-shadow:0 0 0 3px rgba(255,208,138,.15)}
+.login input::placeholder{color:#9aa3c4;letter-spacing:0}
+.login button{width:100%;height:48px;margin-top:14px;border:none;border-radius:10px;cursor:pointer;
+  background:linear-gradient(135deg,#e0575c,#c2313a);color:#fff;font-size:15px;font-weight:600;box-shadow:0 10px 24px rgba(209,62,67,.4)}
+.login button:hover{filter:brightness(1.08)}
+.login .err{color:#ffb0b0;font-size:12px;min-height:16px;margin-top:10px}
+/* 主界面 */
+.app{display:none;max-width:1080px;margin:0 auto;padding:0 20px 60px}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:22px 0;border-bottom:1px solid var(--line);margin-bottom:24px}
+.brand{display:flex;align-items:center;gap:10px}
+.brand .mark{width:34px;height:34px;border-radius:9px;background:linear-gradient(135deg,#e0575c,#c2313a);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700}
+.brand h2{margin:0;font-size:18px}
+.brand small{display:block;color:var(--muted);font-size:11px;font-weight:400}
+.topbar .right{display:flex;gap:8px;align-items:center}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:22px}
+.stat{background:#fff;border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+.stat .n{font-size:28px;font-weight:700;color:var(--primary)}
+.stat .l{font-size:12px;color:var(--muted);margin-top:2px}
+.tabs{display:flex;gap:6px;margin-bottom:18px;flex-wrap:wrap}
+.tab{padding:9px 16px;border-radius:9px;border:1px solid var(--line);background:#fff;color:#6b5a80;cursor:pointer;font-size:13px}
+.tab.active{background:var(--primary);border-color:var(--primary);color:#fff}
+.panel{display:none;background:#fff;border:1px solid var(--line);border-radius:14px;padding:22px}
+.panel.active{display:block}
+.panel h3{margin:0 0 16px;font-size:16px}
+.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+.btn{padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:#fff;color:#5b4a70;cursor:pointer;font-size:13px}
+.btn:hover{border-color:#c6b3dd}
+.btn.primary{background:var(--primary);border-color:var(--primary);color:#fff}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn.danger{background:#fff;border-color:#f0c4c4;color:#c2313a}
+.btn:disabled{opacity:.5;cursor:default}
+.search{flex:1;min-width:180px;height:38px;padding:0 12px;border:1px solid var(--line);border-radius:8px;outline:none;font-size:13px}
+.search:focus{border-color:#b99bd8}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:10px 10px;text-align:left;border-bottom:1px solid #f2eef7;vertical-align:top}
+th{color:var(--muted);font-weight:600;white-space:nowrap}
+td.wish{max-width:320px;line-height:1.6;color:#4a3a6a}
+td .mini{font-size:11px;color:#a79bb9}
+.copy{padding:3px 8px;border:1px solid var(--line);border-radius:6px;background:#faf7fd;color:#6d4f96;cursor:pointer;font-size:11px;white-space:nowrap}
+.copy:hover{background:#f0eaf7}
+.field{margin-bottom:16px}
+.field label{display:block;font-weight:600;font-size:13px;color:#5b4a70;margin-bottom:7px}
+.field input,.field textarea{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:9px;outline:none;font-size:14px;color:var(--ink)}
+.field textarea{line-height:1.7;resize:vertical}
+.field input:focus,.field textarea:focus{border-color:#b99bd8}
+.hint{font-size:12px;color:var(--muted);line-height:1.7}
+.swap-list{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.swap-card{border:1px solid var(--line);border-radius:10px;padding:14px;background:#fcfaff}
+.swap-card .to{font-size:12px;color:var(--primary);font-weight:600;margin-bottom:6px}
+.swap-card .content{font-size:13px;line-height:1.7;color:#4a3a6a;word-break:break-word}
+.toast{position:fixed;left:50%;bottom:30px;transform:translateX(-50%) translateY(20px);background:#2b2340;color:#fff;padding:11px 20px;border-radius:10px;font-size:13px;opacity:0;transition:.25s;pointer-events:none;z-index:99}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+@media(max-width:720px){.stats{grid-template-columns:1fr}.swap-list{grid-template-columns:1fr}td.wish{max-width:160px}}
+</style>
+</head>
+<body>
+<!-- 登录 -->
+<div class="login-wrap" id="loginWrap">
+  <form class="login" id="loginForm">
+    <div class="logo">NUCMA · GOODNIGHT</div>
+    <h1>晚安发信台</h1>
+    <p class="sub">输入授权码验证后进入。授权码由管理员在插件后台设置。</p>
+    <input type="password" id="codeInput" placeholder="请输入发信台授权码" autocomplete="current-password" autofocus>
+    <button type="submit" id="loginBtn">验证并进入</button>
+    <div class="err" id="loginErr"></div>
+  </form>
+</div>
+
+<!-- 主界面 -->
+<div class="app" id="app">
+  <div class="topbar">
+    <div class="brand">
+      <div class="mark">晚</div>
+      <div><h2>晚安发信台</h2><small>全国高校自媒体联盟 · 独立发信控制台</small></div>
+    </div>
+    <div class="right">
+      <button class="btn" id="refreshBtn">刷新数据</button>
+      <button class="btn" id="logoutBtn">退出</button>
+    </div>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><div class="n" id="stTotal">—</div><div class="l">报名总数</div></div>
+    <div class="stat"><div class="n" id="stSent">—</div><div class="l">已发信</div></div>
+    <div class="stat"><div class="n" id="stPending">—</div><div class="l">待发信</div></div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="signups">报名内容</button>
+    <button class="tab" data-tab="swap">晚安交换</button>
+    <button class="tab" data-tab="compose">编辑发信内容</button>
+    <button class="tab" data-tab="send">立即发信</button>
+    <button class="tab" data-tab="schedule">定时发信</button>
+  </div>
+
+  <!-- 报名内容 -->
+  <div class="panel active" id="p-signups">
+    <h3>用户填写的晚安内容</h3>
+    <div class="toolbar">
+      <input class="search" id="searchInput" placeholder="搜索称呼 / 邮箱 / 学校 / 晚安内容…">
+      <button class="btn" id="copyAllBtn">复制全部晚安内容</button>
+      <button class="btn" id="exportBtn">导出 CSV</button>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead><tr><th>称呼</th><th>学校 / 校墙</th><th>晚安内容</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody id="signupRows"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 晚安交换 -->
+  <div class="panel" id="p-swap">
+    <h3>晚安内容交换</h3>
+    <p class="hint" style="margin-top:-6px">把大家写下的晚安随机打乱后重新配对：左侧「收件人」将收到右侧那条晚安内容。可复制配对结果用于群发。刷新页面会重新打乱。</p>
+    <div class="toolbar"><button class="btn primary" id="reshuffleBtn">重新随机配对</button><button class="btn" id="copySwapBtn">复制全部配对</button></div>
+    <div class="swap-list" id="swapList"></div>
+  </div>
+
+  <!-- 编辑群发内容 -->
+  <div class="panel" id="p-compose">
+    <h3>群发邮件内容</h3>
+    <div class="field"><label>邮件主题</label><input id="mailSubject" placeholder="今晚，也祝你晚安"></div>
+    <div class="field"><label>邮件正文（支持 HTML）</label><textarea id="mailBody" rows="10" placeholder="写下今晚想对大家说的话，可使用 HTML 标签…"></textarea></div>
+    <button class="btn primary" id="saveContentBtn">保存发信内容</button>
+  </div>
+
+  <!-- 立即发信 -->
+  <div class="panel" id="p-send">
+    <h3>立即群发</h3>
+    <p class="hint">使用「编辑发信内容」里保存的主题与正文，给全部报名者各发一封。请确认内容无误后再发送。</p>
+    <div class="field"><label>邮件主题（留空用已保存内容）</label><input id="sendSubject" placeholder="留空使用已保存的主题"></div>
+    <div class="field"><label>邮件正文（留空用已保存内容）</label><textarea id="sendBody" rows="8" placeholder="留空使用已保存的正文"></textarea></div>
+    <button class="btn primary" id="sendBtn">确认群发</button>
+    <p class="hint" id="sendResult"></p>
+  </div>
+
+  <!-- 定时发信 -->
+  <div class="panel" id="p-schedule">
+    <h3>定时发信</h3>
+    <p class="hint" style="margin-top:-6px">选一个北京时间，到点自动给全部报名者发一次，发完自动停用。与 Halo 后台「定时发信」是同一份设置。</p>
+    <div class="field">
+      <label>启用定时发信</label>
+      <label style="display:inline-flex;align-items:center;gap:8px;font-weight:400;cursor:pointer">
+        <input type="checkbox" id="schEnabled" style="width:16px;height:16px">
+        <span id="schEnabledText">已关闭</span>
+      </label>
+    </div>
+    <div class="field">
+      <label>发送时间（北京时间）</label>
+      <input type="datetime-local" id="schSendAt">
+    </div>
+    <div class="field"><label>邮件主题</label><input id="schSubject" placeholder="今晚，也祝你晚安"></div>
+    <div class="field"><label>邮件正文（支持 HTML）</label><textarea id="schBody" rows="9" placeholder="可使用 HTML 标签…"></textarea></div>
+    <button class="btn primary" id="saveSchBtn">保存定时设置</button>
+    <p class="hint" id="schStatus" style="margin-top:12px"></p>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+  var BASE='/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/console';
+  var token=sessionStorage.getItem('gn_console_token')||'';
+  var allRows=[], swapPairs=[];
+
+  function $(id){return document.getElementById(id)}
+  function toast(t){var el=$('toast');el.textContent=t;el.classList.add('show');clearTimeout(el._t);el._t=setTimeout(function(){el.classList.remove('show')},2200)}
+  function esc(s){return (s||'').replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+  function copy(text,okMsg){
+    if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(function(){toast(okMsg||'已复制')},function(){fallbackCopy(text,okMsg)})}
+    else fallbackCopy(text,okMsg);
+  }
+  function fallbackCopy(text,okMsg){var ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');toast(okMsg||'已复制')}catch(e){toast('复制失败，请手动选择')}document.body.removeChild(ta)}
+
+  function api(path,opt){
+    opt=opt||{};
+    opt.headers=opt.headers||{};
+    if(token)opt.headers['X-GN-Token']=token;
+    if(opt.body&&typeof opt.body!=='string'){opt.headers['Content-Type']='application/json';opt.body=JSON.stringify(opt.body)}
+    return fetch(BASE+path,opt).then(function(r){return r.json().catch(function(){return {}}).then(function(d){return {ok:r.ok,status:r.status,data:d}})});
+  }
+
+  // 登录
+  $('loginForm').addEventListener('submit',function(e){
+    e.preventDefault();
+    var code=$('codeInput').value.trim();
+    if(!code){$('loginErr').textContent='请输入授权码';return}
+    $('loginBtn').disabled=true;$('loginErr').textContent='';
+    fetch(BASE+'/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:code})})
+      .then(function(r){return r.json().catch(function(){return {}}).then(function(d){return {ok:r.ok,data:d}})})
+      .then(function(res){
+        if(res.ok&&res.data.token){token=res.data.token;sessionStorage.setItem('gn_console_token',token);enterApp();}
+        else{$('loginErr').textContent=res.data.message||'验证失败';}
+      }).catch(function(){$('loginErr').textContent='网络异常，请稍后重试'})
+      .finally(function(){$('loginBtn').disabled=false});
+  });
+
+  function logout(){token='';sessionStorage.removeItem('gn_console_token');$('app').style.display='none';$('loginWrap').style.display='flex';$('codeInput').value='';$('codeInput').focus()}
+  $('logoutBtn').addEventListener('click',logout);
+
+  function enterApp(){
+    $('loginWrap').style.display='none';$('app').style.display='block';
+    loadAll();
+  }
+
+  // Tab 切换
+  var tabs=document.querySelectorAll('.tab');
+  tabs.forEach(function(btn){btn.addEventListener('click',function(){
+    tabs.forEach(function(b){b.classList.remove('active')});btn.classList.add('active');
+    document.querySelectorAll('.panel').forEach(function(p){p.classList.remove('active')});
+    $('p-'+btn.dataset.tab).classList.add('active');
+  })});
+
+  function loadAll(){loadStats();loadSignups();loadContent();loadSchedule()}
+
+  function loadStats(){
+    api('/stats').then(function(res){if(!res.ok){if(res.status===401)logout();return}
+      $('stTotal').textContent=res.data.total;$('stSent').textContent=res.data.sent;$('stPending').textContent=res.data.pending;
+    });
+  }
+  function loadSignups(){
+    api('/signups').then(function(res){
+      if(!res.ok){if(res.status===401)logout();return}
+      allRows=res.data||[];renderRows();buildSwap();
+    });
+  }
+  function renderRows(){
+    var kw=($('searchInput').value||'').trim().toLowerCase();
+    var list=allRows.filter(function(r){return !kw||[r.nickname,r.email,r.school,r.wall,r.wish].some(function(v){return (v||'').toLowerCase().includes(kw)})});
+    var html='';
+    list.forEach(function(r,i){
+      var st=r.status==='SENT'?'已发信':'待处理';
+      html+='<tr><td>'+esc(r.nickname)+'<div class="mini">'+esc(r.email)+'</div></td>'+
+        '<td>'+esc(r.school)+'<div class="mini">'+esc(r.wall)+'</div></td>'+
+        '<td class="wish">'+esc(r.wish)+'</td><td>'+st+'</td>'+
+        '<td><button class="copy" data-copy="'+i+'">复制内容</button></td></tr>';
+    });
+    if(!list.length)html='<tr><td colspan="5" style="color:#a79bb9;text-align:center;padding:24px">暂无报名内容</td></tr>';
+    $('signupRows').innerHTML=html;
+    $('signupRows').querySelectorAll('[data-copy]').forEach(function(b){b.addEventListener('click',function(){
+      var r=list[parseInt(b.dataset.copy,10)];copy(r.wish,'晚安内容已复制');
+    })});
+  }
+  $('searchInput').addEventListener('input',renderRows);
+  $('refreshBtn').addEventListener('click',function(){loadAll();toast('已刷新')});
+  $('copyAllBtn').addEventListener('click',function(){
+    if(!allRows.length){toast('暂无内容');return}
+    copy(allRows.map(function(r,i){return (i+1)+'. '+r.nickname+'（'+r.school+'）：\n'+r.wish}).join('\n\n'),'全部晚安内容已复制');
+  });
+  $('exportBtn').addEventListener('click',function(){
+    if(!allRows.length){toast('暂无内容');return}
+    var rows=[['称呼','邮箱','学校','校墙','晚安内容','状态','提交时间']];
+    allRows.forEach(function(r){rows.push([r.nickname,r.email,r.school,r.wall,r.wish,r.status,r.createdAt])});
+    var csv='\ufeff'+rows.map(function(row){return row.map(function(v){return '"'+String(v==null?'':v).replace(/"/g,'""')+'"'}).join(',')}).join('\n');
+    var blob=new Blob([csv],{type:'text/csv;charset=utf-8'});var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='晚安报名内容.csv';a.click();URL.revokeObjectURL(a.href);
+  });
+
+  // 晚安交换：随机打乱配对（收件人 <- 别人的晚安）
+  function buildSwap(){
+    var wishes=allRows.map(function(r){return r.wish}).filter(function(w){return w&&w.trim()});
+    var pool=wishes.slice();
+    function shuffle(a){for(var i=a.length-1;i>0;i--){var j=Math.floor(Math.random()*(i+1));var t=a[i];a[i]=a[j];a[j]=t}return a}
+    shuffle(pool);
+    swapPairs=allRows.map(function(r,i){
+      var wish=pool.length?pool[i%pool.length]:r.wish;
+      // 尽量不与自己配对：撞上时往后挪一位
+      if(pool.length>1&&wish===r.wish) wish=pool[(i+1)%pool.length];
+      return {to:r.nickname,school:r.school,wish:wish||r.wish};
+    });
+    renderSwap();
+  }
+  function renderSwap(){
+    var html='';
+    swapPairs.forEach(function(p){
+      html+='<div class="swap-card"><div class="to">收件人：'+esc(p.to)+' · '+esc(p.school)+'</div><div class="content">'+esc(p.wish)+'</div></div>';
+    });
+    if(!html)html='<p class="hint">暂无可交换的晚安内容。</p>';
+    $('swapList').innerHTML=html;
+  }
+  $('reshuffleBtn').addEventListener('click',function(){buildSwap();toast('已重新配对')});
+  $('copySwapBtn').addEventListener('click',function(){
+    if(!swapPairs.length){toast('暂无内容');return}
+    copy(swapPairs.map(function(p){return '致 '+p.to+'（'+p.school+'）：\n'+p.wish}).join('\n\n'),'配对结果已复制');
+  });
+
+  // 群发内容
+  function loadContent(){
+    api('/content').then(function(res){if(!res.ok){if(res.status===401)logout();return}
+      $('mailSubject').value=res.data.subject||'';$('mailBody').value=res.data.body||'';
+    });
+  }
+  $('saveContentBtn').addEventListener('click',function(){
+    var btn=this;btn.disabled=true;
+    api('/content',{method:'PUT',body:{subject:$('mailSubject').value,body:$('mailBody').value}}).then(function(res){
+      toast(res.ok?'发信内容已保存':'保存失败');if(!res.ok&&res.status===401)logout();
+    }).finally(function(){btn.disabled=false});
+  });
+  $('sendBtn').addEventListener('click',function(){
+    if(!confirm('确定要给全部报名者群发晚安邮件吗？'))return;
+    var btn=this;btn.disabled=true;$('sendResult').textContent='发送中…';
+    api('/send',{method:'POST',body:{subject:$('sendSubject').value.trim(),body:$('sendBody').value.trim()}}).then(function(res){
+      if(res.ok){$('sendResult').textContent='发送完成：成功 '+res.data.sent+' 封，失败 '+res.data.failed+' 封，共 '+res.data.total+' 人。';loadStats();toast('群发完成')}
+      else{$('sendResult').textContent=res.data.message||'发送失败';if(res.status===401)logout()}
+    }).finally(function(){btn.disabled=false});
+  });
+
+  // 定时发信
+  function fmtLocal(iso){
+    if(!iso) return '';
+    var d=new Date(iso); if(isNaN(d.getTime())) return '';
+    function p(n){return (n<10?'0':'')+n}
+    return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes());
+  }
+  function loadSchedule(){
+    api('/schedule').then(function(res){
+      if(!res.ok){if(res.status===401)logout();return}
+      var d=res.data||{};
+      $('schEnabled').checked=!!d.enabled;
+      $('schEnabledText').textContent=d.enabled?'已开启':'已关闭';
+      $('schSendAt').value=fmtLocal(d.sendAt);
+      $('schSubject').value=d.subject||'';
+      $('schBody').value=d.body||'';
+      var lines=[];
+      if(d.message)lines.push('状态：'+d.message);
+      if(d.nextRunAt)lines.push('计划发送：'+new Date(d.nextRunAt).toLocaleString('zh-CN',{hour12:false}));
+      if(d.lastRunAt)lines.push('上次执行：'+new Date(d.lastRunAt).toLocaleString('zh-CN',{hour12:false}));
+      $('schStatus').textContent=lines.join('　');
+    });
+  }
+  $('schEnabled').addEventListener('change',function(){$('schEnabledText').textContent=this.checked?'已开启':'已关闭'});
+  $('saveSchBtn').addEventListener('click',function(){
+    var sendAt=$('schSendAt').value;
+    if($('schEnabled').checked&&!sendAt){toast('请选择发送时间');return}
+    var btn=this;btn.disabled=true;
+    api('/schedule',{method:'PUT',body:{enabled:$('schEnabled').checked,sendAt:sendAt,
+      cron:'',subject:$('schSubject').value,body:$('schBody').value}}).then(function(res){
+      toast(res.ok?'定时设置已保存':'保存失败');
+      if(!res.ok&&res.status===401)logout();
+      if(res.ok)loadSchedule();
+    }).finally(function(){btn.disabled=false});
+  });
+
+  // 已有 token 则直接进入
+  if(token){enterApp()}
+})();
+</script>
+</body>
+</html>

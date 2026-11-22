@@ -1,0 +1,290 @@
+package run.halo.goodnight;
+
+import static org.springdoc.webflux.core.fn.SpringdocRouteBuilder.route;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.stereotype.Component;
+import org.springframework.web.reactive.function.server.RouterFunction;
+import org.springframework.web.reactive.function.server.ServerRequest;
+import org.springframework.web.reactive.function.server.ServerResponse;
+import reactor.core.publisher.Mono;
+import run.halo.app.core.extension.endpoint.CustomEndpoint;
+import run.halo.app.extension.GroupVersion;
+import run.halo.app.extension.ReactiveExtensionClient;
+import run.halo.app.plugin.ApiVersion;
+
+/**
+ * 发信台公开网关：独立于 Halo 后台的在线网页，输入授权码验证后进入。
+ *
+ * <p>端点：
+ * <ul>
+ *   <li>GET  /plugins/PluginGoodnight/console            → 发信台网页（HTML）</li>
+ *   <li>POST /plugins/PluginGoodnight/console/login      → 校验授权码，返回会话 token</li>
+ *   <li>GET  /plugins/PluginGoodnight/console/signups    → 报名列表（需 token）</li>
+ *   <li>GET  /plugins/PluginGoodnight/console/stats      → 统计（需 token）</li>
+ *   <li>GET  /plugins/PluginGoodnight/console/content    → 读取群发内容（需 token）</li>
+ *   <li>PUT  /plugins/PluginGoodnight/console/content    → 保存群发内容（需 token）</li>
+ *   <li>POST /plugins/PluginGoodnight/console/send       → 立即群发（需 token）</li>
+ * </ul>
+ * 会话 token 存内存，重启失效；授权码来自后台设置 consoleCode，留空则禁止登录。</p>
+ */
+@Slf4j
+@Component
+@RequiredArgsConstructor
+@ApiVersion("api.plugin.halo.run/v1alpha1")
+public class GoodnightConsoleEndpoint implements CustomEndpoint {
+
+    private static final Duration TOKEN_TTL = Duration.ofHours(6);
+    private static final String TOKEN_HEADER = "X-GN-Token";
+
+    private final GoodnightSetting setting;
+    private final GoodnightSettingStore settingStore;
+    private final GoodnightSignupService signupService;
+    private final GoodnightSendExecutor sendExecutor;
+    private final ReactiveExtensionClient extensionClient;
+
+    /** token -> 过期时间。 */
+    private final Map<String, Instant> sessions = new ConcurrentHashMap<>();
+
+    @Override
+    public GroupVersion groupVersion() {
+        return GroupVersion.parseAPIVersion("api.plugin.halo.run/v1alpha1");
+    }
+
+    @Override
+    public RouterFunction<ServerResponse> endpoint() {
+        var tag = "api.plugin.halo.run/v1alpha1/GoodnightConsole";
+        return route()
+            .GET("/plugins/PluginGoodnight/console", this::page,
+                builder -> builder.operationId("GoodnightConsolePage")
+                    .description("发信台网页").tag(tag))
+            .POST("/plugins/PluginGoodnight/console/login", this::login,
+                builder -> builder.operationId("GoodnightConsoleLogin")
+                    .description("校验授权码进入发信台").tag(tag))
+            .GET("/plugins/PluginGoodnight/console/signups", this::signups,
+                builder -> builder.operationId("GoodnightConsoleSignups")
+                    .description("报名列表").tag(tag))
+            .GET("/plugins/PluginGoodnight/console/stats", this::stats,
+                builder -> builder.operationId("GoodnightConsoleStats")
+                    .description("报名统计").tag(tag))
+            .GET("/plugins/PluginGoodnight/console/content", this::getContent,
+                builder -> builder.operationId("GoodnightConsoleGetContent")
+                    .description("读取群发内容").tag(tag))
+            .PUT("/plugins/PluginGoodnight/console/content", this::saveContent,
+                builder -> builder.operationId("GoodnightConsoleSaveContent")
+                    .description("保存群发内容").tag(tag))
+            .POST("/plugins/PluginGoodnight/console/send", this::send,
+                builder -> builder.operationId("GoodnightConsoleSend")
+                    .description("立即群发").tag(tag))
+            .GET("/plugins/PluginGoodnight/console/schedule", this::getSchedule,
+                builder -> builder.operationId("GoodnightConsoleGetSchedule")
+                    .description("读取定时发信设置").tag(tag))
+            .PUT("/plugins/PluginGoodnight/console/schedule", this::saveSchedule,
+                builder -> builder.operationId("GoodnightConsoleSaveSchedule")
+                    .description("保存定时发信设置").tag(tag))
+            .build();
+    }
+
+    /** 发信台网页：用插件自身的 classloader 读取 classpath 里的独立 HTML。 */
+    private Mono<ServerResponse> page(ServerRequest request) {
+        try (var in = GoodnightConsoleEndpoint.class.getClassLoader()
+            .getResourceAsStream("console-page.html")) {
+            if (in == null) {
+                return ServerResponse.ok().contentType(MediaType.TEXT_HTML)
+                    .bodyValue("<h1>发信台页面缺失，请重新安装插件。</h1>");
+            }
+            var html = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            return ServerResponse.ok()
+                .header(HttpHeaders.CACHE_CONTROL, "no-cache")
+                .contentType(MediaType.TEXT_HTML)
+                .bodyValue(html);
+        } catch (Exception e) {
+            log.error("读取发信台页面失败", e);
+            return ServerResponse.ok().contentType(MediaType.TEXT_HTML)
+                .bodyValue("<h1>发信台页面加载失败。</h1>");
+        }
+    }
+
+    /** 校验授权码，成功签发 token。 */
+    private Mono<ServerResponse> login(ServerRequest request) {
+        return request.bodyToMono(LoginRequest.class)
+            .defaultIfEmpty(new LoginRequest(""))
+            .flatMap(body -> setting.get().flatMap(cfg -> {
+                var expected = cfg.getConsoleCode();
+                var input = body.code() == null ? "" : body.code().trim();
+                if (expected == null || expected.isBlank()) {
+                    return unauthorized("尚未设置发信台授权码，请先在后台设置。");
+                }
+                if (!expected.trim().equals(input)) {
+                    return unauthorized("授权码错误，请重试。");
+                }
+                var token = UUID.randomUUID().toString().replace("-", "");
+                sessions.put(token, Instant.now().plus(TOKEN_TTL));
+                return ok(new LoginView(token, TOKEN_TTL.toSeconds()));
+            }));
+    }
+
+    private Mono<ServerResponse> signups(ServerRequest request) {
+        return requireAuth(request).flatMap(token -> signupService.listAllForExport().map(list -> {
+            var rows = new java.util.ArrayList<ItemView>();
+            for (var s : list) {
+                var spec = s.getSpec();
+                if (spec == null) {
+                    continue;
+                }
+                rows.add(new ItemView(
+                    s.getMetadata().getName(),
+                    nz(spec.getNickname()), nz(spec.getEmail()), nz(spec.getSchool()),
+                    nz(spec.getWall()), nz(spec.getWish()), nz(spec.getStatus()),
+                    s.getMetadata().getCreationTimestamp() == null
+                        ? "" : s.getMetadata().getCreationTimestamp().toString()));
+            }
+            return rows;
+        }).flatMap(rows -> ok(rows)))
+            .onErrorResume(UnauthorizedException.class, e -> unauthorized(e.getMessage()));
+    }
+
+    private Mono<ServerResponse> stats(ServerRequest request) {
+        return requireAuth(request).flatMap(token -> setting.get().flatMap(cfg ->
+            signupService.listAllForExport().map(list -> {
+                var total = list.size();
+                var sent = (int) list.stream()
+                    .filter(s -> s.getSpec() != null && "SENT".equals(s.getSpec().getStatus()))
+                    .count();
+                return new StatsView(total, sent, total - sent, cfg.getMailSubject() == null
+                    ? "" : cfg.getMailSubject());
+            }).flatMap(this::ok)))
+            .onErrorResume(UnauthorizedException.class, e -> unauthorized(e.getMessage()));
+    }
+
+    private Mono<ServerResponse> getContent(ServerRequest request) {
+        return requireAuth(request).flatMap(token -> setting.get()
+            .flatMap(cfg -> ok(new ContentView(nz(cfg.getMailSubject()), nz(cfg.getMailBody())))))
+            .onErrorResume(UnauthorizedException.class, e -> unauthorized(e.getMessage()));
+    }
+
+    private Mono<ServerResponse> saveContent(ServerRequest request) {
+        return requireAuth(request).flatMap(token -> request.bodyToMono(ContentView.class)
+            .flatMap(body -> setting.get().flatMap(cfg -> {
+                cfg.setMailSubject(body.subject() == null ? "" : body.subject());
+                cfg.setMailBody(body.body() == null ? "" : body.body());
+                return settingStore.save(cfg).flatMap(saved -> ok(new OkView(true)));
+            })))
+            .onErrorResume(UnauthorizedException.class, e -> unauthorized(e.getMessage()));
+    }
+
+    private Mono<ServerResponse> send(ServerRequest request) {
+        return requireAuth(request).flatMap(token -> request.bodyToMono(SendRequest.class)
+            .defaultIfEmpty(new SendRequest(null, null))
+            .flatMap(body -> sendExecutor.sendToAll(body.subject(), body.body())
+                .flatMap(r -> ok(new SendResultView(r.sent(), r.failed(), r.total())))))
+            .onErrorResume(UnauthorizedException.class, e -> unauthorized(e.getMessage()));
+    }
+
+    /** 读取定时发信设置（与后台共用同一条 GoodnightSchedule）。 */
+    private Mono<ServerResponse> getSchedule(ServerRequest request) {
+        return requireAuth(request)
+            .flatMap(token -> extensionClient.fetch(GoodnightSchedule.class,
+                    GoodnightScheduleReconciler.SCHEDULE_NAME))
+            .map(task -> {
+                var spec = task.getSpec();
+                var status = task.getStatus();
+                return new ScheduleView(
+                    spec != null && spec.isEnabled(),
+                    spec == null ? "" : nz(spec.getSendAt()),
+                    spec == null ? "" : nz(spec.getCron()),
+                    spec == null ? "" : nz(spec.getMailSubject()),
+                    spec == null ? "" : nz(spec.getMailBody()),
+                    status == null ? "" : nz(status.getMessage()),
+                    status == null || status.getNextRunAt() == null ? "" : status.getNextRunAt(),
+                    status == null || status.getLastRunAt() == null ? "" : status.getLastRunAt());
+            })
+            .flatMap(this::ok)
+            .switchIfEmpty(Mono.defer(() -> ok(new ScheduleView(false, "", "0 0 21 * * *",
+                "", "", "", "", ""))))
+            .onErrorResume(UnauthorizedException.class, e -> unauthorized(e.getMessage()));
+    }
+
+    /** 保存定时发信设置；sendAt 与 cron 互斥（sendAt 优先则清空 cron）。 */
+    private Mono<ServerResponse> saveSchedule(ServerRequest request) {
+        return requireAuth(request)
+            .flatMap(token -> request.bodyToMono(ScheduleSaveRequest.class)
+                .flatMap(body -> extensionClient.fetch(GoodnightSchedule.class,
+                        GoodnightScheduleReconciler.SCHEDULE_NAME)
+                    .map(existing -> {
+                        var spec = existing.getSpec();
+                        if (spec == null) {
+                            spec = new GoodnightSchedule.Spec();
+                            existing.setSpec(spec);
+                        }
+                        spec.setEnabled(body.enabled());
+                        var sendAt = body.sendAt() == null ? "" : body.sendAt().trim();
+                        spec.setSendAt(sendAt);
+                        spec.setCron(sendAt.isEmpty()
+                            ? (body.cron() == null || body.cron().isBlank() ? "0 0 21 * * *" : body.cron())
+                            : "");
+                        spec.setMailSubject(body.subject() == null ? "" : body.subject());
+                        spec.setMailBody(body.body() == null ? "" : body.body());
+                        return existing;
+                    })
+                    .flatMap(extensionClient::update)))
+            .flatMap(saved -> ok(new OkView(true)))
+            .onErrorResume(UnauthorizedException.class, e -> unauthorized(e.getMessage()));
+    }
+
+    /** 校验 token；无效/过期拒绝。 */
+    private Mono<String> requireAuth(ServerRequest request) {
+        var token = request.headers().firstHeader(TOKEN_HEADER);
+        if (token == null || token.isBlank()) {
+            return Mono.error(new UnauthorizedException("请先输入授权码登录。"));
+        }
+        var exp = sessions.get(token);
+        if (exp == null || exp.isBefore(Instant.now())) {
+            sessions.remove(token);
+            return Mono.error(new UnauthorizedException("登录已过期，请重新输入授权码。"));
+        }
+        return Mono.just(token);
+    }
+
+    private Mono<ServerResponse> unauthorized(String message) {
+        return ServerResponse.status(401).contentType(MediaType.APPLICATION_JSON)
+            .bodyValue(new ErrorResponse(message));
+    }
+
+    private <T> Mono<ServerResponse> ok(T body) {
+        return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(body);
+    }
+
+    private static String nz(String s) {
+        return s == null ? "" : s;
+    }
+
+    public record LoginRequest(String code) {}
+    public record LoginView(String token, long expiresIn) {}
+    public record ItemView(String id, String nickname, String email, String school,
+                           String wall, String wish, String status, String createdAt) {}
+    public record StatsView(int total, int sent, int pending, String subject) {}
+    public record ScheduleView(boolean enabled, String sendAt, String cron, String subject,
+                               String body, String message, String nextRunAt, String lastRunAt) {}
+    public record ContentView(String subject, String body) {}
+    public record SendRequest(String subject, String body) {}
+    public record ScheduleSaveRequest(boolean enabled, String sendAt, String cron,
+                                      String subject, String body) {}
+    public record SendResultView(int sent, int failed, int total) {}
+    public record OkView(boolean ok) {}
+    public record ErrorResponse(String message) {}
+
+    static class UnauthorizedException extends RuntimeException {
+        UnauthorizedException(String message) { super(message); }
+    }
+}
