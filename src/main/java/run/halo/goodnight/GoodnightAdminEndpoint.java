@@ -135,11 +135,18 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 .bodyValue(new OkView(Boolean.TRUE.equals(ok))));
     }
 
+    /** 授权码回显掩码：非明文，避免 GET /settings 把发信台口令泄露给有读权限的角色。 */
+    private static final String CONSOLE_CODE_MASK = "******";
+
     private Mono<ServerResponse> getSettings(ServerRequest request) {
         return settingStore.get()
             .map(cfg -> {
                 // 文案补齐默认值，后台打开即可看到全部可编辑项
                 cfg.setTexts(GoodnightTexts.merge(cfg.getTexts()));
+                // 授权码只回显掩码，不回明文（保存时收到掩码会保留原值）
+                if (cfg.getConsoleCode() != null && !cfg.getConsoleCode().isEmpty()) {
+                    cfg.setConsoleCode(CONSOLE_CODE_MASK);
+                }
                 return cfg;
             })
             .flatMap(cfg -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
@@ -148,6 +155,17 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
 
     private Mono<ServerResponse> saveSettings(ServerRequest request) {
         return request.bodyToMono(GoodnightSetting.BasicConfig.class)
+            .flatMap(incoming -> {
+                // 前端回显的是掩码：原样保留已存口令，避免"改别的字段顺手清空授权码"。
+                if (CONSOLE_CODE_MASK.equals(incoming.getConsoleCode())) {
+                    return settingStore.get()
+                        .map(old -> {
+                            incoming.setConsoleCode(old.getConsoleCode());
+                            return incoming;
+                        });
+                }
+                return Mono.just(incoming);
+            })
             .flatMap(settingStore::save)
             .flatMap(cfg -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new OkView(true)));

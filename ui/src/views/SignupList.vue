@@ -1421,4 +1421,12 @@ async function handleTestMail() {
 .gn-account { padding: 16px; margin-bottom: 14px; border: 1px solid #e5dcf0; border-radius: 10px;
   background: #faf7fd; }
 .gn-account-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; color: #4a3a6a; }
+
+/* 窄屏自适应：后台侧栏宽度有限，两/三列栅格与固定最小宽会撑破容器。
+   宽屏（>900px）保持原布局不变，只在窄下来时收敛为单列 + 弹性宽。 */
+@media (max-width: 900px) {
+  .gn-two-col, .gn-three-col { grid-template-columns: 1fr; }
+  .gn-search, .gn-input { min-width: 0; width: 100%; }
+  .gn-text-row, .gn-text-row--wide { grid-template-columns: 1fr; gap: 6px; }
+}
 </style>
