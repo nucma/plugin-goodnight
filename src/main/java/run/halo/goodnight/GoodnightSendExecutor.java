@@ -36,10 +36,7 @@ public class GoodnightSendExecutor {
                 return mailService.sendBatch(signups, subject, body)
                     .flatMap(sendResult -> Mono.fromCallable(() -> {
                         var sentAt = Instant.now().toString();
-                        var sentEmails = signups.stream()
-                            .filter(s -> s.getSpec() != null && s.getSpec().getEmail() != null)
-                            .map(s -> s.getSpec().getEmail().trim().toLowerCase())
-                            .toList();
+                        var outcomes = sendResult.outcomes();
                         for (var signup : signups) {
                             client.fetch(Signup.class, signup.getMetadata().getName())
                                 .ifPresent(fresh -> {
@@ -48,12 +45,18 @@ public class GoodnightSendExecutor {
                                         return;
                                     }
                                     var email = spec.getEmail().trim().toLowerCase();
-                                    if (sentEmails.contains(email)) {
+                                    // 只把真正投递成功的邮箱标 SENT；失败/整批异常标 FAILED 并留原因，
+                                    // 保证失败者下次仍会被捞起重发，不再被误标「已发信」。
+                                    var ok = Boolean.TRUE.equals(outcomes.get(email));
+                                    if (ok) {
                                         spec.setStatus("SENT");
                                         spec.setSentAt(sentAt);
                                         spec.setFailReason(null);
-                                        client.update(fresh);
+                                    } else {
+                                        spec.setStatus("FAILED");
+                                        spec.setFailReason("邮件投递失败，请检查发信配置后重试");
                                     }
+                                    client.update(fresh);
                                 });
                         }
                         return new Result(sendResult.sent(), sendResult.failed(), signups.size());

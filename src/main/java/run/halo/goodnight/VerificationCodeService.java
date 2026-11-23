@@ -54,24 +54,27 @@ public class VerificationCodeService {
         </div>
         """;
 
+    /** 发码结果：区分限流、已派发、投递失败，避免把真实故障误报成「太频繁」。 */
+    public enum SendOutcome { SENT, THROTTLED, FAILED }
+
     private record CodeEntry(String code, Instant expiresAt) {}
 
     private final Map<String, CodeEntry> codes = new ConcurrentHashMap<>();
     private final Map<String, Instant> lastSent = new ConcurrentHashMap<>();
     private final SecureRandom random = new SecureRandom();
 
-    /** 生成并发送验证码。返回是否成功派发（不代表 SMTP 已送达）。 */
-    public Mono<Boolean> sendCode(String email) {
+    /** 生成并发送验证码。 */
+    public Mono<SendOutcome> sendCode(String email) {
         return sendCode(email, null);
     }
 
     /** 带学校参数的版本：独立 SMTP 时按学校选对应校墙的发信邮箱。 */
-    public Mono<Boolean> sendCode(String email, String school) {
-        var normalized = email.trim().toLowerCase();
+    public Mono<SendOutcome> sendCode(String email, String school) {
+        var normalized = email.trim().toLowerCase(java.util.Locale.ROOT);
         var now = Instant.now();
         var prev = lastSent.get(normalized);
         if (prev != null && prev.plus(SEND_INTERVAL).isAfter(now)) {
-            return Mono.just(false); // 60 秒内不允许重发
+            return Mono.just(SendOutcome.THROTTLED); // 60 秒内不允许重发
         }
         var code = String.format("%06d", random.nextInt(1000000));
         codes.put(normalized, new CodeEntry(code, now.plus(CODE_TTL)));
@@ -82,16 +85,19 @@ public class VerificationCodeService {
         return smtpMailService.sendOne(normalized, CODE_SUBJECT, html, school)
             .flatMap(sentBySmtp -> {
                 if (Boolean.TRUE.equals(sentBySmtp)) {
-                    return Mono.just(true);
+                    return Mono.just(SendOutcome.SENT);
                 }
                 return emitCode(normalized, code)
                     .subscribeOn(Schedulers.boundedElastic())
                     .timeout(Duration.ofSeconds(10))
-                    .thenReturn(true);
+                    .thenReturn(SendOutcome.SENT);
             })
             .onErrorResume(error -> {
                 log.warn("晚安计划验证码邮件派发失败: {}", error.toString());
-                return Mono.just(false);
+                // 投递失败：回滚码与限流时间戳，让用户可立即重试，不被误锁 60 秒。
+                codes.remove(normalized);
+                lastSent.remove(normalized);
+                return Mono.just(SendOutcome.FAILED);
             });
     }
 

@@ -3,6 +3,7 @@ package run.halo.goodnight;
 import static org.springdoc.webflux.core.fn.SpringdocRouteBuilder.route;
 
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -36,7 +37,8 @@ import run.halo.app.plugin.ApiVersion;
  *   <li>PUT  /plugins/PluginGoodnight/console/content    → 保存群发内容（需 token）</li>
  *   <li>POST /plugins/PluginGoodnight/console/send       → 立即群发（需 token）</li>
  * </ul>
- * 会话 token 存内存，重启失效；授权码来自后台设置 consoleCode，留空则禁止登录。</p>
+ * 会话 token 存内存，重启失效；授权码来自后台设置 consoleCode，留空则禁止登录。
+ * 登录有按 IP 的失败计数与临时锁定（见 {@link LoginGuard}），防授权码暴力破解。</p>
  */
 @Slf4j
 @Component
@@ -52,6 +54,7 @@ public class GoodnightConsoleEndpoint implements CustomEndpoint {
     private final GoodnightSignupService signupService;
     private final GoodnightSendExecutor sendExecutor;
     private final ReactiveExtensionClient extensionClient;
+    private final LoginGuard loginGuard;
 
     /** token -> 过期时间。 */
     private final Map<String, Instant> sessions = new ConcurrentHashMap<>();
@@ -115,8 +118,13 @@ public class GoodnightConsoleEndpoint implements CustomEndpoint {
         }
     }
 
-    /** 校验授权码，成功签发 token。 */
+    /** 校验授权码，成功签发 token；带按 IP 的临时锁定与常量时间比较。 */
     private Mono<ServerResponse> login(ServerRequest request) {
+        var ip = clientIp(request);
+        var lockedFor = loginGuard.lockedSeconds(ip);
+        if (lockedFor > 0) {
+            return tooManyRequests("尝试次数过多，请 " + humanMinutes(lockedFor) + "后再试。");
+        }
         return request.bodyToMono(LoginRequest.class)
             .defaultIfEmpty(new LoginRequest(""))
             .flatMap(body -> setting.get().flatMap(cfg -> {
@@ -125,13 +133,46 @@ public class GoodnightConsoleEndpoint implements CustomEndpoint {
                 if (expected == null || expected.isBlank()) {
                     return unauthorized("尚未设置发信台授权码，请先在后台设置。");
                 }
-                if (!expected.trim().equals(input)) {
+                // 常量时间比较，避免按字符逐位比对泄露授权码前缀（时序侧信道）。
+                if (!constantTimeEquals(expected.trim(), input)) {
+                    var locked = loginGuard.recordFailure(ip);
+                    if (locked) {
+                        return tooManyRequests("连续输错次数过多，已锁定 "
+                            + LoginGuard.LOCK.toMinutes() + " 分钟，请稍后再试。");
+                    }
                     return unauthorized("授权码错误，请重试。");
                 }
+                loginGuard.recordSuccess(ip);
                 var token = UUID.randomUUID().toString().replace("-", "");
                 sessions.put(token, Instant.now().plus(TOKEN_TTL));
                 return ok(new LoginView(token, TOKEN_TTL.toSeconds()));
             }));
+    }
+
+    /** 常量时间字符串比较（长度不等时也走完整比较，降低时序差异）。 */
+    private static boolean constantTimeEquals(String a, String b) {
+        var left = a.getBytes(StandardCharsets.UTF_8);
+        var right = b.getBytes(StandardCharsets.UTF_8);
+        return MessageDigest.isEqual(left, right);
+    }
+
+    /** 取客户端 IP：可信代理读 XFF 右值，与公开端点口径一致。 */
+    private static String clientIp(ServerRequest request) {
+        var xff = request.headers().firstHeader("X-Forwarded-For");
+        if (xff != null && !xff.isBlank()) {
+            var parts = xff.split(",");
+            var candidate = parts[parts.length - 1].trim();
+            if (!candidate.isEmpty()) {
+                return candidate;
+            }
+        }
+        var remote = request.remoteAddress().orElse(null);
+        return remote == null ? "unknown" : remote.getAddress().getHostAddress();
+    }
+
+    private static String humanMinutes(long seconds) {
+        var minutes = Math.max(1, (seconds + 59) / 60);
+        return minutes + " 分钟";
     }
 
     private Mono<ServerResponse> signups(ServerRequest request) {
@@ -258,6 +299,11 @@ public class GoodnightConsoleEndpoint implements CustomEndpoint {
 
     private Mono<ServerResponse> unauthorized(String message) {
         return ServerResponse.status(401).contentType(MediaType.APPLICATION_JSON)
+            .bodyValue(new ErrorResponse(message));
+    }
+
+    private Mono<ServerResponse> tooManyRequests(String message) {
+        return ServerResponse.status(429).contentType(MediaType.APPLICATION_JSON)
             .bodyValue(new ErrorResponse(message));
     }
 

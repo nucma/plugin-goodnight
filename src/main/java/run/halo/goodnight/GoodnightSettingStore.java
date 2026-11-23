@@ -1,5 +1,6 @@
 package run.halo.goodnight;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.HashMap;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -8,7 +9,6 @@ import reactor.core.publisher.Mono;
 import run.halo.app.extension.ConfigMap;
 import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
-import run.halo.app.infra.utils.JsonUtils;
 
 /**
  * 把 BasicConfig 读写到插件 ConfigMap 的 basic 键。
@@ -27,6 +27,10 @@ public class GoodnightSettingStore {
 
     private final ReactiveExtensionClient client;
 
+    // 自建 mapper：既不依赖 Spring 注入的 bean（插件上下文隔离，注入会启动 FAILED），
+    // 也不用 Halo 标记 removal 的 JsonUtils。BasicConfig 全是 String/数字/集合，裸 mapper 足够。
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
     /** 读取配置（与 ReactiveSettingFetcher 读同一份数据）。 */
     public Mono<GoodnightSetting.BasicConfig> get() {
         return client.fetch(ConfigMap.class, CONFIG_MAP_NAME)
@@ -36,7 +40,7 @@ public class GoodnightSettingStore {
                     return GoodnightSetting.defaults();
                 }
                 try {
-                    var cfg = JsonUtils.jsonToObject(raw, GoodnightSetting.BasicConfig.class);
+                    var cfg = MAPPER.readValue(raw, GoodnightSetting.BasicConfig.class);
                     return cfg == null ? GoodnightSetting.defaults() : normalize(cfg);
                 } catch (Exception e) {
                     log.warn("解析晚安计划配置失败，按默认配置处理: {}", e.toString());
@@ -50,7 +54,12 @@ public class GoodnightSettingStore {
     /** 保存配置：合并默认值后写入 basic 键。 */
     public Mono<GoodnightSetting.BasicConfig> save(GoodnightSetting.BasicConfig input) {
         var cfg = normalize(input == null ? new GoodnightSetting.BasicConfig() : input);
-        var json = JsonUtils.objectToJson(cfg);
+        final String json;
+        try {
+            json = MAPPER.writeValueAsString(cfg);
+        } catch (Exception e) {
+            throw new IllegalStateException("序列化晚安计划配置失败", e);
+        }
         return client.fetch(ConfigMap.class, CONFIG_MAP_NAME)
             .flatMap(existing -> {
                 var data = existing.getData() == null ? new HashMap<String, String>() : new HashMap<>(existing.getData());

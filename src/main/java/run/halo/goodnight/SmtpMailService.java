@@ -18,7 +18,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
-import run.halo.app.infra.utils.JsonUtils;
 
 /**
  * 独立 SMTP 发信（不依赖 Halo 通知中心/邮件插件）。

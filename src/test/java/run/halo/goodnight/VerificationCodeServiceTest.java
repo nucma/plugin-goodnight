@@ -1,0 +1,48 @@
+package run.halo.goodnight;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+import org.junit.jupiter.api.Test;
+import reactor.core.publisher.Mono;
+import run.halo.app.notification.NotificationCenter;
+import run.halo.app.notification.NotificationReasonEmitter;
+
+/** 发码三态与失败回滚单测。 */
+class VerificationCodeServiceTest {
+
+    private VerificationCodeService service(SmtpMailService smtp) {
+        return new VerificationCodeService(
+            mock(NotificationCenter.class),
+            mock(NotificationReasonEmitter.class),
+            smtp);
+    }
+
+    @Test
+    void 投递失败返回FAILED且可立即重试() {
+        var smtp = mock(SmtpMailService.class);
+        // 第一次投递抛错，第二次成功
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
+            .thenReturn(Mono.error(new RuntimeException("SMTP down")))
+            .thenReturn(Mono.just(true));
+        var service = service(smtp);
+
+        assertEquals(VerificationCodeService.SendOutcome.FAILED,
+            service.sendCode("AA@QQ.com", "某大学").block(), "投递失败应返回 FAILED，不是「太频繁」");
+        // 失败回滚后再次发码不应被 60 秒限流挡住
+        assertEquals(VerificationCodeService.SendOutcome.SENT,
+            service.sendCode("aa@qq.com", "某大学").block(), "大小写不同的同邮箱应立即可重试");
+    }
+
+    @Test
+    void 限流内重复发码返回THROTTLED() {
+        var smtp = mock(SmtpMailService.class);
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
+            .thenReturn(Mono.just(true));
+        var service = service(smtp);
+        assertEquals(VerificationCodeService.SendOutcome.SENT, service.sendCode("x@qq.com").block());
+        assertEquals(VerificationCodeService.SendOutcome.THROTTLED,
+            service.sendCode("x@qq.com").block(), "60 秒内重发应返回 THROTTLED");
+    }
+}

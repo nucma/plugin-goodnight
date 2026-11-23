@@ -41,8 +41,17 @@ public class GoodnightMailService {
     private final NotificationReasonEmitter notificationReasonEmitter;
     private final SmtpMailService smtpMailService;
 
-    /** 批量发信结果。 */
-    public record SendResult(int sent, int failed) {}
+    /**
+     * 批量发信结果。
+     *
+     * @param outcomes 邮箱（小写）→ 是否投递成功。供执行器逐人回写状态，
+     *                 避免把发送失败者误标为已发信。整批异常时为空 Map。
+     */
+    public record SendResult(int sent, int failed, Map<String, Boolean> outcomes) {
+        public SendResult(int sent, int failed) {
+            this(sent, failed, Map.of());
+        }
+    }
 
     /**
      * 给一批报名者发信。subject/body 为本次邮件内容（body 支持 HTML）。
@@ -85,20 +94,29 @@ public class GoodnightMailService {
                     .onErrorResume(error -> {
                         log.warn("晚安邮件派发失败（{}）: {}", email, error.toString());
                         return Mono.just(false);
-                    });
+                    })
+                    // 带上邮箱，供上层逐人回写状态；false 表示该邮箱投递失败。
+                    .map(ok -> Map.entry(email, Boolean.TRUE.equals(ok)));
             })
-            .reduce(new int[]{0, 0}, (acc, ok) -> {
-                if (Boolean.TRUE.equals(ok)) {
-                    acc[0]++;
-                } else {
-                    acc[1]++;
+            .collectMap(Map.Entry::getKey, Map.Entry::getValue)
+            .map(outcomes -> {
+                int sent = 0;
+                int failed = 0;
+                for (var ok : outcomes.values()) {
+                    if (Boolean.TRUE.equals(ok)) {
+                        sent++;
+                    } else {
+                        failed++;
+                    }
                 }
-                return acc;
+                return new SendResult(sent, failed, outcomes);
             })
-            .map(acc -> new SendResult(acc[0], acc[1]))
             .subscribeOn(Schedulers.boundedElastic())
             .timeout(Duration.ofMinutes(10))
-            .onErrorReturn(new SendResult(0, emailToSchool.size()));
+            // 整批异常：各邮箱都按失败回写，执行器可据此保留 FAILED 状态供补发。
+            .onErrorReturn(new SendResult(0, emailToSchool.size(),
+                emailToSchool.keySet().stream()
+                    .collect(java.util.stream.Collectors.toMap(email -> email, email -> false))));
     }
 
     /** 把后台填写的正文包装成完整 HTML 邮件；正文本身即为 HTML，原样保留。 */

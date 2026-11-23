@@ -158,11 +158,14 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                     .then(ensureQuotaAvailable(probe))
                     .then(Mono.defer(() -> codeService.sendCode(email, school)));
             })
-            .flatMap(sent -> sent
-                ? ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                    .bodyValue(new OkView(true, "验证码已发送，请查收邮件"))
-                : ServerResponse.status(429).contentType(MediaType.APPLICATION_JSON)
-                    .bodyValue(new ErrorResponse("发送过于频繁，请 60 秒后再试")))
+            .flatMap(outcome -> switch (outcome) {
+                case SENT -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new OkView(true, "验证码已发送，请查收邮件"));
+                case THROTTLED -> ServerResponse.status(429).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorResponse("发送过于频繁，请 60 秒后再试"));
+                case FAILED -> ServerResponse.status(503).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorResponse("验证码邮件发送失败，请稍后重试或联系管理员"));
+            })
             .onErrorResume(SchoolNotAllowedException.class, e -> ServerResponse.status(403)
                 .contentType(MediaType.APPLICATION_JSON).bodyValue(new ErrorResponse(e.getMessage())))
             .onErrorResume(QuotaFullException.class, e -> ServerResponse.status(403)
@@ -317,10 +320,10 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         return Mono.just(body);
     }
 
-    /** 同一邮箱只允许报名一次。 */
+    /** 同一邮箱只允许报名一次（大小写归一，与验证码/落库口径一致）。 */
     private Mono<Void> ensureNotDuplicate(SignupRequest body) {
         var options = ListOptions.builder()
-            .andQuery(equal("spec.email", body.email()))
+            .andQuery(equal("spec.email", normalizeEmail(body.email())))
             .build();
         return client.listAll(Signup.class, options, null)
             .collectList()
@@ -410,7 +413,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         metadata.setCreationTimestamp(Instant.now());
         signup.setMetadata(metadata);
         var spec = new Signup.SignupSpec();
-        spec.setEmail(body.email());
+        spec.setEmail(normalizeEmail(body.email()));
         spec.setNickname(body.nickname());
         spec.setSchool(body.school());
         spec.setWall(body.wall());
@@ -442,6 +445,11 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         }
         var remote = request.remoteAddress().orElse(null);
         return remote == null ? "unknown" : remote.getAddress().getHostAddress();
+    }
+
+    /** 邮箱归一：去空白 + 转小写。落库、查重、验证码三处统一走这里。 */
+    static String normalizeEmail(String value) {
+        return value == null ? "" : value.trim().toLowerCase(java.util.Locale.ROOT);
     }
 
     private static boolean isEmail(String value) {
