@@ -546,6 +546,9 @@ function toggleAccountSchool(acc: MailAccount, school: string) {
 }
 
 const textKeys = computed(() => Object.keys(textLabels.value));
+/** 隐私说明相关键单独成组：全文较长，放在文案面板最上方 */
+const privacyKeys = computed(() => textKeys.value.filter((k) => k.startsWith("privacy.")));
+const otherTextKeys = computed(() => textKeys.value.filter((k) => !k.startsWith("privacy.")));
 function resetText(key: string) {
   // 从公开配置里拿默认值做兜底重置（后台未存时为默认）
   const def = config.value?.texts?.[key];
@@ -939,7 +942,34 @@ async function handleTestMail() {
         <div v-show="settingsTab === 'texts'" class="gn-form-card">
           <h3 class="gn-card-title">前台文案</h3>
           <p class="gn-help">报名页上的所有文字都可以在这里修改，支持 HTML 的项已标注。修改后前台立即生效。</p>
-          <div class="gn-text-row" v-for="key in textKeys" :key="key">
+
+          <template v-if="privacyKeys.length">
+            <h4 class="gn-text-group-title">隐私说明（报名页弹层全文）</h4>
+            <p class="gn-help">
+              报名页「我已阅读并同意《隐私说明》」与表单下方链接点开的弹层，正文即下方的 privacy.html。
+              支持 HTML，建议沿用 h4 分节、ul 列点、b 加粗；留空则弹层正文为空。
+            </p>
+            <div
+              v-for="key in privacyKeys"
+              :key="key"
+              :class="['gn-text-row', { 'gn-text-row--wide': key === 'privacy.html' }]"
+            >
+              <div class="gn-text-label">
+                <span>{{ textLabels[key] || key }}</span>
+                <code>{{ key }}</code>
+                <button class="gn-link" type="button" @click="resetText(key)">还原默认</button>
+              </div>
+              <textarea
+                v-model="settings.texts[key]"
+                class="gn-text-input"
+                :rows="key === 'privacy.html' ? 16 : 2"
+                :placeholder="key"
+              ></textarea>
+            </div>
+          </template>
+
+          <h4 class="gn-text-group-title">页面其他文案</h4>
+          <div class="gn-text-row" v-for="key in otherTextKeys" :key="key">
             <div class="gn-text-label">
               <span>{{ textLabels[key] || key }}</span>
               <code>{{ key }}</code>
@@ -1375,6 +1405,11 @@ async function handleTestMail() {
 .gn-dd-item--btn.sel { background: #f5f0fb; }
 .gn-text-row { display: grid; grid-template-columns: 220px 1fr; gap: 14px; padding: 12px 0;
   border-bottom: 1px solid #f1edf6; align-items: start; }
+/* 隐私说明整段正文：独占一行，方便长文编辑 */
+.gn-text-group-title { margin: 18px 0 4px; font-size: 14px; font-weight: 600; color: #4a3a6a; }
+.gn-text-group-title:first-of-type { margin-top: 4px; }
+.gn-text-row--wide { grid-template-columns: 180px 1fr; }
+.gn-text-row--wide .gn-text-input { min-height: 300px; line-height: 1.7; font-size: 12.5px; }
 .gn-text-label { display: flex; flex-direction: column; gap: 3px; }
 .gn-text-label span { font-size: 13px; font-weight: 600; color: #6b5a80; }
 .gn-text-label code { font-size: 11px; color: #a193b8; }
