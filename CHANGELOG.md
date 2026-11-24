@@ -1,5 +1,20 @@
 # CHANGELOG
 
+## 0.0.11（2026-11-24）
+
+### 修复（小）
+
+- 修复独立 SMTP 在 Halo 插件环境必然失败的问题：`jakarta.mail` 通过线程上下文类加载器查找 `StreamProvider`，插件线程 TCCL 指向主程序加载器，找不到插件 jar 内的服务声明，报 `Cannot load interface jakarta.mail.util.StreamProvider as ServiceLoader`，每次发信都静默回退通知中心。投递期间切换到插件加载器，结束无条件还原。
+- 补 TCCL 切换与还原单测。
+
+## 0.0.10（2026-11-24）
+
+### 修复（小）
+
+- 修复邮件正文模板崩溃：CSS 渐变中的 `0%,#...` 被 `String.formatted()` 当格式符解析，测试邮件与批量群发全部抛 `FormatFlagsConversionMismatchException`。改用单次扫描的占位符替换，正文里的 `%`、`{...}` 与 HTML 均原样保留。
+- 修复配置反序列化：`settings.yaml` 的历史假字段 `settingsLocation` 写进 ConfigMap 后，严格反序列化让整份配置回落到默认值、SMTP 发信账号被丢弃。DTO 声明忽略未知字段，读取端同步放宽，并移除假字段。
+- 补单测覆盖含 `%` 的邮件模板与含未知字段的配置读取。
+
 ## 0.0.9（2026-11-24）
 
 ### 修复（小）

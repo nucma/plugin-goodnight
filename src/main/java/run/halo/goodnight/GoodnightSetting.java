@@ -1,5 +1,6 @@
 package run.halo.goodnight;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -23,6 +24,9 @@ public class GoodnightSetting {
 
     private final ReactiveSettingFetcher settingFetcher;
 
+    // Halo 原生设置页与自定义后台共用同一份 ConfigMap；历史字段（如 settingsLocation）
+    // 会让整份配置反序列化失败，连带丢掉 SMTP 配置。对未知字段保持宽松。
+    @JsonIgnoreProperties(ignoreUnknown = true)
     @Data
     public static class BasicConfig {
         /** 报名是否开放。 */
@@ -75,6 +79,7 @@ public class GoodnightSetting {
     }
 
     /** 单个发信邮箱账号（对应一个校墙的 QQ 邮箱）。 */
+    @JsonIgnoreProperties(ignoreUnknown = true)
     @Data
     public static class MailAccount {
         /** 账号唯一 id。 */

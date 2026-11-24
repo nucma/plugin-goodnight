@@ -4,13 +4,8 @@ metadata:
   name: plugin-goodnight-settings
 spec:
   forms:
+    # 全部设置都在后台侧栏「晚安计划」页面。这里不放假字段：
+    # 表单默认值会被写进 ConfigMap，历史字段曾导致整份配置反序列化失败。
     - group: basic
       label: 晚安计划
-      formSchema:
-        - $formkit: text
-          name: settingsLocation
-          key: settingsLocation
-          label: 设置入口
-          help: 所有设置（报名开关、校墙白名单、名额、前台文案、发信邮箱、定时发信）请在后台侧栏「晚安计划」页面中操作，此处无需填写。
-          value: "请在侧栏「晚安计划」页面设置"
-          disabled: true
+      formSchema: []

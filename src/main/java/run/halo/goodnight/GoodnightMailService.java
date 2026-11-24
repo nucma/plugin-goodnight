@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -36,6 +37,21 @@ public class GoodnightMailService {
 
     private static final Pattern EMAIL_PATTERN =
         Pattern.compile("^[^@\\s,;]+@[^@\\s,;]+\\.[^@\\s,;]{2,}$");
+
+    // 不用 String.formatted：正文是运营填写的 HTML，里面的 % 会被当成格式符解析
+    // （CSS 渐变 0%,#xxx 曾直接抛 FormatFlagsConversionMismatchException）。
+    // 用单次扫描的占位符替换，顺带避免正文里出现占位符时被二次替换。
+    private static final Pattern MAIL_TOKEN = Pattern.compile("\\{\\{(TITLE|BODY)\\}\\}");
+    private static final String MAIL_TEMPLATE = """
+        <div style="max-width:640px;margin:0 auto;padding:8px;background:linear-gradient(180deg,#2b2a5e 0%,#6b4a7a 55%,#c8786a 100%);border-radius:14px;">
+          <div style="background:rgba(255,255,255,.97);border-radius:10px;padding:32px 28px;">
+            <div style="font-size:12px;letter-spacing:2px;color:#a99bbd;">NUCMA · 晚安计划</div>
+            <h2 style="margin:14px 0 18px;font-size:21px;color:#4a3a6a;">{{TITLE}}</h2>
+            <div style="margin:0;padding-top:16px;border-top:1px solid #eee;font-size:15px;line-height:1.9;color:#3b3450;">{{BODY}}</div>
+            <div style="margin-top:24px;font-size:13px;color:#9a8fae;text-align:right;">—— 全国高校自媒体联盟</div>
+          </div>
+        </div>
+        """;
 
     private final NotificationCenter notificationCenter;
     private final NotificationReasonEmitter notificationReasonEmitter;
@@ -120,17 +136,17 @@ public class GoodnightMailService {
     }
 
     /** 把后台填写的正文包装成完整 HTML 邮件；正文本身即为 HTML，原样保留。 */
-    private static String wrapHtml(String title, String body) {
-        return """
-            <div style="max-width:640px;margin:0 auto;padding:8px;background:linear-gradient(180deg,#2b2a5e 0%,#6b4a7a 55%,#c8786a 100%);border-radius:14px;">
-              <div style="background:rgba(255,255,255,.97);border-radius:10px;padding:32px 28px;">
-                <div style="font-size:12px;letter-spacing:2px;color:#a99bbd;">NUCMA · 晚安计划</div>
-                <h2 style="margin:14px 0 18px;font-size:21px;color:#4a3a6a;">%s</h2>
-                <div style="margin:0;padding-top:16px;border-top:1px solid #eee;font-size:15px;line-height:1.9;color:#3b3450;">%s</div>
-                <div style="margin-top:24px;font-size:13px;color:#9a8fae;text-align:right;">—— 全国高校自媒体联盟</div>
-              </div>
-            </div>
-            """.formatted(escapeHtml(title), body);
+    static String wrapHtml(String title, String body) {
+        var out = new StringBuilder(MAIL_TEMPLATE.length() + (body == null ? 0 : body.length()));
+        var matcher = MAIL_TOKEN.matcher(MAIL_TEMPLATE);
+        while (matcher.find()) {
+            var replacement = "TITLE".equals(matcher.group(1))
+                ? escapeHtml(title)
+                : (body == null ? "" : body);
+            matcher.appendReplacement(out, Matcher.quoteReplacement(replacement));
+        }
+        matcher.appendTail(out);
+        return out.toString();
     }
 
     private static String escapeHtml(String s) {
