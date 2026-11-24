@@ -158,16 +158,7 @@ public class GoodnightConsoleEndpoint implements CustomEndpoint {
 
     /** 取客户端 IP：可信代理读 XFF 右值，与公开端点口径一致。 */
     private static String clientIp(ServerRequest request) {
-        var xff = request.headers().firstHeader("X-Forwarded-For");
-        if (xff != null && !xff.isBlank()) {
-            var parts = xff.split(",");
-            var candidate = parts[parts.length - 1].trim();
-            if (!candidate.isEmpty()) {
-                return candidate;
-            }
-        }
-        var remote = request.remoteAddress().orElse(null);
-        return remote == null ? "unknown" : remote.getAddress().getHostAddress();
+        return ClientIpUtils.of(request);
     }
 
     private static String humanMinutes(long seconds) {

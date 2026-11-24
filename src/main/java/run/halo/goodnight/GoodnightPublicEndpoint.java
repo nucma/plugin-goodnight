@@ -435,16 +435,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
 
     /** 取客户端 IP（直连 socket 地址；可信代理读 XFF 右值）。 */
     private static String clientIp(ServerRequest request) {
-        var xff = request.headers().firstHeader("X-Forwarded-For");
-        if (xff != null && !xff.isBlank()) {
-            var parts = xff.split(",");
-            var candidate = parts[parts.length - 1].trim();
-            if (!candidate.isEmpty()) {
-                return candidate;
-            }
-        }
-        var remote = request.remoteAddress().orElse(null);
-        return remote == null ? "unknown" : remote.getAddress().getHostAddress();
+        return ClientIpUtils.of(request);
     }
 
     /** 邮箱归一：去空白 + 转小写。落库、查重、验证码三处统一走这里。 */
