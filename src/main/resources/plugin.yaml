@@ -3,7 +3,7 @@ kind: Plugin
 metadata:
   name: PluginGoodnight
 spec:
-  version: 0.0.11
+  version: 0.0.12
   requires: ">=2.27.0"
   author:
     name: chenhufei
