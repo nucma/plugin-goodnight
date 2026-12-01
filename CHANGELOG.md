@@ -1,5 +1,40 @@
 # CHANGELOG
 
+## 0.0.12（2026-12-01 补记）· 页面模板切换 / 晚安内容 20 字下限
+
+> 本批是 `cqxql` 推送的增量（本地 main @ `e07df08`），沿用 **0.0.12** 未升版；远程 0.0.11（SMTP/TCCL 与模板占位符修复）、0.0.12（验证码邮件标题带码）已 rebase 合入，未被覆盖。
+
+### 改了什么
+
+1. 插件后台「晚安计划 → 设置」页新增「页面模板」卡片，可切换 `/goodnight` 主页面使用的主题模板（原版 / 喜茶拙趣风 / 星夜手记）。
+2. 新增后台接口 `GET/PUT /apis/goodnight.plugin.halo.run/v1alpha1/page-template`，只写白名单模板，改的是单页 `spec.template`，不改主题文件。
+3. 报名接口给「写一句晚安」加 20 字下限，与前台校验一致。
+4. `roleTemplate.yaml` 给 view 角色加 `page-template` 的 `get`、manage 角色加 `update`。
+
+### 具体改了什么
+
+1. `GoodnightAdminEndpoint.java`
+   - 注入 `ReactiveExtensionClient`，`fetch(SinglePage.class, "goodnight")` 读取当前模板；`savePageTemplate()` 白名单为 `page_goodnight.html` / `page_goodnight_heytea.html` / `page_goodnight_starry.html`，其它值直接拒绝。
+   - 新增 `PageTemplateView(template, pageName)` / `PageTemplateRequest(template)` / `ErrorMessage(message)` 三个 record。
+2. `ui/src/api/signups.ts`、`ui/src/views/SignupList.vue`
+   - 新增 `getPageTemplate()` / `savePageTemplate()`；设置页「基础」子 tab 顶部加三张模板卡，点选即保存，当前项高亮；三卡文案对应原版 / 喜茶拙趣风 / 星夜手记。
+3. `GoodnightPublicEndpoint.java`
+   - `WISH_MIN = 20`、`WISH_MAX = 20000`；`wish` 去空白后不足 20 字返回「晚安内容至少要写 20 个字」，实测 2 字被拒、25 字通过字段校验（继续走验证码）。
+4. `extensions/roleTemplate.yaml`
+   - view 角色 `resources` 增 `page-template`（`get`）；manage 角色增 `page-template`（`update`）。
+
+### 影响面
+
+- 后台：设置页多一组模板切换卡片；旧权限角色需重新加载才看到新资源权限。
+- 前台：`/goodnight` 所用模板随切换变化；`/goodnight-starry` 是独立页面，不受切换影响。
+- 报名：晚安内容少于 20 字新增后端拦截，旧的长文本报名不受影响；主题侧 heytea 模板已同步前端校验。
+- 数据：无新增字段；单页 `spec.template` 是 Halo 原生字段。
+
+### 回退
+
+- 后台把模板切回「晚安计划报名」即恢复原本 `/goodnight`。
+- 代码 `git revert e07df08` 回到 rebase 后的 0.0.12；若只需关掉 20 字限制，把 `WISH_MIN` 改回原值即可。
+
 ## 0.0.12（2026-11-25）
 
 ### 优化（小）
