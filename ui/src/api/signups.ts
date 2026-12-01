@@ -67,6 +67,26 @@ export async function saveSettings(settings: GoodnightSettings): Promise<void> {
   });
 }
 
+/** 晚安计划主页面当前使用的主题模板 */
+export interface PageTemplateInfo {
+  template: string | null;
+  pageName: string;
+}
+
+export async function getPageTemplate(): Promise<PageTemplateInfo> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/page-template`);
+  return data as PageTemplateInfo;
+}
+
+/** 切换晚安计划主页面的主题模板 */
+export async function savePageTemplate(template: string): Promise<void> {
+  await axiosInstance.put(
+    `${ADMIN_URL}/page-template`,
+    { template },
+    { headers: { "Content-Type": "application/json" } }
+  );
+}
+
 /** 前台文案项的中文说明 */
 export async function getTextLabels(): Promise<Record<string, string>> {
   try {

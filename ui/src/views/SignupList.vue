@@ -21,6 +21,8 @@ import {
   getSwapPairs,
   listSignups,
   saveSettings,
+  getPageTemplate,
+  savePageTemplate,
   sendNow,
   testMail,
   updateSchedule,
@@ -273,6 +275,7 @@ onMounted(() => {
   fetchSchedule();
   refreshStats();
   loadSettings();
+  loadPageTemplate();
   document.addEventListener("click", closeSchoolDropOnOutside);
 });
 watch(tab, (value) => {
@@ -519,6 +522,46 @@ async function handleSaveSettings() {
   }
 }
 
+// ===== 页面模板（切换 /goodnight 单页使用的主题模板）=====
+type TemplateKey = "original" | "heytea" | "starry";
+const TEMPLATE_FILES: Record<TemplateKey, string> = {
+  original: "page_goodnight.html",
+  heytea: "page_goodnight_heytea.html",
+  starry: "page_goodnight_starry.html",
+};
+const TEMPLATE_OPTIONS: { key: TemplateKey; name: string; desc: string }[] = [
+  { key: "original", name: "原版晚安计划", desc: "默认的报名页，简洁暖心" },
+  { key: "heytea", name: "喜茶拙趣风", desc: "手绘稚笔、月亮升起的浅色海报页" },
+  { key: "starry", name: "星夜手记", desc: "深空夜景融合手绘的报名页" },
+];
+const currentTemplate = ref<TemplateKey | "">("");
+const templateSaving = ref(false);
+async function loadPageTemplate() {
+  try {
+    const info = await getPageTemplate();
+    const hit = (Object.keys(TEMPLATE_FILES) as TemplateKey[]).find(
+      (k) => TEMPLATE_FILES[k] === info.template
+    );
+    currentTemplate.value = hit || "";
+  } catch (error) {
+    console.error("读取页面模板失败", error);
+  }
+}
+async function chooseTemplate(key: TemplateKey) {
+  if (templateSaving.value || currentTemplate.value === key) return;
+  templateSaving.value = true;
+  try {
+    await savePageTemplate(TEMPLATE_FILES[key]);
+    currentTemplate.value = key;
+    Toast.success("页面模板已切换，刷新前台即可看到新样式");
+  } catch (error) {
+    console.error("切换页面模板失败", error);
+    Toast.error("切换失败，请确认主题已安装且模板文件存在");
+  } finally {
+    templateSaving.value = false;
+  }
+}
+
 function newAccount(): MailAccount {
   return {
     id: "acc-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
@@ -762,7 +805,25 @@ async function handleTestMail() {
       <div v-else-if="settings" class="gn-settings">
         <!-- 报名与准入 -->
         <div v-show="settingsTab === 'basic'" class="gn-form-card">
-          <h3 class="gn-card-title">报名开关与名额</h3>
+          <h3 class="gn-card-title">页面模板</h3>
+          <p class="gn-help">选择「晚安计划」主页面（/goodnight）使用的样式。切换后前台刷新即可看到，原版可随时切回。</p>
+          <div class="gn-tpl-grid">
+            <button
+              v-for="opt in TEMPLATE_OPTIONS"
+              :key="opt.key"
+              type="button"
+              :class="['gn-tpl-card', { active: currentTemplate === opt.key }]"
+              :disabled="templateSaving"
+              @click="chooseTemplate(opt.key)"
+            >
+              <span class="gn-tpl-radio"></span>
+              <b>{{ opt.name }}</b>
+              <span class="gn-tpl-desc">{{ opt.desc }}</span>
+            </button>
+          </div>
+          <p v-if="!currentTemplate" class="gn-help">当前模板不在可选范围内（可能主题尚未升级），请主题更新后再切换。</p>
+
+          <h3 class="gn-card-title gn-mt">报名开关与名额</h3>
           <div class="gn-switch-grid">
             <div class="gn-switch-cell">
               <div class="gn-switch-meta"><b>开放报名</b><span>关闭后前台无法提交</span></div>
@@ -1422,11 +1483,27 @@ async function handleTestMail() {
   background: #faf7fd; }
 .gn-account-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; color: #4a3a6a; }
 
+/* 页面模板选择卡片 */
+.gn-tpl-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 10px; }
+.gn-tpl-card { position: relative; display: flex; flex-direction: column; gap: 5px; align-items: flex-start;
+  text-align: left; padding: 14px 14px 12px 34px; border: 1px solid #e5dcf0; border-radius: 10px;
+  background: #fff; cursor: pointer; transition: border-color .15s, background .15s, box-shadow .15s; }
+.gn-tpl-card:hover:not(:disabled) { border-color: #b9a5d1; }
+.gn-tpl-card:disabled { cursor: wait; opacity: .7; }
+.gn-tpl-card.active { border-color: #6d4f96; background: #f5f0fb; box-shadow: inset 0 0 0 1px #6d4f96; }
+.gn-tpl-card b { font-size: 13px; color: #4a3a6a; }
+.gn-tpl-card.active b { color: #6d4f96; }
+.gn-tpl-desc { font-size: 11px; color: #a79bb9; line-height: 1.5; }
+.gn-tpl-radio { position: absolute; left: 12px; top: 17px; width: 14px; height: 14px;
+  border: 1.5px solid #c7bad9; border-radius: 50%; }
+.gn-tpl-card.active .gn-tpl-radio { border-color: #6d4f96; box-shadow: inset 0 0 0 3px #fff; background: #6d4f96; }
+
 /* 窄屏自适应：后台侧栏宽度有限，两/三列栅格与固定最小宽会撑破容器。
    宽屏（>900px）保持原布局不变，只在窄下来时收敛为单列 + 弹性宽。 */
 @media (max-width: 900px) {
   .gn-two-col, .gn-three-col { grid-template-columns: 1fr; }
   .gn-search, .gn-input { min-width: 0; width: 100%; }
   .gn-text-row, .gn-text-row--wide { grid-template-columns: 1fr; gap: 6px; }
+  .gn-tpl-grid { grid-template-columns: 1fr; }
 }
 </style>

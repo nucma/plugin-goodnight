@@ -60,6 +60,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
     static final int NICK_MAX = 60;
+    static final int WISH_MIN = 20;
     static final int WISH_MAX = 20000;
     static final int SCHOOL_MAX = 120;
     static final int WALL_MAX = 120;
@@ -301,6 +302,10 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             return Mono.error(new IllegalArgumentException("填写内容过长"));
         }
         var wish = body.wish() == null ? "" : body.wish().trim();
+        if (wish.length() < WISH_MIN) {
+            return Mono.error(new IllegalArgumentException("晚安内容至少要写 "
+                + WISH_MIN + " 个字"));
+        }
         if (wish.length() > WISH_MAX) {
             return Mono.error(new IllegalArgumentException("晚安内容不能超过 "
                 + WISH_MAX + " 字"));

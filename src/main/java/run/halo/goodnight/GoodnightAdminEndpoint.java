@@ -16,8 +16,10 @@ import org.springframework.web.reactive.function.server.RouterFunction;
 import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
 import reactor.core.publisher.Mono;
+import run.halo.app.core.extension.content.SinglePage;
 import run.halo.app.core.extension.endpoint.CustomEndpoint;
 import run.halo.app.extension.GroupVersion;
+import run.halo.app.extension.ReactiveExtensionClient;
 import run.halo.app.plugin.ApiVersion;
 
 /**
@@ -44,6 +46,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     private final GoodnightSendExecutor executor;
     private final GoodnightMailService mailService;
     private final GoodnightSettingStore settingStore;
+    private final ReactiveExtensionClient extensionClient;
 
     @Override
     public RouterFunction<ServerResponse> endpoint() {
@@ -72,6 +75,14 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             .GET("/settings/text-labels", this::getTextLabels,
                 builder -> builder.operationId("GetGoodnightTextLabels")
                     .description("前台文案项的中文说明")
+                    .tag(tag))
+            .GET("/page-template", this::getPageTemplate,
+                builder -> builder.operationId("GetGoodnightPageTemplate")
+                    .description("读取晚安计划主页面的当前模板")
+                    .tag(tag))
+            .PUT("/page-template", this::savePageTemplate,
+                builder -> builder.operationId("SaveGoodnightPageTemplate")
+                    .description("切换晚安计划主页面使用的模板")
                     .tag(tag))
             .GET("/signups/-/swap", this::swap,
                 builder -> builder.operationId("SwapGoodnightContents")
@@ -176,6 +187,52 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             .bodyValue(GoodnightTexts.labels());
     }
 
+    /** 晚安计划主页面（slug=goodnight 的单页）当前使用的主题模板。 */
+    private static final String GOODNIGHT_PAGE_NAME = "goodnight";
+
+    private Mono<ServerResponse> getPageTemplate(ServerRequest request) {
+        return extensionClient.fetch(SinglePage.class, GOODNIGHT_PAGE_NAME)
+            .map(page -> {
+                var spec = page.getSpec();
+                return new PageTemplateView(
+                    spec == null ? null : spec.getTemplate(),
+                    page.getMetadata().getName());
+            })
+            .defaultIfEmpty(new PageTemplateView(null, GOODNIGHT_PAGE_NAME))
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(view));
+    }
+
+    private Mono<ServerResponse> savePageTemplate(ServerRequest request) {
+        return request.bodyToMono(PageTemplateRequest.class)
+            .flatMap(body -> {
+                var template = body.template() == null ? "" : body.template().trim();
+                if (template.isEmpty()
+                    || (!template.equals("page_goodnight.html")
+                        && !template.equals("page_goodnight_heytea.html")
+                        && !template.equals("page_goodnight_starry.html"))) {
+                    return Mono.error(new IllegalArgumentException("模板不在允许范围内"));
+                }
+                return extensionClient.fetch(SinglePage.class, GOODNIGHT_PAGE_NAME)
+                    .flatMap(page -> {
+                        var spec = page.getSpec();
+                        if (spec == null) {
+                            return Mono.error(new IllegalStateException("晚安计划单页没有 spec，无法切换模板"));
+                        }
+                        spec.setTemplate(template);
+                        return extensionClient.update(page);
+                    })
+                    .then(Mono.defer(() -> ServerResponse.ok()
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(new OkView(true))));
+            })
+            .onErrorResume(IllegalArgumentException.class, e -> ServerResponse.badRequest()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage(e.getMessage())))
+            .onErrorResume(e -> ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage("切换模板失败：" + e.getMessage())));
+    }
+
     /** 晚安交换：把报名内容随机打乱后重新配对（收件人 ← 别人的晚安），不落库。 */
     private Mono<ServerResponse> swap(ServerRequest request) {
         return signupService.listAllForExport().map(list -> {
@@ -247,5 +304,8 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     public record SendNowRequest(String subject, String body) {}
     public record SendResultView(int sent, int failed, int total) {}
     public record TestMailRequest(String email, String school) {}
+    public record PageTemplateView(String template, String pageName) {}
+    public record PageTemplateRequest(String template) {}
+    public record ErrorMessage(String message) {}
     public record OkView(boolean ok) {}
 }
