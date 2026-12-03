@@ -17,10 +17,11 @@ class PageTemplateAndWishLimitTest {
     void 模板白名单与权限声明确认存在() throws IOException {
         var endpoint = read("src/main/java/run/halo/goodnight/GoodnightAdminEndpoint.java");
         for (var template : new String[] {
-            "page_goodnight.html", "page_goodnight_heytea.html", "page_goodnight_starry.html"}) {
+            "page_goodnight.html", "page_goodnight_heytea.html"}) {
             assertTrue(endpoint.contains("\"" + template + "\""),
                 "模板白名单必须含 " + template);
         }
+        assertFalse(endpoint.contains("page_goodnight_starry.html"), "模板白名单不得含星夜手记");
         assertTrue(endpoint.contains("\"/page-template\""), "必须声明 /page-template 路由");
         var role = read("src/main/resources/extensions/roleTemplate.yaml");
         assertTrue(role.contains("page-template"), "roleTemplate 必须声明 page-template 资源");

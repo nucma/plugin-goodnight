@@ -523,16 +523,14 @@ async function handleSaveSettings() {
 }
 
 // ===== 页面模板（切换 /goodnight 单页使用的主题模板）=====
-type TemplateKey = "original" | "heytea" | "starry";
+type TemplateKey = "original" | "heytea";
 const TEMPLATE_FILES: Record<TemplateKey, string> = {
   original: "page_goodnight.html",
   heytea: "page_goodnight_heytea.html",
-  starry: "page_goodnight_starry.html",
 };
 const TEMPLATE_OPTIONS: { key: TemplateKey; name: string; desc: string }[] = [
   { key: "original", name: "原版晚安计划", desc: "默认的报名页，简洁暖心" },
   { key: "heytea", name: "喜茶拙趣风", desc: "手绘稚笔、月亮升起的浅色海报页" },
-  { key: "starry", name: "星夜手记", desc: "深空夜景融合手绘的报名页" },
 ];
 const currentTemplate = ref<TemplateKey | "">("");
 const templateSaving = ref(false);

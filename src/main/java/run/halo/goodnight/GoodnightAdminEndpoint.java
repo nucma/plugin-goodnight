@@ -209,8 +209,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 var template = body.template() == null ? "" : body.template().trim();
                 if (template.isEmpty()
                     || (!template.equals("page_goodnight.html")
-                        && !template.equals("page_goodnight_heytea.html")
-                        && !template.equals("page_goodnight_starry.html"))) {
+                        && !template.equals("page_goodnight_heytea.html"))) {
                     return Mono.error(new IllegalArgumentException("模板不在允许范围内"));
                 }
                 return extensionClient.fetch(SinglePage.class, GOODNIGHT_PAGE_NAME)
