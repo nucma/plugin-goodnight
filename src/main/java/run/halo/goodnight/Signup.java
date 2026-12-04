@@ -44,6 +44,15 @@ public class Signup extends AbstractExtension {
         @Schema(description = "提交者 IP（限流与追溯）")
         private String ip;
 
+        @Schema(description = "IP 归属地省份（报名时自动定位，如 广东省）")
+        private String province;
+
+        @Schema(description = "IP 归属地城市（报名时自动定位，如 深圳市）")
+        private String city;
+
+        @Schema(description = "是否已被选中用于交换分发：true=入选信件池")
+        private boolean exchangeSelected = false;
+
         @Schema(description = "设备标识（同一设备去重用）")
         private String deviceId;
 

@@ -42,6 +42,9 @@ public class GoodnightMailService {
     // （CSS 渐变 0%,#xxx 曾直接抛 FormatFlagsConversionMismatchException）。
     // 用单次扫描的占位符替换，顺带避免正文里出现占位符时被二次替换。
     private static final Pattern MAIL_TOKEN = Pattern.compile("\\{\\{(TITLE|BODY)\\}\\}");
+    // 运营正文里的个性化占位符，按收件报名记录逐封替换
+    private static final Pattern PERSONAL_TOKEN =
+        Pattern.compile("\\{\\{(NAME|SCHOOL|EMAIL|WALL|WISH|UNSUB_URL|UNSUB_TEXT|UNSUB_HINT)\\}\\}");
     private static final String MAIL_TEMPLATE = """
         <div style="max-width:640px;margin:0 auto;padding:8px;background:linear-gradient(180deg,#2b2a5e 0%,#6b4a7a 55%,#c8786a 100%);border-radius:14px;">
           <div style="background:rgba(255,255,255,.97);border-radius:10px;padding:32px 28px;">
@@ -56,6 +59,8 @@ public class GoodnightMailService {
     private final NotificationCenter notificationCenter;
     private final NotificationReasonEmitter notificationReasonEmitter;
     private final SmtpMailService smtpMailService;
+    private final UnsubscribeService unsubscribeService;
+    private final GoodnightSetting setting;
 
     /**
      * 批量发信结果。
@@ -74,45 +79,63 @@ public class GoodnightMailService {
      * 返回成功/失败计数；整批失败也返回结果对象，不抛异常。
      */
     public Mono<SendResult> sendBatch(List<Signup> signups, String subject, String body) {
-        // 按邮箱去重，并记住该邮箱对应的学校（用于匹配发信账号）
-        Map<String, String> emailToSchool = new LinkedHashMap<>();
+        return sendBatch(signups, subject, body, false);
+    }
+
+    /**
+     * 给一批报名者发信。rawHtml=true 时正文按完整 HTML 原样发送，不套信封外壳；
+     * 主题仍用于邮件标题（SMTP 必须有标题）。
+     */
+    public Mono<SendResult> sendBatch(List<Signup> signups, String subject, String body,
+                                      boolean rawHtml) {
+        // 按邮箱去重，并记住该邮箱对应的报名信息（学校用于匹配发信账号，称呼用于抬头）
+        Map<String, Signup.SignupSpec> emailToSpec = new LinkedHashMap<>();
         for (var s : signups) {
             if (s.getSpec() == null || !isEmail(s.getSpec().getEmail())) {
                 continue;
             }
             var email = s.getSpec().getEmail().trim().toLowerCase();
-            emailToSchool.putIfAbsent(email, s.getSpec().getSchool());
+            emailToSpec.putIfAbsent(email, s.getSpec());
         }
-        if (emailToSchool.isEmpty()) {
+        if (emailToSpec.isEmpty()) {
             return Mono.just(new SendResult(0, 0));
         }
         var bodyText = body == null ? "" : body;
         var title = subject == null || subject.isBlank() ? DEFAULT_SUBJECT : subject;
-        var html = wrapHtml(title, bodyText);
 
-        return Flux.fromIterable(emailToSchool.entrySet())
+        return Flux.fromIterable(emailToSpec.entrySet())
             .concatMap(entry -> {
                 var email = entry.getKey();
-                var school = entry.getValue();
-                return smtpMailService.sendOne(email, title, html, school)
-                    .flatMap(sentBySmtp -> {
-                        if (Boolean.TRUE.equals(sentBySmtp)) {
-                            return Mono.just(true);
-                        }
-                        // 回退：Halo 通知中心（模板按 mailSubject / mailBody 渲染）
-                        return emitOne(email, title, bodyText)
-                            .thenReturn(true)
+                var spec = entry.getValue();
+                var school = spec == null ? null : spec.getSchool();
+                // 每个收件人单独替换占位符：退订链接按该邮箱生成签名令牌
+                return setting.get()
+                    .flatMap(cfg -> unsubscribeService.unsubscribeUrl(email, cfg.getSiteBaseUrl())
+                        .map(url -> new String[]{url, nz(cfg.getUnsubscribeMailText()), nz(cfg.getUnsubscribeHint())}))
+                    .defaultIfEmpty(new String[]{"", "", ""})
+                    .flatMap(pair -> {
+                        var personalized = personalize(bodyText, spec, pair[0], pair[1], pair.length > 2 ? pair[2] : "");
+                        var html = rawHtml ? personalized : wrapHtml(title, personalized);
+                        return smtpMailService.sendOne(email, title, html, school)
+                            .flatMap(sentBySmtp -> {
+                                if (Boolean.TRUE.equals(sentBySmtp)) {
+                                    return Mono.just(true);
+                                }
+                                // 回退：Halo 通知中心（模板按 mailSubject / mailBody 渲染）
+                                return emitOne(email, title, personalized)
+                                    .thenReturn(true)
+                                    .onErrorResume(error -> {
+                                        log.warn("晚安邮件派发失败（{}）: {}", email, error.toString());
+                                        return Mono.just(false);
+                                    });
+                            })
                             .onErrorResume(error -> {
                                 log.warn("晚安邮件派发失败（{}）: {}", email, error.toString());
                                 return Mono.just(false);
-                            });
-                    })
-                    .onErrorResume(error -> {
-                        log.warn("晚安邮件派发失败（{}）: {}", email, error.toString());
-                        return Mono.just(false);
-                    })
-                    // 带上邮箱，供上层逐人回写状态；false 表示该邮箱投递失败。
-                    .map(ok -> Map.entry(email, Boolean.TRUE.equals(ok)));
+                            })
+                            // 带上邮箱，供上层逐人回写状态；false 表示该邮箱投递失败。
+                            .map(ok -> Map.entry(email, Boolean.TRUE.equals(ok)));
+                    });
             })
             .collectMap(Map.Entry::getKey, Map.Entry::getValue)
             .map(outcomes -> {
@@ -130,8 +153,8 @@ public class GoodnightMailService {
             .subscribeOn(Schedulers.boundedElastic())
             .timeout(Duration.ofMinutes(10))
             // 整批异常：各邮箱都按失败回写，执行器可据此保留 FAILED 状态供补发。
-            .onErrorReturn(new SendResult(0, emailToSchool.size(),
-                emailToSchool.keySet().stream()
+            .onErrorReturn(new SendResult(0, emailToSpec.size(),
+                emailToSpec.keySet().stream()
                     .collect(java.util.stream.Collectors.toMap(email -> email, email -> false))));
     }
 
@@ -155,6 +178,54 @@ public class GoodnightMailService {
         }
         return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
             .replace("\"", "&quot;");
+    }
+
+    /** 按报名记录替换运营正文里的个性化占位符（无退订链接，兼容旧调用/测试）。 */
+    static String personalize(String body, Signup.SignupSpec spec) {
+        return personalize(body, spec, "", "", "");
+    }
+
+    /** 四参兼容重载（无提示文案）。 */
+    static String personalize(String body, Signup.SignupSpec spec,
+                              String unsubscribeUrl, String unsubscribeText) {
+        return personalize(body, spec, unsubscribeUrl, unsubscribeText, "");
+    }
+
+    /** 按报名记录替换个性化占位符；退订链接与文案按当前收件人注入。 */
+    static String personalize(String body, Signup.SignupSpec spec,
+                              String unsubscribeUrl, String unsubscribeText, String unsubscribeHint) {
+        if (body == null) {
+            return "";
+        }
+        var name = spec == null ? "" : nz(spec.getNickname());
+        var school = spec == null ? "" : nz(spec.getSchool());
+        var email = spec == null ? "" : nz(spec.getEmail());
+        var wall = spec == null ? "" : nz(spec.getWall());
+        var wish = spec == null ? "" : nz(spec.getWish());
+        var out = new StringBuilder(body.length());
+        var matcher = PERSONAL_TOKEN.matcher(body);
+        while (matcher.find()) {
+            var value = switch (matcher.group(1)) {
+                case "NAME" -> name;
+                case "SCHOOL" -> school;
+                case "EMAIL" -> email;
+                case "WALL" -> wall;
+                case "WISH" -> wish;
+                // 退订链接本身是 URL，不做 HTML 转义（& 在 href 里合法且 QQ 邮箱可识别）
+                case "UNSUB_URL" -> unsubscribeUrl;
+                case "UNSUB_TEXT" -> escapeHtml(nz(unsubscribeText));
+                case "UNSUB_HINT" -> escapeHtml(nz(unsubscribeHint));
+                default -> "";
+            };
+            var rendered = "UNSUB_URL".equals(matcher.group(1)) ? value : escapeHtml(value);
+            matcher.appendReplacement(out, Matcher.quoteReplacement(rendered));
+        }
+        matcher.appendTail(out);
+        return out.toString();
+    }
+
+    private static String nz(String value) {
+        return value == null ? "" : value;
     }
 
     /** 回退链路：Halo 通知中心。 */
@@ -184,6 +255,51 @@ public class GoodnightMailService {
                 .subject(subject)
                 .attributes(attributes)))
             .then();
+    }
+
+    /**
+     * 按指定任务的完整内容发一封测试邮件到运营填的邮箱，用于核对主题/正文/HTML 模式是否设置到位。
+     * rawHtml=true 时正文原样发送，不套信封外壳。
+     */
+    public Mono<Boolean> sendLetterTest(String email, String school, String subject,
+                                        String body, boolean rawHtml) {
+        return sendLetterTest(email, school, null, subject, body, rawHtml);
+    }
+
+    /**
+     * 同上，testName 用于预览 {{NAME}} 抬头；留空时用「同学」。
+     */
+    public Mono<Boolean> sendLetterTest(String email, String school, String testName,
+                                        String subject, String body, boolean rawHtml) {
+        if (!isEmail(email)) {
+            return Mono.just(false);
+        }
+        var to = email.trim().toLowerCase();
+        var title = subject == null || subject.isBlank() ? DEFAULT_SUBJECT : subject;
+        var spec = new Signup.SignupSpec();
+        spec.setEmail(to);
+        spec.setSchool(school);
+        spec.setNickname(testName == null || testName.isBlank() ? "同学" : testName.trim());
+        var content = personalize(body == null ? "" : body, spec);
+        var html = rawHtml ? content : wrapHtml(title, content);
+        return smtpMailService.sendOne(to, title, html, school)
+            .flatMap(sentBySmtp -> {
+                if (Boolean.TRUE.equals(sentBySmtp)) {
+                    return Mono.just(true);
+                }
+                return emitOne(to, title, content)
+                    .subscribeOn(Schedulers.boundedElastic())
+                    .timeout(SEND_TIMEOUT)
+                    .thenReturn(true)
+                    .onErrorResume(error -> {
+                        log.warn("定时信测试邮件派发失败: {}", error.toString());
+                        return Mono.just(false);
+                    });
+            })
+            .onErrorResume(error -> {
+                log.warn("定时信测试邮件派发失败: {}", error.toString());
+                return Mono.just(false);
+            });
     }
 
     /** 发测试邮件：优先独立 SMTP。 */

@@ -38,8 +38,23 @@ public class GoodnightPlugin extends BasePlugin {
             indexSpecs.add(IndexSpecs.<Signup, String>single("spec.deviceId", String.class)
                 .indexFunc(signup -> signup.getSpec() == null ? null : trimToNull(signup.getSpec().getDeviceId())));
         });
-        // 定时任务配置模型（单例资源，后台设置页可编辑）。
+        // 旧定时任务配置模型（单例资源，独立发信台兼容用）。
         schemeManager.register(GoodnightSchedule.class);
+        // 多条独立定时晚安信任务（后台设置页新增/编辑/删除）。
+        schemeManager.register(GoodnightLetter.class, indexSpecs ->
+            indexSpecs.add(IndexSpecs.<GoodnightLetter, String>single("spec.sendAt", String.class)
+                .indexFunc(letter -> letter.getSpec() == null ? null : trimToNull(letter.getSpec().getSendAt()))));
+        // 退订记录：按邮箱建索引，发信前批量排除。
+        schemeManager.register(Unsubscribe.class, indexSpecs ->
+            indexSpecs.add(IndexSpecs.<Unsubscribe, String>single("spec.email", String.class)
+                .indexFunc(u -> u.getSpec() == null ? null : trimToNull(u.getSpec().getEmail()))));
+        // 发信记录：按邮箱/时间建索引，供后台统计发信量与参与次数。
+        schemeManager.register(SendRecord.class, indexSpecs -> {
+            indexSpecs.add(IndexSpecs.<SendRecord, String>single("spec.email", String.class)
+                .indexFunc(r -> r.getSpec() == null ? null : trimToNull(r.getSpec().getEmail())));
+            indexSpecs.add(IndexSpecs.<SendRecord, String>single("spec.sentAt", String.class)
+                .indexFunc(r -> r.getSpec() == null ? null : trimToNull(r.getSpec().getSentAt())));
+        });
         log.info("晚安计划插件已启动");
     }
 
@@ -47,6 +62,9 @@ public class GoodnightPlugin extends BasePlugin {
     public void stop() {
         schemeManager.unregister(Scheme.buildFromType(Signup.class));
         schemeManager.unregister(Scheme.buildFromType(GoodnightSchedule.class));
+        schemeManager.unregister(Scheme.buildFromType(GoodnightLetter.class));
+        schemeManager.unregister(Scheme.buildFromType(Unsubscribe.class));
+        schemeManager.unregister(Scheme.buildFromType(SendRecord.class));
         log.info("晚安计划插件已停止");
     }
 

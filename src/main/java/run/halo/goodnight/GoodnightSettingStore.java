@@ -107,6 +107,12 @@ public class GoodnightSettingStore {
         if (cfg.getSignupEndAt() == null) {
             cfg.setSignupEndAt("");
         }
+        if (cfg.getUnsubscribeSecret() == null) {
+            cfg.setUnsubscribeSecret("");
+        }
+        if (cfg.getSiteBaseUrl() == null) {
+            cfg.setSiteBaseUrl("");
+        }
         return cfg;
     }
 }

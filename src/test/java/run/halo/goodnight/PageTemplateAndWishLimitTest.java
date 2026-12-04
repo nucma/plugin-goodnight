@@ -22,6 +22,8 @@ class PageTemplateAndWishLimitTest {
                 "模板白名单必须含 " + template);
         }
         assertFalse(endpoint.contains("page_goodnight_starry.html"), "模板白名单不得含星夜手记");
+        assertTrue(endpoint.contains("/letters"), "后台应提供多条定时任务列表接口");
+        assertTrue(endpoint.contains("/test"), "每条任务应可单独测试发信");
         assertTrue(endpoint.contains("\"/page-template\""), "必须声明 /page-template 路由");
         var role = read("src/main/resources/extensions/roleTemplate.yaml");
         assertTrue(role.contains("page-template"), "roleTemplate 必须声明 page-template 资源");
@@ -31,7 +33,8 @@ class PageTemplateAndWishLimitTest {
     void 晚安内容不足20字被拒且20字通过字段校验() throws Exception {
         var endpoint = new GoodnightPublicEndpoint(
             mock(ReactiveExtensionClient.class), mock(GoodnightSetting.class),
-            mock(VerificationCodeService.class), mock(io.github.resilience4j.ratelimiter.RateLimiterRegistry.class));
+            mock(VerificationCodeService.class), mock(io.github.resilience4j.ratelimiter.RateLimiterRegistry.class),
+            mock(UnsubscribeService.class), mock(IpLocationService.class));
         Method validate = GoodnightPublicEndpoint.class.getDeclaredMethod(
             "validateFields", GoodnightPublicEndpoint.SignupRequest.class);
         validate.setAccessible(true);

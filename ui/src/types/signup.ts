@@ -6,6 +6,9 @@ export interface SignupSpec {
   wish: string;
   status: string;
   ip?: string;
+  province?: string;
+  city?: string;
+  exchangeSelected?: boolean;
   sentAt?: string;
   failReason?: string;
   deviceId?: string;
@@ -46,6 +49,47 @@ export interface GoodnightSchedule {
   metadata: { name: string; resourceVersion?: string };
   spec: ScheduleSpec;
   status?: ScheduleStatus;
+}
+
+/** 后台「定时发信」列表里的一条独立晚安信任务 */
+export interface GoodnightLetter {
+  name: string;
+  title: string;
+  enabled: boolean;
+  sendAt: string;
+  subject: string;
+  body: string;
+  html: boolean;
+  sent: boolean;
+  message: string;
+  nextRunAt: string;
+  lastRunAt: string;
+  distributionMode: "all" | "multi";
+  /** 本任务内的多封信（每人收一封，按顺序轮询；定向者保留指定） */
+  letters: TaskLetter[];
+  assignByEmail: Record<string, number>;
+  assignBySchool: Record<string, number>;
+  /** 前端编辑用：拆开的日期与时间（北京时间） */
+  date?: string;
+  time?: string;
+}
+
+/** 任务内的一封信 */
+export interface TaskLetter {
+  title: string;
+  subject: string;
+  body: string;
+  sourceNickname: string;
+  sourceProvince: string;
+  sourceCity: string;
+  enabled: boolean;
+}
+
+/** 退订记录 */
+export interface UnsubscribeView {
+  email: string;
+  unsubscribedAt: string;
+  source: string;
 }
 
 /** 单个发信邮箱账号 */
@@ -89,4 +133,26 @@ export interface GoodnightSettings {
   defaultMailAccountId: string;
   mailSubject: string;
   mailBody: string;
+  unsubscribeSecret: string;
+  siteBaseUrl: string;
+  unsubscribeMailText: string;
+  unsubscribeHint: string;
+  unsubscribePageTitle: string;
+  unsubscribePageBody: string;
+  unsubscribeConfirmButton: string;
+  unsubscribeCancelButton: string;
+  unsubscribeWarnTitle: string;
+  unsubscribeWarnBody: string;
+  unsubscribeFinalButton: string;
+  unsubscribeDoneTitle: string;
+  unsubscribeDoneBody: string;
+}
+
+/** 发信统计 */
+export interface SendStats {
+  totalSent: number;
+  totalFailed: number;
+  totalRecords: number;
+  byDay: { day: string; sent: number }[];
+  byUser: { user: string; count: number }[];
 }

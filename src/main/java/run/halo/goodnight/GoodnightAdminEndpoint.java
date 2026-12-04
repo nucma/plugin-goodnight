@@ -15,6 +15,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.server.RouterFunction;
 import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import run.halo.app.core.extension.content.SinglePage;
 import run.halo.app.core.extension.endpoint.CustomEndpoint;
@@ -88,6 +89,34 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 builder -> builder.operationId("SwapGoodnightContents")
                     .description("随机打乱报名内容并返回配对结果")
                     .tag(tag))
+            .GET("/letters", this::listLetters,
+                builder -> builder.operationId("ListGoodnightLetters")
+                    .description("列出全部定时晚安信任务")
+                    .tag(tag))
+            .POST("/letters", this::createLetter,
+                builder -> builder.operationId("CreateGoodnightLetter")
+                    .description("新增一条定时晚安信任务")
+                    .tag(tag))
+            .DELETE("/letters/{name}", this::deleteLetter,
+                builder -> builder.operationId("DeleteGoodnightLetter")
+                    .description("删除一条定时晚安信任务")
+                    .tag(tag))
+            .POST("/letters/{name}/test", this::testLetter,
+                builder -> builder.operationId("TestGoodnightLetter")
+                    .description("按指定任务内容发一封测试邮件到指定邮箱")
+                    .tag(tag))
+            .GET("/unsubscribes", this::listUnsubscribes,
+                builder -> builder.operationId("ListUnsubscribes")
+                    .description("列出已退订邮箱")
+                    .tag(tag))
+            .POST("/unsubscribes", this::removeUnsubscribe,
+                builder -> builder.operationId("RemoveUnsubscribe")
+                    .description("移出退订名单（恢复发信）")
+                    .tag(tag))
+            .GET("/stats", this::getSendStats,
+                builder -> builder.operationId("GetGoodnightSendStats")
+                    .description("发信统计：每日发信数与每人参与次数")
+                    .tag(tag))
             .build();
     }
 
@@ -99,12 +128,120 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     /** 由 GoodnightSignupService 提供全量报名（注入在下方构造）。 */
     private final GoodnightSignupService signupService;
 
+    /** 列出全部定时晚安信任务，按创建时间返回，供后台设置页渲染列表。 */
+    private Mono<ServerResponse> listLetters(ServerRequest request) {
+        return extensionClient.listAll(GoodnightLetter.class, null, null)
+            .map(letter -> {
+                var spec = letter.getSpec();
+                var status = letter.getStatus();
+                return new LetterView(
+                    letter.getMetadata().getName(),
+                    spec == null ? "" : nz(spec.getTitle()),
+                    spec != null && spec.isEnabled(),
+                    spec == null ? "" : nz(spec.getSendAt()),
+                    spec == null ? "" : nz(spec.getMailSubject()),
+                    spec == null ? "" : nz(spec.getMailBody()),
+                    spec != null && spec.isHtml(),
+                    status != null && status.isSent(),
+                    status == null ? "" : nz(status.getMessage()),
+                    status == null || status.getNextRunAt() == null ? "" : status.getNextRunAt(),
+                    status == null || status.getLastRunAt() == null ? "" : status.getLastRunAt(),
+                    spec == null ? "all" : nz(spec.getDistributionMode()),
+                    spec == null || spec.getLetters() == null
+                        ? java.util.List.of() : spec.getLetters(),
+                    spec == null || spec.getAssignByEmail() == null
+                        ? java.util.Map.of() : spec.getAssignByEmail(),
+                    spec == null || spec.getAssignBySchool() == null
+                        ? java.util.Map.of() : spec.getAssignBySchool());
+            })
+            .collectList()
+            .flatMap(list -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(list));
+    }
+
+    /** 新增或更新一条任务：带 name 且已存在则更新，否则新建。 */
+    private Mono<ServerResponse> createLetter(ServerRequest request) {
+        return request.bodyToMono(LetterSaveRequest.class)
+            .flatMap(body -> {
+                var name = body.name() == null || body.name().isBlank()
+                    ? null : body.name().trim();
+                if (name == null) {
+                    name = "gn-letter-" + java.util.UUID.randomUUID().toString().replace("-", "");
+                }
+                var finalName = name;
+                var spec = new GoodnightLetter.Spec();
+                spec.setTitle(body.title() == null ? "" : body.title());
+                spec.setEnabled(body.enabled());
+                spec.setSendAt(body.sendAt() == null ? "" : body.sendAt().trim());
+                spec.setMailSubject(body.subject() == null ? "" : body.subject());
+                spec.setMailBody(body.body() == null ? "" : body.body());
+                spec.setHtml(body.html());
+                spec.setDistributionMode(body.distributionMode() == null
+                    ? "all" : (body.distributionMode().isBlank() ? "all" : body.distributionMode()));
+                spec.setLetters(body.letters() == null
+                    ? new java.util.ArrayList<>() : body.letters());
+                spec.setAssignByEmail(body.assignByEmail() == null
+                    ? new java.util.LinkedHashMap<>() : body.assignByEmail());
+                spec.setAssignBySchool(body.assignBySchool() == null
+                    ? new java.util.LinkedHashMap<>() : body.assignBySchool());
+                Mono<GoodnightLetter> saved = extensionClient
+                    .fetch(GoodnightLetter.class, finalName)
+                    .flatMap(existing -> {
+                        existing.setSpec(spec);
+                        return extensionClient.update(existing);
+                    })
+                    .switchIfEmpty(Mono.defer(() -> {
+                        var letter = new GoodnightLetter();
+                        var metadata = new run.halo.app.extension.Metadata();
+                        metadata.setName(finalName);
+                        letter.setMetadata(metadata);
+                        letter.setSpec(spec);
+                        letter.setStatus(new GoodnightLetter.Status());
+                        return extensionClient.create(letter);
+                    }));
+                return saved.thenReturn(finalName);
+            })
+            .flatMap(name -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new LetterCreatedView(name)));
+    }
+
+    /** 按任务当前内容发一封测试邮件到运营指定的邮箱（不落库、不改任务状态）。 */
+    private Mono<ServerResponse> testLetter(ServerRequest request) {
+        var name = request.pathVariable("name");
+        return extensionClient.fetch(GoodnightLetter.class, name)
+            .flatMap(letter -> request.bodyToMono(LetterTestRequest.class)
+                .defaultIfEmpty(new LetterTestRequest(null, null, null))
+                .flatMap(body -> {
+                    var spec = letter.getSpec();
+                    if (spec == null) {
+                        return Mono.just(false);
+                    }
+                    return mailService.sendLetterTest(body.email(), body.school(), body.name(),
+                        spec.getMailSubject(), spec.getMailBody(), spec.isHtml());
+                }))
+            .flatMap(ok -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new OkView(Boolean.TRUE.equals(ok))))
+            .switchIfEmpty(ServerResponse.status(404).contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage("任务不存在")));
+    }
+
+    /** 删除一条任务。 */
+    private Mono<ServerResponse> deleteLetter(ServerRequest request) {
+        var name = request.pathVariable("name");
+        return extensionClient.fetch(GoodnightLetter.class, name)
+            .flatMap(extensionClient::delete)
+            .then(ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new OkView(true)))
+            .switchIfEmpty(ServerResponse.status(404).contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage("任务不存在")));
+    }
+
     private Mono<ServerResponse> exportCsv(ServerRequest request) {
         return signupService.listAllForExport()
             .map(signups -> {
                 var sb = new StringBuilder();
                 sb.append('\ufeff'); // UTF-8 BOM，Excel 打开中文不乱码
-                sb.append("邮箱,称呼,学校,校墙,晚安内容,状态,提交时间,发信时间,IP,设备标识\n");
+                sb.append("邮箱,称呼,学校,校墙,晚安内容,状态,提交时间,发信时间,IP,省份,城市,入选交换,设备标识\n");
                 for (var signup : signups) {
                     var spec = signup.getSpec();
                     if (spec == null) {
@@ -119,6 +256,9 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                         .append(csv(formatTime(signup.getMetadata().getCreationTimestamp())))
                         .append(',').append(csv(spec.getSentAt())).append(',')
                         .append(csv(spec.getIp())).append(',')
+                        .append(csv(spec.getProvince())).append(',')
+                        .append(csv(spec.getCity())).append(',')
+                        .append(spec.isExchangeSelected() ? "是" : "否").append(',')
                         .append(csv(spec.getDeviceId())).append('\n');
                 }
                 return sb.toString();
@@ -262,6 +402,85 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             .bodyValue(pairs));
     }
 
+    /* ---------- 发信统计 ---------- */
+
+    private Mono<ServerResponse> getSendStats(ServerRequest request) {
+        return extensionClient.listAll(SendRecord.class, null, null)
+            .collectList()
+            .map(records -> {
+                var byDay = new java.util.LinkedHashMap<String, Integer>();
+                var byUser = new java.util.LinkedHashMap<String, Integer>();
+                int totalSent = 0;
+                int totalFailed = 0;
+                for (var r : records) {
+                    var s = r.getSpec();
+                    if (s == null) continue;
+                    if (s.isSuccess()) {
+                        totalSent++;
+                        var day = s.getSentAt() == null || s.getSentAt().length() < 10
+                            ? "" : s.getSentAt().substring(0, 10);
+                        byDay.merge(day, 1, Integer::sum);
+                        var key = nz(s.getNickname()) + " <" + nz(s.getEmail()) + ">";
+                        byUser.merge(key, 1, Integer::sum);
+                    } else {
+                        totalFailed++;
+                    }
+                }
+                var days = byDay.entrySet().stream()
+                    .sorted(java.util.Comparator.<java.util.Map.Entry<String, Integer>, String>comparing(
+                        e -> e.getKey()).reversed())
+                    .map(e -> new DayStat(e.getKey(), e.getValue()))
+                    .toList();
+                var users = byUser.entrySet().stream()
+                    .sorted(java.util.Comparator.<java.util.Map.Entry<String, Integer>, Integer>comparing(
+                        e -> e.getValue()).reversed())
+                    .map(e -> new UserStat(e.getKey(), e.getValue()))
+                    .toList();
+                return new StatsView(totalSent, totalFailed, records.size(), days, users);
+            })
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(view));
+    }
+
+    /* ---------- 退订名单 ---------- */
+
+    private Mono<ServerResponse> listUnsubscribes(ServerRequest request) {
+        return extensionClient.listAll(Unsubscribe.class, null, null)
+            .filter(u -> u.getSpec() != null && !nz(u.getSpec().getEmail()).isBlank())
+            .map(u -> {
+                var s = u.getSpec();
+                return new UnsubscribeView(nz(s.getEmail()),
+                    nz(s.getUnsubscribedAt()), nz(s.getSource()));
+            })
+            .collectList()
+            .flatMap(list -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(list));
+    }
+
+    private Mono<ServerResponse> removeUnsubscribe(ServerRequest request) {
+        return request.bodyToMono(UnsubscribeRemoveRequest.class)
+            .flatMap(body -> {
+                var email = nz(body.email()).trim().toLowerCase(java.util.Locale.ROOT);
+                if (email.isEmpty()) {
+                    return Mono.just(false);
+                }
+                return extensionClient.listAll(Unsubscribe.class, null, null)
+                    .filter(u -> u.getSpec() != null
+                        && email.equals(nz(u.getSpec().getEmail()).trim().toLowerCase(java.util.Locale.ROOT)))
+                    .collectList()
+                    .flatMap(list -> {
+                        if (list.isEmpty()) {
+                            return Mono.just(true);
+                        }
+                        return Flux.fromIterable(list)
+                            .flatMap(extensionClient::delete)
+                            .then(Mono.just(true));
+                    });
+            })
+            .flatMap(ok -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new OkView(Boolean.TRUE.equals(ok))));
+    }
+
     private static String sname(Signup signup) {
         return signup.getMetadata() == null ? "" : signup.getMetadata().getName();
     }
@@ -305,6 +524,25 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     public record TestMailRequest(String email, String school) {}
     public record PageTemplateView(String template, String pageName) {}
     public record PageTemplateRequest(String template) {}
+    public record LetterView(String name, String title, boolean enabled, String sendAt,
+                             String subject, String body, boolean html, boolean sent,
+                             String message, String nextRunAt, String lastRunAt,
+                             String distributionMode, java.util.List<GoodnightLetter.Letter> letters,
+                             java.util.Map<String, Integer> assignByEmail,
+                             java.util.Map<String, Integer> assignBySchool) {}
+    public record LetterSaveRequest(String name, String title, boolean enabled, String sendAt,
+                                    String subject, String body, boolean html,
+                                    String distributionMode, java.util.List<GoodnightLetter.Letter> letters,
+                                    java.util.Map<String, Integer> assignByEmail,
+                                    java.util.Map<String, Integer> assignBySchool) {}
+    public record LetterCreatedView(String name) {}
+    public record LetterTestRequest(String email, String school, String name) {}
+    public record DayStat(String day, int sent) {}
+    public record UserStat(String user, int count) {}
+    public record StatsView(int totalSent, int totalFailed, int totalRecords,
+                            java.util.List<DayStat> byDay, java.util.List<UserStat> byUser) {}
+    public record UnsubscribeView(String email, String unsubscribedAt, String source) {}
+    public record UnsubscribeRemoveRequest(String email) {}
     public record ErrorMessage(String message) {}
     public record OkView(boolean ok) {}
 }
