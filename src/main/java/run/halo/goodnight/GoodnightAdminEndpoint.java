@@ -328,17 +328,30 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     }
 
     /** 晚安计划主页面（slug=goodnight 的单页）当前使用的主题模板。 */
-    private static final String GOODNIGHT_PAGE_NAME = "goodnight";
+    private static final String GOODNIGHT_PAGE_SLUG = "goodnight";
+
+    /**
+     * 按 slug 找晚安单页。生产单页 name 是 UUID（如 01a23edd-…），
+     * 只有 slug 恒为 goodnight；用 fetch(name=goodnight) 必然查不到，
+     * 会让后台「页面样式」下拉读不到当前值、保存假成功。
+     */
+    private Mono<SinglePage> findGoodnightPage() {
+        return extensionClient.list(SinglePage.class,
+                page -> page.getSpec() != null
+                    && GOODNIGHT_PAGE_SLUG.equals(page.getSpec().getSlug()),
+                null)
+            .next();
+    }
 
     private Mono<ServerResponse> getPageTemplate(ServerRequest request) {
-        return extensionClient.fetch(SinglePage.class, GOODNIGHT_PAGE_NAME)
+        return findGoodnightPage()
             .map(page -> {
                 var spec = page.getSpec();
                 return new PageTemplateView(
                     spec == null ? null : spec.getTemplate(),
                     page.getMetadata().getName());
             })
-            .defaultIfEmpty(new PageTemplateView(null, GOODNIGHT_PAGE_NAME))
+            .defaultIfEmpty(new PageTemplateView(null, GOODNIGHT_PAGE_SLUG))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view));
     }
@@ -352,7 +365,9 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                         && !template.equals("page_goodnight_heytea.html"))) {
                     return Mono.error(new IllegalArgumentException("模板不在允许范围内"));
                 }
-                return extensionClient.fetch(SinglePage.class, GOODNIGHT_PAGE_NAME)
+                return findGoodnightPage()
+                    .switchIfEmpty(Mono.error(new IllegalStateException(
+                        "未找到 slug=goodnight 的单页，请先创建晚安计划页面")))
                     .flatMap(page -> {
                         var spec = page.getSpec();
                         if (spec == null) {
