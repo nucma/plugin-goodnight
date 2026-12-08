@@ -199,8 +199,10 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             .flatMap(this::verifyCode)
             .flatMap(body -> {
                 var ip = clientIp(request);
+                // locate 返回 Mono<Location>，必须用 flatMap 订阅内层 create；
+                // 用 map 只会把 Mono<Signup> 当成值返回，外层提前成功但报名从未落库。
                 return ipLocationService.locate(ip)
-                    .map(loc -> client.create(toEntity(body, ip, loc.province(), loc.city())));
+                    .flatMap(loc -> client.create(toEntity(body, ip, loc.province(), loc.city())));
             })
             .map(signup -> new OkView(true, "报名成功"))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)

@@ -73,7 +73,7 @@ public final class GoodnightTexts {
         // 验证码弹窗
         m.put("modal.title", "验证邮箱");
         m.put("modal.sub.before", "验证码已发送至 ");
-        m.put("modal.sub.after", "，请在下方填写 6 位验证码完成报名。");
+        m.put("modal.sub.after", "，填好后自动提交报名。");
         m.put("modal.code.ph", "••••••");
         m.put("modal.cancel", "取消");
         m.put("modal.verify", "确认提交");
@@ -235,6 +235,10 @@ public final class GoodnightTexts {
         }
         if ("写下晚安 · 收下第一封信".equals(m.get("submit.text"))) {
             m.put("submit.text", "报名晚安计划 · 收下第一封信");
+        }
+        // 6 位验证码填满即提交，旧提示「请在下方填写…完成报名」会误导用户继续点按钮。
+        if ("，请在下方填写 6 位验证码完成报名。".equals(m.get("modal.sub.after"))) {
+            m.put("modal.sub.after", "，填好后自动提交报名。");
         }
         return m;
     }

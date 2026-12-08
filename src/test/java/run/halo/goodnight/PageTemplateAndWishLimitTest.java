@@ -10,23 +10,40 @@ import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Mono;
 import run.halo.app.extension.ReactiveExtensionClient;
 
-/** 模板切换白名单与晚安内容 20 字下限的回归测试。 */
+/** 模板切换已移除与晚安内容 20 字下限的回归测试。 */
 class PageTemplateAndWishLimitTest {
 
     @Test
-    void 模板白名单与权限声明确认存在() throws IOException {
+    void 模板切换已彻底移除且其余接口完好() throws IOException {
         var endpoint = read("src/main/java/run/halo/goodnight/GoodnightAdminEndpoint.java");
-        for (var template : new String[] {
-            "page_goodnight.html", "page_goodnight_heytea.html"}) {
-            assertTrue(endpoint.contains("\"" + template + "\""),
-                "模板白名单必须含 " + template);
-        }
-        assertFalse(endpoint.contains("page_goodnight_starry.html"), "模板白名单不得含星夜手记");
+        assertFalse(endpoint.contains("/page-template"), "不得再声明 /page-template 路由");
+        assertFalse(endpoint.contains("page_goodnight_heytea.html"), "不得再引用喜茶模板");
+        assertFalse(endpoint.contains("PageTemplate"), "不得再保留模板切换 DTO");
         assertTrue(endpoint.contains("/letters"), "后台应提供多条定时任务列表接口");
         assertTrue(endpoint.contains("/test"), "每条任务应可单独测试发信");
-        assertTrue(endpoint.contains("\"/page-template\""), "必须声明 /page-template 路由");
         var role = read("src/main/resources/extensions/roleTemplate.yaml");
-        assertTrue(role.contains("page-template"), "roleTemplate 必须声明 page-template 资源");
+        assertFalse(role.contains("page-template"), "roleTemplate 不得再声明 page-template 资源");
+    }
+
+    @Test
+    void 报名创建必须订阅内层Mono否则假成功() throws IOException {
+        var endpoint = read("src/main/java/run/halo/goodnight/GoodnightPublicEndpoint.java");
+        assertTrue(endpoint.contains(".flatMap(loc -> client.create("),
+            "报名落库必须在 locate 后用 flatMap 订阅内层 create");
+        assertFalse(endpoint.contains(".map(loc -> client.create("),
+            "map 会让 create 永不执行，却仍返回报名成功");
+    }
+
+    @Test
+    void 自动提交提示文案会升级旧默认值但不覆盖自定义() {
+        var old = "，请在下方填写 6 位验证码完成报名。";
+        var updated = "，填好后自动提交报名。";
+        assertEquals(updated, GoodnightTexts.merge(java.util.Map.of("modal.sub.after", old))
+            .get("modal.sub.after"));
+        var custom = "，请手动点确认按钮。";
+        assertEquals(custom, GoodnightTexts.merge(java.util.Map.of("modal.sub.after", custom))
+            .get("modal.sub.after"));
+        assertEquals(updated, GoodnightTexts.defaults().get("modal.sub.after"));
     }
 
     @Test

@@ -71,26 +71,6 @@ export async function saveSettings(settings: GoodnightSettings): Promise<void> {
   });
 }
 
-/** 晚安计划主页面当前使用的主题模板 */
-export interface PageTemplateInfo {
-  template: string | null;
-  pageName: string;
-}
-
-export async function getPageTemplate(): Promise<PageTemplateInfo> {
-  const { data } = await axiosInstance.get(`${ADMIN_URL}/page-template`);
-  return data as PageTemplateInfo;
-}
-
-/** 切换晚安计划主页面的主题模板 */
-export async function savePageTemplate(template: string): Promise<void> {
-  await axiosInstance.put(
-    `${ADMIN_URL}/page-template`,
-    { template },
-    { headers: { "Content-Type": "application/json" } }
-  );
-}
-
 /** 前台文案项的中文说明 */
 export async function getTextLabels(): Promise<Record<string, string>> {
   try {
@@ -277,7 +257,17 @@ export async function getSendStats(): Promise<SendStats> {
   return data as SendStats;
 }
 
-export async function updateSchedule(spec: ScheduleSpec, resourceVersion?: string): Promise<void> {
+export async function updateSchedule(spec: ScheduleSpec, version?: number): Promise<void> {
+  // Halo 2.27 的扩展更新必须带 metadata.version；只带旧 resourceVersion 会被当成新建，
+  // 服务端 INSERT 撞主键后返回 500「服务器内部发生错误」。没传版本时先读一次当前版本。
+  let currentVersion = version;
+  if (currentVersion === undefined) {
+    const { data } = await axiosInstance.get<GoodnightSchedule>(SCHEDULE_URL);
+    currentVersion = data?.metadata?.version;
+  }
+  if (currentVersion === undefined) {
+    throw new Error("无法读取定时发信配置版本，请刷新页面后重试");
+  }
   await axiosInstance.put(
     SCHEDULE_URL,
     {
@@ -285,7 +275,7 @@ export async function updateSchedule(spec: ScheduleSpec, resourceVersion?: strin
       kind: "GoodnightSchedule",
       metadata: {
         name: "goodnight-mail-schedule",
-        ...(resourceVersion ? { resourceVersion } : {}),
+        version: currentVersion,
       },
       spec,
     },
