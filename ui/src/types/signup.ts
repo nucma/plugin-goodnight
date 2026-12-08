@@ -46,7 +46,8 @@ export interface ScheduleStatus {
 }
 
 export interface GoodnightSchedule {
-  metadata: { name: string; resourceVersion?: string };
+  // Halo 2.27 扩展版本号字段是 metadata.version；resourceVersion 是旧版遗留字段。
+  metadata: { name: string; version?: number; resourceVersion?: string };
   spec: ScheduleSpec;
   status?: ScheduleStatus;
 }
@@ -72,6 +73,8 @@ export interface GoodnightLetter {
   /** 前端编辑用：拆开的日期与时间（北京时间） */
   date?: string;
   time?: string;
+  /** 前端编辑用：折叠菜单的稳定标识，不提交给后端 */
+  uiId?: string;
 }
 
 /** 任务内的一封信 */

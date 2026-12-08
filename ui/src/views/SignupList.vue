@@ -23,8 +23,6 @@ import {
   listSignups,
   saveLetter,
   saveSettings,
-  getPageTemplate,
-  savePageTemplate,
   sendNow,
   testLetter,
   testMail,
@@ -285,7 +283,6 @@ onMounted(() => {
   loadExtras();
   refreshStats();
   loadSettings();
-  loadPageTemplate();
   document.addEventListener("click", closeSchoolDropOnOutside);
 });
 watch(tab, (value) => {
@@ -411,6 +408,7 @@ async function copyWish(text: string) {
 const letters = ref<GoodnightLetter[]>([]);
 const lettersLoading = ref(false);
 const letterSaving = ref<Set<string>>(new Set());
+const letterToggling = ref<Set<string>>(new Set());
 const letterTesting = ref<Set<string>>(new Set());
 const testEmails = ref<Record<string, string>>({});
 const testNames = ref<Record<string, string>>({});
@@ -428,9 +426,9 @@ async function fetchLetters() {
   lettersLoading.value = true;
   try {
     const list = await listLetters();
-    letters.value = list.map((item) => {
+    letters.value = list.map((item, i) => {
       const parts = splitSendAt(item.sendAt);
-      return { ...item, date: parts.date, time: parts.time };
+      return { ...item, date: parts.date, time: parts.time, uiId: item.name || `task-${i}` };
     });
   } catch (error) {
     console.error("加载定时发信任务失败", error);
@@ -440,9 +438,25 @@ async function fetchLetters() {
   }
 }
 
+/** 折叠菜单：每条任务用稳定 key，未保存的新任务用本地 id */
+const expandedTasks = ref<Record<string, boolean>>({});
+function taskUiKey(letter: GoodnightLetter): string {
+  return letter.uiId || taskKey(letter);
+}
+function isTaskExpanded(letter: GoodnightLetter): boolean {
+  return expandedTasks.value[taskUiKey(letter)] === true;
+}
+function toggleTask(letter: GoodnightLetter) {
+  const key = taskUiKey(letter);
+  expandedTasks.value[key] = !expandedTasks.value[key];
+}
+
 function addLetter() {
+  const uiId = `new-${Date.now()}`;
+  expandedTasks.value[uiId] = true;
   letters.value.unshift({
     name: "",
+    uiId,
     title: `第 ${letters.value.length + 1} 封信`,
     enabled: true,
     sendAt: "",
@@ -621,12 +635,61 @@ function markBusy(set: Ref<Set<string>>, key: string, busy: boolean) {
   set.value = next;
 }
 
+/** 启停开关即时写后端，不必再点「保存任务」；未保存的新任务只改本地状态 */
+async function toggleLetterEnabled(letter: GoodnightLetter, event?: Event) {
+  const target = event?.target as HTMLInputElement | undefined;
+  const enabled = target ? !!target.checked : !letter.enabled;
+  /* 重复 change 或目标状态与当前一致时直接忽略，避免「开了又关」 */
+  if (letter.enabled === enabled) return;
+  const key = letter.name || "new";
+  if (letterToggling.value.has(key)) return;
+  const busy = new Set(letterToggling.value);
+  busy.add(key);
+  letterToggling.value = busy;
+  letter.enabled = enabled;
+  if (!letter.name) {
+    const done = new Set(letterToggling.value);
+    done.delete(key);
+    letterToggling.value = done;
+    return;
+  }
+  markBusy(letterSaving, key, true);
+  try {
+    await saveLetter({
+      name: letter.name,
+      title: letter.title,
+      enabled,
+      sendAt: combineSendAt(letter),
+      subject: letter.subject,
+      body: letter.body,
+      html: letter.html,
+      distributionMode: letter.distributionMode || "all",
+      letters: letter.letters || [],
+      assignByEmail: letter.assignByEmail || {},
+      assignBySchool: letter.assignBySchool || {},
+    });
+    Toast.success(enabled ? "任务已启用" : "任务已停用");
+    await fetchLetters();
+  } catch (error) {
+    letter.enabled = !enabled;
+    console.error("切换任务启停失败", error);
+    Toast.error("操作失败，请稍后重试");
+  } finally {
+    markBusy(letterSaving, key, false);
+    const done = new Set(letterToggling.value);
+    done.delete(key);
+    letterToggling.value = done;
+  }
+}
+
 async function saveOneLetter(letter: GoodnightLetter) {
   if (!letter.date) {
     Toast.warning("请选择发送日期");
     return;
   }
   const key = letter.name || "new";
+  const oldKey = taskUiKey(letter);
+  const wasNew = !letter.name;
   markBusy(letterSaving, key, true);
   try {
     await saveLetter({
@@ -644,6 +707,10 @@ async function saveOneLetter(letter: GoodnightLetter) {
     });
     Toast.success("任务已保存");
     await fetchLetters();
+    if (letter.name) {
+      expandedTasks.value[letter.name] = wasNew || expandedTasks.value[oldKey] === true;
+      if (oldKey !== letter.name) delete expandedTasks.value[oldKey];
+    }
   } catch (error) {
     console.error("保存任务失败", error);
     Toast.error("保存失败，请稍后重试");
@@ -654,6 +721,7 @@ async function saveOneLetter(letter: GoodnightLetter) {
 
 async function removeLetter(letter: GoodnightLetter) {
   if (!letter.name) {
+    delete expandedTasks.value[taskUiKey(letter)];
     letters.value = letters.value.filter((l) => l !== letter);
     return;
   }
@@ -800,50 +868,12 @@ async function handleSaveSettings() {
   try {
     await saveSettings(settings.value);
     Toast.success("设置已保存");
-    await Promise.all([refreshStats(), fetchSchedule()]);
+    await refreshStats();
   } catch (error) {
     console.error("保存设置失败", error);
     Toast.error("保存失败，请稍后重试");
   } finally {
     settingsSaving.value = false;
-  }
-}
-
-// ===== 页面模板（切换 /goodnight 单页使用的主题模板）=====
-type TemplateKey = "original" | "heytea";
-const TEMPLATE_FILES: Record<TemplateKey, string> = {
-  original: "page_goodnight.html",
-  heytea: "page_goodnight_heytea.html",
-};
-const TEMPLATE_OPTIONS: { key: TemplateKey; name: string; desc: string }[] = [
-  { key: "original", name: "原版晚安计划", desc: "默认的报名页，简洁暖心" },
-  { key: "heytea", name: "喜茶拙趣风", desc: "手绘稚笔、月亮升起的浅色海报页" },
-];
-const currentTemplate = ref<TemplateKey | "">("");
-const templateSaving = ref(false);
-async function loadPageTemplate() {
-  try {
-    const info = await getPageTemplate();
-    const hit = (Object.keys(TEMPLATE_FILES) as TemplateKey[]).find(
-      (k) => TEMPLATE_FILES[k] === info.template
-    );
-    currentTemplate.value = hit || "";
-  } catch (error) {
-    console.error("读取页面模板失败", error);
-  }
-}
-async function chooseTemplate(key: TemplateKey) {
-  if (templateSaving.value || currentTemplate.value === key) return;
-  templateSaving.value = true;
-  try {
-    await savePageTemplate(TEMPLATE_FILES[key]);
-    currentTemplate.value = key;
-    Toast.success("页面模板已切换，刷新前台即可看到新样式");
-  } catch (error) {
-    console.error("切换页面模板失败", error);
-    Toast.error("切换失败，请确认主题已安装且模板文件存在");
-  } finally {
-    templateSaving.value = false;
   }
 }
 
@@ -1163,25 +1193,7 @@ async function handleTestMail() {
       <div v-else-if="settings" class="gn-settings">
         <!-- 报名与准入 -->
         <div v-show="settingsTab === 'basic'" class="gn-form-card">
-          <h3 class="gn-card-title">页面模板</h3>
-          <p class="gn-help">选择「晚安计划」主页面（/goodnight）使用的样式。切换后前台刷新即可看到，原版可随时切回。</p>
-          <div class="gn-tpl-grid">
-            <button
-              v-for="opt in TEMPLATE_OPTIONS"
-              :key="opt.key"
-              type="button"
-              :class="['gn-tpl-card', { active: currentTemplate === opt.key }]"
-              :disabled="templateSaving"
-              @click="chooseTemplate(opt.key)"
-            >
-              <span class="gn-tpl-radio"></span>
-              <b>{{ opt.name }}</b>
-              <span class="gn-tpl-desc">{{ opt.desc }}</span>
-            </button>
-          </div>
-          <p v-if="!currentTemplate" class="gn-help">当前模板不在可选范围内（可能主题尚未升级），请主题更新后再切换。</p>
-
-          <h3 class="gn-card-title gn-mt">报名开关与名额</h3>
+          <h3 class="gn-card-title">报名开关与名额</h3>
           <div class="gn-switch-grid">
             <div class="gn-switch-cell">
               <div class="gn-switch-meta"><b>开放报名</b><span>关闭后前台无法提交</span></div>
@@ -1621,14 +1633,17 @@ async function handleTestMail() {
         <VEmpty v-else-if="letters.length === 0" title="暂无定时任务"
           description="点右上角「新增任务」创建第一封定时晚安信" />
 
-        <div v-else class="gn-form-card gn-letter-card" v-for="(letter, idx) in letters" :key="letter.name || `new-${idx}`">
-          <div class="gn-letter-head">
+        <div v-else class="gn-form-card gn-letter-card" v-for="(letter, idx) in letters" :key="taskUiKey(letter)">
+          <button type="button" class="gn-letter-head" :aria-expanded="isTaskExpanded(letter)" @click="toggleTask(letter)">
+            <span class="gn-letter-caret" :class="{ open: isTaskExpanded(letter) }">›</span>
             <strong>第 {{ idx + 1 }} 条 · {{ letter.title || "未命名" }}</strong>
+            <span class="gn-letter-summary">{{ letter.date && letter.time ? `${letter.date} ${letter.time}` : "待设置时间" }}</span>
             <span v-if="letter.sent" class="gn-letter-badge">已发送</span>
             <span v-else-if="letter.enabled" class="gn-letter-badge active">已启用</span>
             <span v-else class="gn-letter-badge">已停用</span>
-          </div>
+          </button>
 
+          <div v-show="isTaskExpanded(letter)" class="gn-letter-body">
           <div class="gn-two-col">
             <div class="gn-field-row">
               <label>任务名称</label>
@@ -1636,10 +1651,11 @@ async function handleTestMail() {
             </div>
             <div class="gn-field-row">
               <label>启用</label>
-              <label class="gn-switch-line">
-                <input v-model="letter.enabled" type="checkbox" />
+              <span class="gn-switch-line">
+                <input :checked="letter.enabled" :disabled="letterSaving.has(letter.name || 'new') || letterToggling.has(letter.name || 'new')" type="checkbox"
+                  @change="toggleLetterEnabled(letter, $event)" />
                 <span>{{ letter.enabled ? "已开启" : "已关闭" }}</span>
-              </label>
+              </span>
             </div>
           </div>
           <div class="gn-two-col">
@@ -1777,6 +1793,7 @@ async function handleTestMail() {
               <VButton @click="removeLetter(letter)">删除</VButton>
             </div>
           </div>
+          </div>
         </div>
       </div>
     </section>
@@ -1912,8 +1929,14 @@ async function handleTestMail() {
 .gn-schedule { max-width: 900px; }
 .gn-letter-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
 .gn-letter-toolbar .gn-card-title { margin-bottom: 4px; }
-.gn-letter-card { padding: 20px 22px; }
-.gn-letter-head { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; font-size: 15px; color: #4a3a6a; }
+.gn-letter-card { padding: 16px 20px; }
+.gn-letter-head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 0; border: none;
+  background: none; font: inherit; font-size: 15px; text-align: left; color: #4a3a6a; cursor: pointer; }
+.gn-letter-head:hover strong { color: #6d4f96; }
+.gn-letter-caret { flex: none; font-size: 20px; line-height: 1; color: #6d4f96; transition: transform .15s; }
+.gn-letter-caret.open { transform: rotate(90deg); }
+.gn-letter-summary { flex: 1; font-size: 12px; font-weight: 400; color: #9a8fae; }
+.gn-letter-body { padding-top: 16px; }
 .gn-letter-badge { padding: 2px 9px; border-radius: 999px; background: #f0ecf5; color: #8b7fa0; font-size: 12px; }
 .gn-letter-badge.active { background: #e7f7ef; color: #12805d; }
 .gn-letter-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; flex-wrap: wrap; }
@@ -2097,21 +2120,6 @@ async function handleTestMail() {
   background: #faf7fd; }
 .gn-account-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; color: #4a3a6a; }
 
-/* 页面模板选择卡片 */
-.gn-tpl-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 10px; }
-.gn-tpl-card { position: relative; display: flex; flex-direction: column; gap: 5px; align-items: flex-start;
-  text-align: left; padding: 14px 14px 12px 34px; border: 1px solid #e5dcf0; border-radius: 10px;
-  background: #fff; cursor: pointer; transition: border-color .15s, background .15s, box-shadow .15s; }
-.gn-tpl-card:hover:not(:disabled) { border-color: #b9a5d1; }
-.gn-tpl-card:disabled { cursor: wait; opacity: .7; }
-.gn-tpl-card.active { border-color: #6d4f96; background: #f5f0fb; box-shadow: inset 0 0 0 1px #6d4f96; }
-.gn-tpl-card b { font-size: 13px; color: #4a3a6a; }
-.gn-tpl-card.active b { color: #6d4f96; }
-.gn-tpl-desc { font-size: 11px; color: #a79bb9; line-height: 1.5; }
-.gn-tpl-radio { position: absolute; left: 12px; top: 17px; width: 14px; height: 14px;
-  border: 1.5px solid #c7bad9; border-radius: 50%; }
-.gn-tpl-card.active .gn-tpl-radio { border-color: #6d4f96; box-shadow: inset 0 0 0 3px #fff; background: #6d4f96; }
-
 /* 交换信件池与分发配置 */
 .gn-stat-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 14px 0; }
 .gn-stat-card { display: flex; flex-direction: column; gap: 6px; padding: 16px; border: 1px solid #e5dcf0;
@@ -2154,6 +2162,7 @@ code { padding: 1px 5px; border-radius: 4px; background: #f2ebfa; color: #6d4f96
   .gn-two-col, .gn-three-col { grid-template-columns: 1fr; }
   .gn-search, .gn-input { min-width: 0; width: 100%; }
   .gn-text-row, .gn-text-row--wide { grid-template-columns: 1fr; gap: 6px; }
-  .gn-tpl-grid { grid-template-columns: 1fr; }
+  .gn-letter-head { flex-wrap: wrap; }
+  .gn-letter-summary { order: 3; flex-basis: 100%; padding-left: 28px; }
 }
 </style>

@@ -65,9 +65,9 @@ rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "signups/-/export.csv" ]
     verbs: [ "get" ]
-  # 配置读取：GET /settings、GET /settings/text-labels、GET /page-template
+  # 配置读取：GET /settings、GET /settings/text-labels
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "settings", "settings/text-labels", "page-template", "letters", "unsubscribes", "stats" ]
+    resources: [ "settings", "settings/text-labels", "letters", "unsubscribes", "stats" ]
     verbs: [ "get" ]
   # 单条任务测试发信：POST /letters/{name}/test
   - apiGroups: [ "goodnight.plugin.halo.run" ]
@@ -106,8 +106,4 @@ rules:
   # 配置保存：PUT /settings
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "settings" ]
-    verbs: [ "update" ]
-  # 页面模板切换：PUT /page-template
-  - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "page-template" ]
     verbs: [ "update" ]
