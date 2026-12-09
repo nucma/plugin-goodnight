@@ -60,6 +60,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
     static final int NICK_MAX = 60;
+    static final int WISH_MIN = 20;
     static final int WISH_MAX = 20000;
     static final int SCHOOL_MAX = 120;
     static final int WALL_MAX = 120;
@@ -75,6 +76,8 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
     private final GoodnightSetting setting;
     private final VerificationCodeService codeService;
     private final RateLimiterRegistry rateLimiterRegistry;
+    private final UnsubscribeService unsubscribeService;
+    private final IpLocationService ipLocationService;
 
     @Override
     public RouterFunction<ServerResponse> endpoint() {
@@ -91,6 +94,14 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             .POST("/plugins/PluginGoodnight/signups", this::createSignup,
                 builder -> builder.operationId("CreateGoodnightSignup")
                     .description("提交晚安计划报名（公开）")
+                    .tag(tag))
+            .GET("/plugins/PluginGoodnight/unsubscribe", this::unsubscribePage,
+                builder -> builder.operationId("GoodnightUnsubscribePage")
+                    .description("邮件页底退订链接打开确认页（公开，令牌校验）")
+                    .tag(tag))
+            .POST("/plugins/PluginGoodnight/unsubscribe", this::confirmUnsubscribe,
+                builder -> builder.operationId("ConfirmGoodnightUnsubscribe")
+                    .description("二次确认后退订（公开，令牌校验）")
                     .tag(tag))
             .build();
     }
@@ -186,7 +197,13 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             .flatMap(body -> ensureDeviceAllowed(body).thenReturn(body))
             .flatMap(body -> ensureQuotaAvailable(body).thenReturn(body))
             .flatMap(this::verifyCode)
-            .flatMap(body -> client.create(toEntity(body, clientIp(request))))
+            .flatMap(body -> {
+                var ip = clientIp(request);
+                // locate 返回 Mono<Location>，必须用 flatMap 订阅内层 create；
+                // 用 map 只会把 Mono<Signup> 当成值返回，外层提前成功但报名从未落库。
+                return ipLocationService.locate(ip)
+                    .flatMap(loc -> client.create(toEntity(body, ip, loc.province(), loc.city())));
+            })
             .map(signup -> new OkView(true, "报名成功"))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
@@ -301,6 +318,10 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             return Mono.error(new IllegalArgumentException("填写内容过长"));
         }
         var wish = body.wish() == null ? "" : body.wish().trim();
+        if (wish.length() < WISH_MIN) {
+            return Mono.error(new IllegalArgumentException("晚安内容至少要写 "
+                + WISH_MIN + " 个字"));
+        }
         if (wish.length() > WISH_MAX) {
             return Mono.error(new IllegalArgumentException("晚安内容不能超过 "
                 + WISH_MAX + " 字"));
@@ -406,7 +427,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         });
     }
 
-    private static Signup toEntity(SignupRequest body, String ip) {
+    private static Signup toEntity(SignupRequest body, String ip, String province, String city) {
         var signup = new Signup();
         var metadata = new Metadata();
         metadata.setName(UUID.randomUUID().toString());
@@ -420,6 +441,8 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         spec.setWish(body.wish());
         spec.setStatus("PENDING");
         spec.setIp(ip);
+        spec.setProvince(province);
+        spec.setCity(city);
         spec.setDeviceId(body.deviceId());
         signup.setSpec(spec);
         return signup;
@@ -435,16 +458,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
 
     /** 取客户端 IP（直连 socket 地址；可信代理读 XFF 右值）。 */
     private static String clientIp(ServerRequest request) {
-        var xff = request.headers().firstHeader("X-Forwarded-For");
-        if (xff != null && !xff.isBlank()) {
-            var parts = xff.split(",");
-            var candidate = parts[parts.length - 1].trim();
-            if (!candidate.isEmpty()) {
-                return candidate;
-            }
-        }
-        var remote = request.remoteAddress().orElse(null);
-        return remote == null ? "unknown" : remote.getAddress().getHostAddress();
+        return ClientIpUtils.of(request);
     }
 
     /** 邮箱归一：去空白 + 转小写。落库、查重、验证码三处统一走这里。 */
@@ -462,6 +476,177 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
 
     private static String nz(String value) {
         return value == null ? "" : value;
+    }
+
+    /** 退订确认页：令牌校验通过后渲染「确认 → 二次提醒 → 完成」的前端页面。 */
+    private Mono<ServerResponse> unsubscribePage(ServerRequest request) {
+        var email = nz(request.queryParam("email").orElse(""));
+        var token = nz(request.queryParam("token").orElse(""));
+        return unsubscribeService.verify(email, token)
+            .flatMap(ok -> {
+                if (!Boolean.TRUE.equals(ok)) {
+                    return ServerResponse.ok().contentType(MediaType.TEXT_HTML)
+                        .bodyValue(errorPage("退订链接无效", "链接已失效或邮箱不匹配，请从邮件底部的退订入口重新打开。"));
+                }
+                return setting.get().map(cfg -> unsubscribeHtml(cfg, email, token))
+                    .flatMap(html -> ServerResponse.ok().contentType(MediaType.TEXT_HTML).bodyValue(html));
+            });
+    }
+
+    /** 退订提交：再次校验令牌，通过后落库。 */
+    private Mono<ServerResponse> confirmUnsubscribe(ServerRequest request) {
+        return request.bodyToMono(java.util.Map.class)
+            .defaultIfEmpty(java.util.Map.of())
+            .flatMap(body -> {
+                var email = nz(String.valueOf(body.getOrDefault("email", "")));
+                var token = nz(String.valueOf(body.getOrDefault("token", "")));
+                return unsubscribeService.verify(email, token)
+                    .flatMap(ok -> {
+                        if (!Boolean.TRUE.equals(ok)) {
+                            return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                                .bodyValue(new ErrorResponse("退订链接无效，请重新打开邮件底部的退订入口"));
+                        }
+                        return unsubscribeService.unsubscribe(email, "mail")
+                            .flatMap(done -> Boolean.TRUE.equals(done)
+                                ? ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                                    .bodyValue(new OkView(true, "退订成功"))
+                                : ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
+                                    .bodyValue(new ErrorResponse("退订失败，请稍后重试")));
+                    });
+            })
+            .onErrorResume(error -> ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse("退订失败，请稍后重试")));
+    }
+
+    /** 拼出退订确认页 HTML：文案全部来自后台设置，二次提醒在前端两步切换。 */
+    private String unsubscribeHtml(GoodnightSetting.BasicConfig cfg, String email, String token) {
+        var title = notBlank(cfg.getUnsubscribePageTitle(), "确认退订晚安计划");
+        var bodyHtml = notBlank(cfg.getUnsubscribePageBody(),
+            "<p>你正在退订 <b>{email}</b> 的晚安计划邮件。</p>")
+            .replace("{email}", escapeHtml(email));
+        var confirmText = notBlank(cfg.getUnsubscribeConfirmButton(), "确认退订");
+        var cancelText = notBlank(cfg.getUnsubscribeCancelButton(), "先不退订");
+        var warnTitle = notBlank(cfg.getUnsubscribeWarnTitle(), "再确认一次");
+        var warnBody = notBlank(cfg.getUnsubscribeWarnBody(),
+            "<p>退订后你将不再收到晚安计划的任何邮件。</p>");
+        var finalText = notBlank(cfg.getUnsubscribeFinalButton(), "我确定，退订");
+        var doneTitle = notBlank(cfg.getUnsubscribeDoneTitle(), "已退订");
+        var doneBody = notBlank(cfg.getUnsubscribeDoneBody(), "<p>愿你今晚依然好眠。</p>");
+        var payload = "{"
+            + "\"email\":" + jsonString(email) + ","
+            + "\"token\":" + jsonString(token)
+            + "}";
+        var api = "/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/unsubscribe";
+        return """
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light only">
+<title>%s</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+ background:#1b1c30;color:#f0e8d8;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;padding:20px}
+.card{width:100%%;max-width:420px;background:#2a2b44;border:1px solid rgba(245,240,230,.16);
+ border-radius:16px;padding:32px 26px;text-align:center;box-shadow:0 20px 50px -30px rgba(0,0,0,.7)}
+h1{font-size:21px;margin:0 0 18px;color:#f4dfae;font-weight:600}
+.desc{font-size:14px;line-height:1.9;color:#ded6c6;text-align:left;margin:0 0 24px}
+.desc b{color:#f4dfae}
+.row{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+button{font:inherit;font-size:14px;padding:10px 20px;border-radius:8px;cursor:pointer;border:1px solid transparent}
+.primary{background:#f4dfae;color:#2a2b44;font-weight:600}
+.ghost{background:transparent;color:#ded6c6;border-color:rgba(245,240,230,.35)}
+.hidden{display:none}
+.tip{font-size:12px;color:#a89f8f;margin-top:20px}
+</style></head><body>
+<div class="card">
+  <h1 id="ttl">%s</h1>
+  <div class="desc" id="desc">%s</div>
+  <div class="row" id="step1">
+    <button class="ghost" onclick="location.href='https://nucma.cn'">%s</button>
+    <button class="primary" onclick="showWarn()">%s</button>
+  </div>
+  <div class="row hidden" id="step2">
+    <button class="ghost" onclick="location.href='https://nucma.cn'">%s</button>
+    <button class="primary" onclick="doUnsubscribe()">%s</button>
+  </div>
+  <div class="tip" id="tip">全国高校自媒体联盟 · 晚安计划</div>
+</div>
+<script>
+var warnTitle=%s, warnBody=%s, doneTitle=%s, doneBody=%s;
+var payload=%s, api=%s;
+function esc(s){return String(s).replace(/[&<>]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;'}[c]});}
+function showWarn(){
+ document.getElementById('ttl').textContent=warnTitle;
+ document.getElementById('desc').innerHTML=warnBody;
+ document.getElementById('step1').className='row hidden';
+ document.getElementById('step2').className='row';
+}
+function doUnsubscribe(){
+ var btn=document.getElementById('step2').querySelector('.primary');
+ btn.disabled=true; btn.textContent='处理中…';
+ fetch(api,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
+  .then(function(r){return r.json()})
+  .then(function(d){
+    if(d&&d.ok===true){
+      document.getElementById('ttl').textContent=doneTitle;
+      document.getElementById('desc').innerHTML=doneBody;
+      document.getElementById('step2').className='row hidden';
+    }else{
+      btn.disabled=false; btn.textContent=%s;
+      document.getElementById('tip').textContent=(d&&d.message)?d.message:'退订失败，请稍后重试';
+    }
+  }).catch(function(){btn.disabled=false; btn.textContent=%s; document.getElementById('tip').textContent='网络异常，请稍后重试';});
+}
+</script>
+</body></html>
+""".formatted(
+            escapeHtml(title), escapeHtml(title), bodyHtml, escapeHtml(cancelText),
+            escapeHtml(confirmText), escapeHtml(cancelText), escapeHtml(finalText),
+            jsonString(warnTitle), jsonString(warnBody), jsonString(doneTitle),
+            jsonString(doneBody), payload, jsonString(api),
+            jsonString(confirmText), jsonString(finalText));
+    }
+
+    private static String errorPage(String title, String message) {
+        return """
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>%s</title><style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#1b1c30;color:#f0e8d8;font-family:sans-serif;padding:20px}
+.card{max-width:420px;background:#2a2b44;border-radius:16px;padding:32px;text-align:center}
+h1{font-size:20px;color:#f4dfae}p{line-height:1.9;color:#ded6c6}
+</style></head><body><div class="card"><h1>%s</h1><p>%s</p></div></body></html>
+""".formatted(escapeHtml(title), escapeHtml(title), escapeHtml(message));
+    }
+
+    private static String jsonString(String value) {
+        var v = value == null ? "" : value;
+        var sb = new StringBuilder("\"");
+        for (int i = 0; i < v.length(); i++) {
+            var c = v.charAt(i);
+            switch (c) {
+                case '"' -> sb.append("\\\"");
+                case '\\' -> sb.append("\\\\");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                }
+            }
+        }
+        return sb.append('"').toString();
+    }
+
+    private static String escapeHtml(String value) {
+        var v = value == null ? "" : value;
+        return v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace("\"", "&quot;").replace("'", "&#39;");
     }
 
     public record ConfigView(boolean signupOpen, List<String> allowedSchools,

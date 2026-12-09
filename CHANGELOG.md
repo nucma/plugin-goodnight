@@ -1,5 +1,136 @@
 # CHANGELOG
 
+## 0.0.24（2026-12-07）· 移除页面模板切换
+
+- 移除 `/page-template` 读写端点、`getPageTemplate/savePageTemplate`、`findGoodnightPage` 及相关 DTO 与权限声明；晚安页固定使用主题的原版模板。
+- 后台「设置」移除「页面模板」选择卡片；主题侧已删除喜茶拙趣风模板（配套主题 0.2.26）。
+
+## 0.0.23（2026-12-07）· 定时发信任务折叠菜单
+
+- 后台「定时发信」里每条任务改为可折叠设置卡：列表默认收起，点标题栏展开/收起；新增任务自动展开，保存后保持展开状态。
+- 任务启停开关改为即时写后端，不必再点「保存任务」；未保存的新任务仍只改本地状态。
+- 顺带移除设置保存时对已不存在的 `fetchSchedule()` 的调用，避免保存设置误报失败。
+
+## 0.0.19（2026-12-07）· 自动提交提示文案
+
+- 验证码弹窗后缀文案改为「填好后自动提交报名。」；已保存的旧默认值会在读取时自动升级，站长自定义文案不受影响。
+
+## 0.0.18（2026-12-07）· 修复报名返回成功但不落库
+
+- 公开报名接口把 `ipLocationService.locate(ip).map(...)` 改成 `flatMap(...)`：原来 `map` 把内层 `Mono<Signup>` 当作值返回，外层提前返回「报名成功」，但创建报名从未被订阅执行，后台自然查不到记录。
+- 搭配主题 0.2.21：喜茶模板接入真实验证码报名链路，默认模板 6 位验证码填满自动提交。
+
+## 0.0.17（2026-12-07）· 修复定时发信保存 500
+
+- 单例定时任务 `updateSchedule` 改用 Halo 2.27 的 `metadata.version` 发送扩展版本；旧写法只带 `resourceVersion`，Halo 会把更新当成新建，INSERT 撞主键后返回 500「服务器内部发生错误」。
+- 未显式传版本时先读取当前配置版本，避免调用方漏传再次触发 500；类型声明同步加上 `version`。
+
+## 0.0.16（2026-12-07）· 后台侧栏改名与设置页引导
+
+- Halo 后台侧边栏菜单由「晚安计划」改为「晚安」（路由 title 与 menu.name 同步）。
+- 插件设置页从空白改为纯展示引导（`$el`，非 `$formkit`）：说明全部设置已移到侧栏「晚安」页、背景音乐在主题设置中，既不写 ConfigMap 也消除「空白像坏了」的困惑。设置页标签同步改为「晚安」。
+
+## 0.0.15（2026-12-04）· 修复后台页面样式切换失效
+
+- 后台「页面样式」下拉的 GET/PUT 端点改为按 slug=goodnight 查找单页。生产单页 name 是 UUID（如 01a23edd-…），旧逻辑用 name=goodnight 查找必然为空，导致下拉读不到当前值、保存假成功。
+- 找不到单页时 PUT 明确报错，不再静默成功。
+
+## 0.0.14（2026-12-03）· 页面模板移除星夜手记
+
+> 合入 cqxql 第三十三批（提交 `50f8c68`），沿用版本号按规则升为 0.0.14。配套主题 theme-nucma 0.2.12。
+
+- 后台「页面模板」选项由三项减为两项：原版晚安计划 / 喜茶拙趣风；移除「星夜手记」。
+- 后端 `GET/PUT /page-template` 白名单同步移除 `page_goodnight_starry.html`；已设为星夜的单页需手动切回原版或喜茶拙趣风。
+- 回归测试加断言防止星夜被误加回白名单。
+
+## 0.0.13（2026-12-03）· 页面模板切换与 20 字下限正式发版
+
+> 0.0.12 功能批次由 cqxql 推送，合入本地后按规则升号 0.0.13 发版；与 theme-nucma 0.2.11 的两套新模板配套上线。功能明细见下方 0.0.12 节。
+
+- 后台「晚安计划 → 设置」可切换 `/goodnight` 主页面模板（原版 / 喜茶拙趣风 / 星夜手记），白名单 `GET/PUT /page-template`。
+- 报名「写一句晚安」加 20 字下限，与前台一致。
+- 配套主题：theme-nucma 0.2.11。
+
+## 0.0.12（2026-12-01 补记）· 页面模板切换 / 晚安内容 20 字下限
+
+> 本批是 `cqxql` 推送的增量（本地 main @ `e07df08`），沿用 **0.0.12** 未升版；远程 0.0.11（SMTP/TCCL 与模板占位符修复）、0.0.12（验证码邮件标题带码）已 rebase 合入，未被覆盖。
+
+### 改了什么
+
+1. 插件后台「晚安计划 → 设置」页新增「页面模板」卡片，可切换 `/goodnight` 主页面使用的主题模板（原版 / 喜茶拙趣风 / 星夜手记）。
+2. 新增后台接口 `GET/PUT /apis/goodnight.plugin.halo.run/v1alpha1/page-template`，只写白名单模板，改的是单页 `spec.template`，不改主题文件。
+3. 报名接口给「写一句晚安」加 20 字下限，与前台校验一致。
+4. `roleTemplate.yaml` 给 view 角色加 `page-template` 的 `get`、manage 角色加 `update`。
+
+### 具体改了什么
+
+1. `GoodnightAdminEndpoint.java`
+   - 注入 `ReactiveExtensionClient`，`fetch(SinglePage.class, "goodnight")` 读取当前模板；`savePageTemplate()` 白名单为 `page_goodnight.html` / `page_goodnight_heytea.html` / `page_goodnight_starry.html`，其它值直接拒绝。
+   - 新增 `PageTemplateView(template, pageName)` / `PageTemplateRequest(template)` / `ErrorMessage(message)` 三个 record。
+2. `ui/src/api/signups.ts`、`ui/src/views/SignupList.vue`
+   - 新增 `getPageTemplate()` / `savePageTemplate()`；设置页「基础」子 tab 顶部加三张模板卡，点选即保存，当前项高亮；三卡文案对应原版 / 喜茶拙趣风 / 星夜手记。
+3. `GoodnightPublicEndpoint.java`
+   - `WISH_MIN = 20`、`WISH_MAX = 20000`；`wish` 去空白后不足 20 字返回「晚安内容至少要写 20 个字」，实测 2 字被拒、25 字通过字段校验（继续走验证码）。
+4. `extensions/roleTemplate.yaml`
+   - view 角色 `resources` 增 `page-template`（`get`）；manage 角色增 `page-template`（`update`）。
+
+### 影响面
+
+- 后台：设置页多一组模板切换卡片；旧权限角色需重新加载才看到新资源权限。
+- 前台：`/goodnight` 所用模板随切换变化；`/goodnight-starry` 是独立页面，不受切换影响。
+- 报名：晚安内容少于 20 字新增后端拦截，旧的长文本报名不受影响；主题侧 heytea 模板已同步前端校验。
+- 数据：无新增字段；单页 `spec.template` 是 Halo 原生字段。
+
+### 回退
+
+- 后台把模板切回「晚安计划报名」即恢复原本 `/goodnight`。
+- 代码 `git revert e07df08` 回到 rebase 后的 0.0.12；若只需关掉 20 字限制，把 `WISH_MIN` 改回原值即可。
+
+## 0.0.12（2026-11-25）
+
+### 优化（小）
+
+- 报名验证码邮件标题直接带 6 位验证码，收件箱列表与推送通知里不用点开邮件就能看到；与通知中心回退链路的模板标题口径一致。
+
+## 0.0.11（2026-11-24）
+
+### 修复（小）
+
+- 修复独立 SMTP 在 Halo 插件环境必然失败的问题：`jakarta.mail` 通过线程上下文类加载器查找 `StreamProvider`，插件线程 TCCL 指向主程序加载器，找不到插件 jar 内的服务声明，报 `Cannot load interface jakarta.mail.util.StreamProvider as ServiceLoader`，每次发信都静默回退通知中心。投递期间切换到插件加载器，结束无条件还原。
+- 补 TCCL 切换与还原单测。
+
+## 0.0.10（2026-11-24）
+
+### 修复（小）
+
+- 修复邮件正文模板崩溃：CSS 渐变中的 `0%,#...` 被 `String.formatted()` 当格式符解析，测试邮件与批量群发全部抛 `FormatFlagsConversionMismatchException`。改用单次扫描的占位符替换，正文里的 `%`、`{...}` 与 HTML 均原样保留。
+- 修复配置反序列化：`settings.yaml` 的历史假字段 `settingsLocation` 写进 ConfigMap 后，严格反序列化让整份配置回落到默认值、SMTP 发信账号被丢弃。DTO 声明忽略未知字段，读取端同步放宽，并移除假字段。
+- 补单测覆盖含 `%` 的邮件模板与含未知字段的配置读取。
+
+## 0.0.9（2026-11-24）
+
+### 修复（小）
+
+- XFF 限流绕过终版修复。生产诊断确证 Halo native 策略会 `mutate()` 请求改写 remoteAddress 为可伪造的 XFF 最左值，手写反射/`setAccessible` 均拿不到被包装的原生请求。改用 Spring 官方 `ServerHttpRequestDecorator.getNativeRequest()` 递归解包，取 Reactor Netty TCP 真实对端（127.0.0.1 nginx），只读 XFF 最右真实 IP。生产实测轮换伪造 XFF 第 11 次起稳定 429。
+
+## 0.0.8（2026-11-24）
+
+### 修复（小）
+
+- 修掉 XFF 限流绕过的真正根因：Spring 7 的 `ReactorServerHttpRequest` 是 package-private 类，public `getNativeRequest()` 从插件包反射调用抛 `IllegalAccessException` 被吞掉，回落到被 Halo native 改写的 `remoteAddress`（XFF 最左可伪造值）。反射补 `setAccessible(true)`，生产轮换伪造 XFF 复测第 12 次起稳定 429。
+
+## 0.0.7（2026-11-24）
+
+### 修复（小）
+
+- 限流 IP 解析补取 Spring Reactor 请求包装内的 Netty 原生请求，确保按 TCP 层真实对端判断代理是否可信。
+
+## 0.0.6（2026-11-24）
+
+### 修复（小）
+
+- 报名与后台登录限流的客户端 IP 改以 TCP 层真实对端判断代理是否可信；Halo 原生转发头改写 remoteAddress 后，伪造 XFF 不再能绕过限流 key。
+
 ## 0.0.2（2026-11-23）
 
 隐私说明弹层，全文后台可改。

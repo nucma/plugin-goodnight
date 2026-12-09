@@ -12,9 +12,9 @@ export default definePlugin({
         component: () => import("./views/SignupList.vue"),
         meta: {
           permissions: ["plugin:goodnight:view"],
-          title: "晚安计划",
+          title: "晚安",
           menu: {
-            name: "晚安计划",
+            name: "晚安",
             group: "content",
             icon: markRaw(GoodnightIcon),
             priority: 33,

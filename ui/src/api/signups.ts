@@ -4,6 +4,10 @@ import type {
   GoodnightSchedule,
   ScheduleSpec,
   GoodnightSettings,
+  GoodnightLetter,
+  TaskLetter,
+  UnsubscribeView,
+  SendStats,
 } from "@/types/signup";
 
 const SIGNUPS_URL = "/apis/goodnight.plugin.halo.run/v1alpha1/signups";
@@ -147,6 +151,22 @@ export async function getSwapPairs(): Promise<SwapPair[]> {
   return (data || []) as SwapPair[];
 }
 
+/** 修改整条报名记录（称呼/邮箱/学校/校墙/晚安内容）。先取回完整对象再整体写回，避免丢字段。 */
+export async function updateSignup(name: string, patch: {
+  nickname?: string;
+  email?: string;
+  school?: string;
+  wall?: string;
+  wish?: string;
+}): Promise<void> {
+  const { data } = await axiosInstance.get(`${SIGNUPS_URL}/${name}`);
+  await axiosInstance.put(
+    `${SIGNUPS_URL}/${name}`,
+    { ...data, spec: { ...(data?.spec || {}), ...patch } },
+    { headers: { "Content-Type": "application/json" } }
+  );
+}
+
 /** 修改某条报名的晚安内容（先取回完整对象再整体写回，避免丢字段）。 */
 export async function updateSignupWish(name: string, wish: string): Promise<void> {
   const { data } = await axiosInstance.get(`${SIGNUPS_URL}/${name}`);
@@ -175,7 +195,79 @@ export async function getSchedule(): Promise<GoodnightSchedule | undefined> {
   }
 }
 
-export async function updateSchedule(spec: ScheduleSpec, resourceVersion?: string): Promise<void> {
+/** 列出全部定时晚安信任务 */
+export async function listLetters(): Promise<GoodnightLetter[]> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/letters`);
+  return (data || []) as GoodnightLetter[];
+}
+
+/** 新增或更新一条任务（带 name 即为更新） */
+export async function saveLetter(input: {
+  name?: string;
+  title: string;
+  enabled: boolean;
+  sendAt: string;
+  subject: string;
+  body: string;
+  html: boolean;
+  distributionMode?: "all" | "multi";
+  letters?: TaskLetter[];
+  assignByEmail?: Record<string, number>;
+  assignBySchool?: Record<string, number>;
+}): Promise<string> {
+  const { data } = await axiosInstance.post(`${ADMIN_URL}/letters`, input, {
+    headers: { "Content-Type": "application/json" },
+  });
+  return data?.name || "";
+}
+
+/** 删除一条任务 */
+export async function deleteLetter(name: string): Promise<void> {
+  await axiosInstance.delete(`${ADMIN_URL}/letters/${encodeURIComponent(name)}`);
+}
+
+/** 按单条任务内容发测试邮件到指定邮箱 */
+export async function testLetter(name: string, email: string, testName?: string): Promise<boolean> {
+  const { data } = await axiosInstance.post(
+    `${ADMIN_URL}/letters/${encodeURIComponent(name)}/test`,
+    { email, school: null, name: testName || null },
+    { headers: { "Content-Type": "application/json" } }
+  );
+  return data?.ok === true;
+}
+
+/** 列出已退订邮箱 */
+export async function listUnsubscribes(): Promise<UnsubscribeView[]> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/unsubscribes`);
+  return (data || []) as UnsubscribeView[];
+}
+
+/** 移出退订名单，恢复发信 */
+export async function removeUnsubscribe(email: string): Promise<boolean> {
+  const { data } = await axiosInstance.post(
+    `${ADMIN_URL}/unsubscribes`,
+    { email },
+    { headers: { "Content-Type": "application/json" } }
+  );
+  return data?.ok === true;
+}
+
+export async function getSendStats(): Promise<SendStats> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/stats`);
+  return data as SendStats;
+}
+
+export async function updateSchedule(spec: ScheduleSpec, version?: number): Promise<void> {
+  // Halo 2.27 的扩展更新必须带 metadata.version；只带旧 resourceVersion 会被当成新建，
+  // 服务端 INSERT 撞主键后返回 500「服务器内部发生错误」。没传版本时先读一次当前版本。
+  let currentVersion = version;
+  if (currentVersion === undefined) {
+    const { data } = await axiosInstance.get<GoodnightSchedule>(SCHEDULE_URL);
+    currentVersion = data?.metadata?.version;
+  }
+  if (currentVersion === undefined) {
+    throw new Error("无法读取定时发信配置版本，请刷新页面后重试");
+  }
   await axiosInstance.put(
     SCHEDULE_URL,
     {
@@ -183,7 +275,7 @@ export async function updateSchedule(spec: ScheduleSpec, resourceVersion?: strin
       kind: "GoodnightSchedule",
       metadata: {
         name: "goodnight-mail-schedule",
-        ...(resourceVersion ? { resourceVersion } : {}),
+        version: currentVersion,
       },
       spec,
     },

@@ -1,5 +1,6 @@
 package run.halo.goodnight;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.HashMap;
 import lombok.RequiredArgsConstructor;
@@ -29,7 +30,8 @@ public class GoodnightSettingStore {
 
     // 自建 mapper：既不依赖 Spring 注入的 bean（插件上下文隔离，注入会启动 FAILED），
     // 也不用 Halo 标记 removal 的 JsonUtils。BasicConfig 全是 String/数字/集合，裸 mapper 足够。
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = new ObjectMapper()
+        .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
 
     /** 读取配置（与 ReactiveSettingFetcher 读同一份数据）。 */
     public Mono<GoodnightSetting.BasicConfig> get() {
@@ -104,6 +106,12 @@ public class GoodnightSettingStore {
         }
         if (cfg.getSignupEndAt() == null) {
             cfg.setSignupEndAt("");
+        }
+        if (cfg.getUnsubscribeSecret() == null) {
+            cfg.setUnsubscribeSecret("");
+        }
+        if (cfg.getSiteBaseUrl() == null) {
+            cfg.setSiteBaseUrl("");
         }
         return cfg;
     }

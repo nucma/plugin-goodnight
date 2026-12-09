@@ -38,3 +38,25 @@ spec:
       type: string
       optional: true
       description: "报名邮箱"
+---
+apiVersion: notification.halo.run/v1alpha1
+kind: ReasonType
+metadata:
+  name: goodnight-mail-raw
+spec:
+  displayName: "晚安计划原样邮件"
+  description: "HTML 原样发送模式：正文按完整 HTML 投递，不套系统通知信封（避免转义、不留系统落款尾巴）"
+  properties:
+    - name: receiptEmail
+      type: string
+      description: "收件邮箱（订阅表达式按它匹配）"
+    - name: mailSubject
+      type: string
+      description: "邮件主题"
+    - name: mailBody
+      type: string
+      description: "邮件正文（完整 HTML，原样输出）"
+    - name: email
+      type: string
+      optional: true
+      description: "报名邮箱"

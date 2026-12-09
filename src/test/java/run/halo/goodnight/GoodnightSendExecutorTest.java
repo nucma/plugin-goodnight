@@ -44,7 +44,10 @@ class GoodnightSendExecutorTest {
             new GoodnightMailService.SendResult(1, 1,
                 Map.of("aa@qq.com", true, "bb@qq.com", false))));
 
-        var executor = new GoodnightSendExecutor(reactive, client, mail);
+        var unsubscribe = mock(UnsubscribeService.class);
+        when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(java.util.Set.of()));
+        var executor = new GoodnightSendExecutor(reactive, client, mail, unsubscribe,
+            mock(ExchangeDistributionService.class), mock(GoodnightSetting.class));
         var result = executor.sendToAll(null, null).block();
 
         assertNotNull(result);
@@ -73,7 +76,10 @@ class GoodnightSendExecutorTest {
         when(mail.sendBatch(anyList(), any(), any())).thenReturn(Mono.just(
             new GoodnightMailService.SendResult(0, 1, Map.of("x@qq.com", false))));
 
-        var executor = new GoodnightSendExecutor(reactive, client, mail);
+        var unsubscribe = mock(UnsubscribeService.class);
+        when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(java.util.Set.of()));
+        var executor = new GoodnightSendExecutor(reactive, client, mail, unsubscribe,
+            mock(ExchangeDistributionService.class), mock(GoodnightSetting.class));
         executor.sendToAll(null, null).block();
 
         assertEquals("FAILED", one.getSpec().getStatus(), "整批失败也不能标 SENT");

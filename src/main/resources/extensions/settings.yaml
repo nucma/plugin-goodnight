@@ -4,13 +4,16 @@ metadata:
   name: plugin-goodnight-settings
 spec:
   forms:
+    # 全部设置都在后台侧栏「晚安」页面。这里只放纯展示引导（$el，非 $formkit）：
+    # 表单默认值会被写进 ConfigMap，历史字段曾导致整份配置反序列化失败。
+    # 用 $el 渲染静态说明，既不产生任何配置写入，也消除"设置页空白像坏了"的困惑。
     - group: basic
-      label: 晚安计划
+      label: 晚安
       formSchema:
-        - $formkit: text
-          name: settingsLocation
-          key: settingsLocation
-          label: 设置入口
-          help: 所有设置（报名开关、校墙白名单、名额、前台文案、发信邮箱、定时发信）请在后台侧栏「晚安计划」页面中操作，此处无需填写。
-          value: "请在侧栏「晚安计划」页面设置"
-          disabled: true
+        - $el: div
+          attrs:
+            class: gn-settings-guide
+          children: 晚安计划的全部设置（报名、邮件、模板、文案、定时发信、背景音乐）已统一放在左侧栏「晚安」页面。本页无需填写，也不会保存任何配置。背景音乐与切歌在「外观 → 主题 → 主题设置 → 页面 → 晚安音乐」中配置。
+        - $el: style
+          children: |-
+            .gn-settings-guide{line-height:1.9;padding:16px 20px;border:1px solid var(--border-color,#e5e7eb);border-radius:8px;background:var(--bg-secondary,#f8f8f8);color:var(--text-color-normal,#374151);font-size:13px}

@@ -1,5 +1,6 @@
 package run.halo.goodnight;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -23,6 +24,9 @@ public class GoodnightSetting {
 
     private final ReactiveSettingFetcher settingFetcher;
 
+    // Halo 原生设置页与自定义后台共用同一份 ConfigMap；历史字段（如 settingsLocation）
+    // 会让整份配置反序列化失败，连带丢掉 SMTP 配置。对未知字段保持宽松。
+    @JsonIgnoreProperties(ignoreUnknown = true)
     @Data
     public static class BasicConfig {
         /** 报名是否开放。 */
@@ -72,9 +76,38 @@ public class GoodnightSetting {
         private String mailSubject = "今晚，也祝你晚安 · 全国高校自媒体联盟";
         /** 群发邮件正文（支持 HTML）。 */
         private String mailBody = "";
+
+        /* ---------- 退订（邮件页底链接 + 确认页 + 二次提醒） ---------- */
+        /** 退订令牌签名密钥；留空用内置兜底值。改密钥会使旧邮件里的退订链接失效。 */
+        private String unsubscribeSecret = "";
+        /** 站点根地址（拼退订链接用），如 https://nucma.cn；留空用 Halo 站点地址。 */
+        private String siteBaseUrl = "";
+        /** 邮件页底退订入口文案（按钮文字）。 */
+        private String unsubscribeMailText = "点此退订";
+        /** 退订按钮上方的提示文案。 */
+        private String unsubscribeHint = "不想再收到晚安来信？";
+        /** 退订确认页标题。 */
+        private String unsubscribePageTitle = "确认退订晚安计划";
+        /** 退订确认页说明（支持 HTML），{email} 占位符替换为收件邮箱。 */
+        private String unsubscribePageBody = "<p>你正在退订 <b>{email}</b> 的晚安计划邮件。</p><p>退订后将不再收到任何晚安来信，且无法自行恢复，需要重新报名。</p>";
+        /** 退订确认页「确认退订」按钮文案。 */
+        private String unsubscribeConfirmButton = "确认退订";
+        /** 退订确认页「先不退订」按钮文案。 */
+        private String unsubscribeCancelButton = "先不退订";
+        /** 二次提醒标题。 */
+        private String unsubscribeWarnTitle = "再确认一次";
+        /** 二次提醒正文（支持 HTML）。 */
+        private String unsubscribeWarnBody = "<p>退订后，你将不会再收到晚安计划的任何邮件。</p><p>如果这是误操作，请点「先不退订」。</p>";
+        /** 二次提醒后最终确认按钮文案。 */
+        private String unsubscribeFinalButton = "我确定，退订";
+        /** 退订完成页标题。 */
+        private String unsubscribeDoneTitle = "已退订";
+        /** 退订完成页正文（支持 HTML）。 */
+        private String unsubscribeDoneBody = "<p>该邮箱已从晚安计划发信名单中移除。</p><p>愿你今晚依然好眠。</p>";
     }
 
     /** 单个发信邮箱账号（对应一个校墙的 QQ 邮箱）。 */
+    @JsonIgnoreProperties(ignoreUnknown = true)
     @Data
     public static class MailAccount {
         /** 账号唯一 id。 */
@@ -130,6 +163,12 @@ public class GoodnightSetting {
                 }
                 if (cfg.getSignupEndAt() == null) {
                     cfg.setSignupEndAt("");
+                }
+                if (cfg.getUnsubscribeSecret() == null) {
+                    cfg.setUnsubscribeSecret("");
+                }
+                if (cfg.getSiteBaseUrl() == null) {
+                    cfg.setSiteBaseUrl("");
                 }
                 return cfg;
             });

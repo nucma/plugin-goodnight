@@ -5,6 +5,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import reactor.core.publisher.Mono;
 import run.halo.app.notification.NotificationCenter;
 import run.halo.app.notification.NotificationReasonEmitter;
@@ -33,6 +34,22 @@ class VerificationCodeServiceTest {
         // 失败回滚后再次发码不应被 60 秒限流挡住
         assertEquals(VerificationCodeService.SendOutcome.SENT,
             service.sendCode("aa@qq.com", "某大学").block(), "大小写不同的同邮箱应立即可重试");
+    }
+
+    @Test
+    void 验证码写进邮件标题() {
+        var smtp = mock(SmtpMailService.class);
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
+            .thenReturn(Mono.just(true));
+        var service = service(smtp);
+
+        assertEquals(VerificationCodeService.SendOutcome.SENT,
+            service.sendCode("subject-code@qq.com", "某大学").block());
+
+        var subject = ArgumentCaptor.forClass(String.class);
+        verify(smtp).sendOne(eq("subject-code@qq.com"), subject.capture(), anyString(), any());
+        assertTrue(subject.getValue().matches(".*\\d{6}$"),
+            "独立 SMTP 的标题也要带 6 位验证码，收件通知里直接可见");
     }
 
     @Test

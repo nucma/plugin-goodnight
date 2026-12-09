@@ -25,6 +25,11 @@ rules:
     resources: [ "plugins/signups" ]
     resourceNames: [ "PluginGoodnight" ]
     verbs: [ "create" ]
+  # 退订：GET 打开确认页、POST 二次确认后退订
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/unsubscribe" ]
+    resourceNames: [ "PluginGoodnight" ]
+    verbs: [ "get", "create" ]
   # 发信台：网页 + 登录 + 业务接口（业务接口内部用授权码会话 token 二次校验）
   # PUT 请求在 Halo 里按「父资源 plugins/console + 末段作为对象名」鉴权，
   # 所以 update 必须挂在 plugins/console 上，否则 /console/content、/console/schedule 的保存会 403。
@@ -54,7 +59,7 @@ metadata:
       ["plugin:goodnight:view"]
 rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "signups", "goodnightschedules" ]
+    resources: [ "signups", "goodnightschedules", "goodnightletters", "sendrecords", "unsubscribes" ]
     verbs: [ "get", "list" ]
   # 导出报名的动作端点：GET /signups/-/export.csv
   - apiGroups: [ "goodnight.plugin.halo.run" ]
@@ -62,8 +67,12 @@ rules:
     verbs: [ "get" ]
   # 配置读取：GET /settings、GET /settings/text-labels
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "settings", "settings/text-labels" ]
+    resources: [ "settings", "settings/text-labels", "letters", "unsubscribes", "stats" ]
     verbs: [ "get" ]
+  # 单条任务测试发信：POST /letters/{name}/test
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "letters/test" ]
+    verbs: [ "create" ]
   # 内容交换：GET /signups/-/swap
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "signups/-/swap" ]
@@ -84,8 +93,12 @@ metadata:
       ["role-template-goodnight-view"]
 rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "signups", "goodnightschedules" ]
+    resources: [ "signups", "goodnightschedules", "goodnightletters", "exchangeletters" ]
     verbs: [ "update", "delete", "deletecollection" ]
+  # 新增/删除定时晚安信任务：POST /letters、DELETE /letters/{name}
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "goodnightletters", "letters", "exchangeletters", "exchange-letters", "unsubscribes" ]
+    verbs: [ "create", "delete" ]
   # 立即发送 / 测试邮件动作端点
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "signups/-/send-now", "mail/test" ]

@@ -81,8 +81,9 @@ public class VerificationCodeService {
         lastSent.put(normalized, now);
 
         var html = CODE_HTML.formatted(code);
-        // 优先独立 SMTP，未配置则回退 Halo 通知中心（模板按 code 渲染）
-        return smtpMailService.sendOne(normalized, CODE_SUBJECT, html, school)
+        // 验证码同时放进标题：收件箱列表、锁屏推送里不用点开邮件就能看到。
+        // 与通知中心模板 "晚安计划 · 邮箱验证码 [(${code})]" 保持同一口径。
+        return smtpMailService.sendOne(normalized, CODE_SUBJECT + " " + code, html, school)
             .flatMap(sentBySmtp -> {
                 if (Boolean.TRUE.equals(sentBySmtp)) {
                     return Mono.just(SendOutcome.SENT);

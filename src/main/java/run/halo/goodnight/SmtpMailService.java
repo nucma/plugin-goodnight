@@ -116,6 +116,32 @@ public class SmtpMailService {
     /** 真正投递（阻塞调用，由调用方放到 boundedElastic）。 */
     private void doSend(GoodnightSetting.MailAccount account, String to,
                         String subject, String htmlBody) throws Exception {
+        // jakarta.mail 用线程上下文类加载器找 META-INF/services 里的 StreamProvider /
+        // Activation provider。Halo 插件线程 TCCL 指向主程序加载器，看不到插件 jar 内的
+        // provider 文件，会抛 "Cannot load interface jakarta.mail.util.StreamProvider"。
+        // 只在投递期间切到插件自己的加载器，结束后无条件还原。
+        withPluginLoader(() -> doSendWithPluginLoader(account, to, subject, htmlBody));
+    }
+
+    /** 在插件类加载器下执行，结束后无条件还原 TCCL。 */
+    static void withPluginLoader(ThrowingTask task) throws Exception {
+        var thread = Thread.currentThread();
+        var oldLoader = thread.getContextClassLoader();
+        thread.setContextClassLoader(SmtpMailService.class.getClassLoader());
+        try {
+            task.run();
+        } finally {
+            thread.setContextClassLoader(oldLoader);
+        }
+    }
+
+    @FunctionalInterface
+    interface ThrowingTask {
+        void run() throws Exception;
+    }
+
+    private void doSendWithPluginLoader(GoodnightSetting.MailAccount account, String to,
+                                        String subject, String htmlBody) throws Exception {
         var props = new Properties();
         props.put("mail.smtp.auth", "true");
         props.put("mail.smtp.host", account.getHost().trim());
