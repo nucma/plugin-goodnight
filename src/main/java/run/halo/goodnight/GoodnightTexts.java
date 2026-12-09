@@ -21,7 +21,7 @@ public final class GoodnightTexts {
         m.put("hero.eyebrow", "跨年特别企划 · 2027");
         m.put("hero.title", "晚安计划");
         m.put("hero.en", "Good Night, Every Night");
-        m.put("hero.lead", "这一年，你辛苦了。<br>跨年的五个夜晚，我们想为你写五封信——<br>关于<b>告别、陪伴，和重新开始的勇气</b>。每晚 22:00，一封写给你的信，陪你入睡。");
+        m.put("hero.lead", "这一年，你辛苦了。<br>跨年的五个夜晚，我们想为你写五封信——<br>关于<b>告别、陪伴，和重新开始的勇气</b>。每晚 20:00，一封写给你的信，陪你入睡。");
         m.put("hero.sig", "— 互动宣教 · 多元交流");
         m.put("hero.slogan", "GOOD NIGHT · SEE YOU IN 2027");
         // 报名未开始 / 已结束：首屏倒计时与状态提示（{time} 会替换为起止时间）
@@ -41,7 +41,7 @@ public final class GoodnightTexts {
         // 表单头
         m.put("form.title", "报名参与晚安计划");
         m.put("form.desc", "留下联系方式，五个夜晚的来信，就从今晚开始。");
-        m.put("form.required", "<i>*</i> 为必填项 · 每晚 22:00 送达");
+        m.put("form.required", "<i>*</i> 为必填项 · 每晚 20:00 送达");
         // 字段
         m.put("field.email.title", "邮箱地址");
         m.put("field.email.tip", "只用于这五封信，不会打扰你");
@@ -66,10 +66,10 @@ public final class GoodnightTexts {
         m.put("privacy.close", "我知道了");
         m.put("privacy.html", privacyHtml());
         m.put("done.title", "报名成功");
-        m.put("done.desc", "今晚 22:00，第一封晚安会如约抵达。");
+        m.put("done.desc", "12 月 27 日晚 20:00，第一封晚安会如约抵达。");
         // 报名成功庆祝层（全屏烟花）
         m.put("celebrate.title", "恭喜你报名成功！");
-        m.put("celebrate.desc", "今晚 22:00，第一封晚安会如约抵达。<br>愿这个跨年，有人陪你一起入睡。");
+        m.put("celebrate.desc", "12 月 27 日晚 20:00，第一封晚安会如约抵达。<br>愿这个跨年，有人陪你一起入睡。");
         // 验证码弹窗
         m.put("modal.title", "验证邮箱");
         m.put("modal.sub.before", "验证码已发送至 ");

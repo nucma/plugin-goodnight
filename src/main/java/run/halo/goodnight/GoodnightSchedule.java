@@ -29,7 +29,7 @@ public class GoodnightSchedule extends AbstractExtension {
         private String sendAt = "";
 
         @Schema(description = "cron 表达式（Spring 6 位，秒 分 时 日 月 周），sendAt 为空时使用")
-        private String cron = "0 0 21 * * *";
+        private String cron = "0 0 20 * * *";
 
         @Schema(description = "邮件主题")
         private String mailSubject = "今晚，也祝你晚安 · 全国高校自媒体联盟";

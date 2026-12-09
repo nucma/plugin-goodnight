@@ -204,7 +204,9 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 return ipLocationService.locate(ip)
                     .flatMap(loc -> client.create(toEntity(body, ip, loc.province(), loc.city())));
             })
-            .map(signup -> new OkView(true, "报名成功"))
+            .flatMap(signup -> client.listAll(Signup.class, null, null)
+                .collectList()
+                .map(all -> new OkView(true, "报名成功", rankOf(all, signup), all.size())))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
             .onErrorResume(SchoolNotAllowedException.class, e -> ServerResponse.status(403)
@@ -643,6 +645,22 @@ h1{font-size:20px;color:#f4dfae}p{line-height:1.9;color:#ded6c6}
         return sb.append('"').toString();
     }
 
+    /** 报名名次：按创建时间升序数出「自己是第几个」。时间为空时退化为总数。 */
+    private static int rankOf(List<Signup> all, Signup me) {
+        var meTs = me.getMetadata() == null ? null : me.getMetadata().getCreationTimestamp();
+        if (meTs == null) {
+            return Math.max(1, all.size());
+        }
+        int rank = 0;
+        for (var s : all) {
+            var ts = s.getMetadata() == null ? null : s.getMetadata().getCreationTimestamp();
+            if (ts != null && (ts.isBefore(meTs) || ts.equals(meTs))) {
+                rank++;
+            }
+        }
+        return Math.max(1, rank);
+    }
+
     private static String escapeHtml(String value) {
         var v = value == null ? "" : value;
         return v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -661,7 +679,12 @@ h1{font-size:20px;color:#f4dfae}p{line-height:1.9;color:#ded6c6}
     public record EmailRequest(String email, String school) {}
     public record SignupRequest(String email, String code, String nickname,
                                 String school, String wall, String wish, String deviceId) {}
-    public record OkView(boolean ok, String message) {}
+    public record OkView(boolean ok, String message, int rank, int total) {
+        /** 兼容发送验证码 / 退订等不需要名次的返回 */
+        public OkView(boolean ok, String message) {
+            this(ok, message, 0, 0);
+        }
+    }
     public record ErrorResponse(String message) {}
 
     static class SchoolNotAllowedException extends RuntimeException {
