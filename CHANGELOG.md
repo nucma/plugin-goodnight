@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## 0.0.25（2026-12-09）· 插件标识补全
+
+- `plugin.yaml` 声明 `logo: logo.svg`，插件管理页显示晚安专属月夜图标。
+- 后台侧边栏「晚安」改为月亮星芒图标，不再与「投稿」共用信封图标。
+
 ## 0.0.24（2026-12-07）· 移除页面模板切换
 
 - 移除 `/page-template` 读写端点、`getPageTemplate/savePageTemplate`、`findGoodnightPage` 及相关 DTO 与权限声明；晚安页固定使用主题的原版模板。

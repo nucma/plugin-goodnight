@@ -3,11 +3,12 @@ kind: Plugin
 metadata:
   name: PluginGoodnight
 spec:
-  version: 0.0.24
+  version: 0.0.25
   requires: ">=2.27.0"
   author:
     name: chenhufei
     website: https://github.com/chenhufei
+  logo: logo.svg
   displayName: "晚安计划"
   description: "晚安计划报名管理：报名落库、校墙白名单准入、邮箱验证码、报名内容导出、批量定时发信。"
   license:
