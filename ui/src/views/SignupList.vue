@@ -18,22 +18,29 @@ import {
   getSettings,
   getTextLabels,
   listMembers,
-  getSwapPairs,
   listLetters,
   listSignups,
   saveLetter,
   saveSettings,
-  sendNow,
+  sendLetterNow,
+  uploadLetterBody,
+  testUploadedBody,
+  setUploadedChannel,
   testLetter,
   testMail,
-  updateSignupWish,
   updateSignup,
   listUnsubscribes,
   removeUnsubscribe,
+  listWaitlist,
+  deleteWaitlist,
+  exportWaitlistCsv,
+  sendWaitlist,
   getSendStats,
+  clearSendStats,
+  exportFailuresCsv,
+  previewLetter,
   type MemberItem,
   type PublicConfig,
-  type SwapPair,
 } from "@/api/signups";
 import GnSelect, { type Option } from "@/components/GnSelect.vue";
 import type {
@@ -42,11 +49,13 @@ import type {
   MailAccount,
   GoodnightLetter,
   UnsubscribeView,
+  WaitlistView,
   SendStats,
+  LetterPreview,
 } from "@/types/signup";
 
-type Tab = "list" | "swap" | "schedule" | "unsubscribe" | "stats" | "settings";
-const tab = ref<Tab>("list");
+type Tab = "overview" | "list" | "schedule" | "waitlist" | "unsubscribe" | "stats" | "settings";
+const tab = ref<Tab>("overview");
 
 // ===== 统计 =====
 const config = ref<PublicConfig>();
@@ -57,16 +66,28 @@ async function refreshStats() {
   } catch { /* 名额卡片读不到不影响主流程 */ }
 }
 const quotaMode = computed<"total" | "perSchool">(() => config.value?.quotaMode || "total");
+const signupStateText = computed(() => ({
+  open: "开放中", closed: "已关闭", notStarted: "未开始", ended: "已结束",
+}[config.value?.signupState || ""] || "未知"));
+/** 白名单已报名总人数（所有学校合计，来自公开统计） */
+const registeredTotal = computed(() => config.value?.totalUsed ?? total.value);
+/** 顶部名额卡片：与后台名额模式一致，perSchool 显示「各校名额合计 / 已报名合计」 */
+const quotaUsed = computed(() =>
+  quotaMode.value === "perSchool"
+    ? (registeredTotal.value ?? 0)
+    : (config.value?.totalUsed ?? total.value)
+);
+const quotaLimit = computed(() =>
+  quotaMode.value === "perSchool"
+    ? (quotaTotal.value || 0)
+    : (config.value?.totalQuota || 0)
+);
 const quotaPercent = computed(() => {
-  const q = config.value?.totalQuota || 0;
-  const used = config.value?.totalUsed ?? total.value;
+  const q = quotaLimit.value;
+  const used = quotaUsed.value;
   return q > 0 ? Math.min(100, Math.round((used / q) * 100)) : 0;
 });
 const consoleUrl = "/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/console";
-/** 白名单已报名总人数（所有学校合计，来自公开统计） */
-const registeredTotal = computed(() =>
-  config.value?.totalUsed ?? total.value
-);
 /** 报名起止时间校验：结束早于开始 / 已过期时提示 */
 const signupTimeWarning = computed(() => {
   const s = settings.value?.signupStartAt;
@@ -79,86 +100,6 @@ function nowLocalStamp(): string {
   const d = new Date();
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
-}
-
-// ===== 内容交换 =====
-const swapPairs = ref<SwapPair[]>([]);
-const swapLoading = ref(false);
-async function loadSwap() {
-  swapLoading.value = true;
-  try {
-    swapPairs.value = await getSwapPairs();
-    swapOriginal.value = swapPairs.value.map((p) => p.wish || "");
-  } catch (error) {
-    console.error("生成交换配对失败", error);
-    Toast.error("生成交换配对失败，请稍后重试");
-  } finally {
-    swapLoading.value = false;
-  }
-}
-function copySwap() {
-  if (swapPairs.value.length === 0) {
-    Toast.warning("暂无可交换的内容");
-    return;
-  }
-  const text = swapPairs.value
-    .map((p) => `致 ${p.to}（${p.school || "—"}）：\n${p.wish}`)
-    .join("\n\n");
-  copyText(text, "配对结果已复制");
-}
-function copyText(text: string, okMsg: string) {
-  if (navigator.clipboard?.writeText) {
-    navigator.clipboard.writeText(text).then(
-      () => Toast.success(okMsg),
-      () => fallbackCopy(text, okMsg)
-    );
-  } else {
-    fallbackCopy(text, okMsg);
-  }
-}
-function fallbackCopy(text: string, okMsg: string) {
-  const ta = document.createElement("textarea");
-  ta.value = text;
-  ta.style.position = "fixed";
-  ta.style.opacity = "0";
-  document.body.appendChild(ta);
-  ta.select();
-  try {
-    document.execCommand("copy");
-    Toast.success(okMsg);
-  } catch {
-    Toast.error("复制失败，请手动选择");
-  }
-  ta.remove();
-}
-function copyOne(p: SwapPair) {
-  copyText(p.wish, `已复制 ${p.to} 的晚安内容`);
-}
-
-// 逐条编辑：保存时写回「这条晚安的作者」对应的报名记录
-const swapOriginal = ref<string[]>([]);
-const swapSaving = ref<number | null>(null);
-function swapDirty(i: number): boolean {
-  return swapPairs.value[i]?.wish !== (swapOriginal.value[i] ?? "");
-}
-async function saveSwapWish(i: number) {
-  const pair = swapPairs.value[i];
-  if (!pair?.name) {
-    Toast.error("这条晚安没有关联到报名记录，无法保存");
-    return;
-  }
-  swapSaving.value = i;
-  try {
-    await updateSignupWish(pair.name, pair.wish || "");
-    swapOriginal.value[i] = pair.wish || "";
-    Toast.success("已保存到该同学的报名记录");
-    await fetchList();
-  } catch (error) {
-    console.error("保存晚安内容失败", error);
-    Toast.error("保存失败，请稍后重试");
-  } finally {
-    swapSaving.value = null;
-  }
 }
 
 // ===== 发信邮箱「负责的学校」下拉 =====
@@ -281,12 +222,12 @@ onMounted(() => {
   fetchList();
   fetchLetters();
   loadExtras();
+  fetchWaitlist();
   refreshStats();
   loadSettings();
   document.addEventListener("click", closeSchoolDropOnOutside);
 });
 watch(tab, (value) => {
-  if (value === "swap" && swapPairs.value.length === 0) loadSwap();
   if (value === "schedule") {
     fetchLetters();
   }
@@ -305,8 +246,10 @@ function removeSignup(signup: Signup) {
     onConfirm: async () => {
       try {
         await deleteSignup(signup.metadata.name);
+        items.value = items.value.filter((x) => x.metadata.name !== signup.metadata.name);
+        total.value = Math.max(0, total.value - 1);
         Toast.success("删除成功");
-        await Promise.all([fetchList(), refreshStats()]);
+        void refreshStats();
       } catch (error) {
         console.error("删除报名失败", error);
         Toast.error("删除失败，请稍后重试");
@@ -327,30 +270,6 @@ async function handleExport() {
   } finally {
     exporting.value = false;
   }
-}
-
-const sending = ref(false);
-const sendResult = ref<{ sent: number; failed: number; total: number } | null>(null);
-function handleSendNow() {
-  Dialog.warning({
-    title: "立即给全部报名者发晚安信？",
-    description: "将按「发信设置」里配置的主题与正文，给所有报名者各发一封。请确认邮件内容与收件名单无误。",
-    confirmText: "确认发送",
-    onConfirm: async () => {
-      sending.value = true;
-      try {
-        const result = await sendNow();
-        sendResult.value = result;
-        Toast.success(`发送完成：成功 ${result.sent} 封，失败 ${result.failed} 封`);
-        await fetchList();
-      } catch (error) {
-        console.error("发送失败", error);
-        Toast.error("发送失败，请检查发信配置");
-      } finally {
-        sending.value = false;
-      }
-    },
-  });
 }
 
 // ===== 报名记录编辑（点晚安内容/邮箱进入，纠正邮箱与复制内容） =====
@@ -410,6 +329,18 @@ const lettersLoading = ref(false);
 const letterSaving = ref<Set<string>>(new Set());
 const letterToggling = ref<Set<string>>(new Set());
 const letterTesting = ref<Set<string>>(new Set());
+const letterSendingNow = ref<Set<string>>(new Set());
+const letterPreviews = ref<Record<string, LetterPreview>>({});
+const previewLoading = ref<Set<string>>(new Set());
+const uploadBusy = ref<Set<string>>(new Set());
+const uploadCheck = ref<{
+  name: string;
+  title: string;
+  fileName: string;
+  admin: boolean;
+  support: boolean;
+  step: "ask" | "failed";
+} | null>(null);
 const testEmails = ref<Record<string, string>>({});
 const testNames = ref<Record<string, string>>({});
 
@@ -428,7 +359,17 @@ async function fetchLetters() {
     const list = await listLetters();
     letters.value = list.map((item, i) => {
       const parts = splitSendAt(item.sendAt);
-      return { ...item, date: parts.date, time: parts.time, uiId: item.name || `task-${i}` };
+      const mapped = { ...item, date: parts.date, time: parts.time, uiId: item.name || `task-${i}` };
+      /* 旧任务只有任务级正文时，转成第一封信；任务永远至少有一封，第一封始终生效 */
+      if (!mapped.letters || mapped.letters.length === 0) {
+        mapped.letters = [{
+          title: mapped.subject || "",
+          body: mapped.body || "",
+          uploadedFileName: mapped.uploadedFileName || "",
+          enabled: true,
+        }];
+      }
+      return mapped;
     });
   } catch (error) {
     console.error("加载定时发信任务失败", error);
@@ -449,6 +390,9 @@ function isTaskExpanded(letter: GoodnightLetter): boolean {
 function toggleTask(letter: GoodnightLetter) {
   const key = taskUiKey(letter);
   expandedTasks.value[key] = !expandedTasks.value[key];
+  if (expandedTasks.value[key] && letter.name) {
+    void loadLetterPreview(letter);
+  }
 }
 
 function addLetter() {
@@ -468,7 +412,7 @@ function addLetter() {
     nextRunAt: "",
     lastRunAt: "",
     distributionMode: "all",
-    letters: [],
+    letters: [{ title: "", body: "", uploadedFileName: "", enabled: true }],
     assignByEmail: {},
     assignBySchool: {},
     date: "",
@@ -504,8 +448,8 @@ async function restoreUnsubscribe(email: string) {
   try {
     const ok = await removeUnsubscribe(email);
     if (ok) {
+      unsubscribes.value = unsubscribes.value.filter((x) => x.email !== email);
       Toast.success("已恢复发信");
-      await fetchUnsubscribes();
     } else {
       Toast.error("操作失败");
     }
@@ -515,62 +459,129 @@ async function restoreUnsubscribe(email: string) {
 }
 
 function addTaskLetter(letter: GoodnightLetter) {
+
   if (!letter.letters) letter.letters = [];
+
   letter.letters.push({
-    title: `第 ${letter.letters.length + 1} 封`,
-    subject: "",
+    title: "",
     body: "",
-    sourceNickname: "",
-    sourceProvince: "",
-    sourceCity: "",
+    uploadedFileName: "",
     enabled: true,
   });
+
 }
+
+
 
 // ===== 定向分配选择器 =====
+
 const assignEmailKey = ref<Record<string, string>>({});   // letter.name → 选中的邮箱
+
 const assignEmailIdx = ref<Record<string, number>>({});   // letter.name → 选中的信件序号(0 起)
+
 const assignSchoolKey = ref<Record<string, string>>({});
+
 const assignSchoolIdx = ref<Record<string, number>>({});
 
+
+
 function taskKey(letter: GoodnightLetter): string {
+
   return letter.name || 'new';
+
 }
+
 function enabledCount(letter: GoodnightLetter): number {
+
   return (letter.letters || []).filter((x) => x.enabled).length;
+
 }
+
+function firstEnabledLetter(letter: GoodnightLetter) {
+  return (letter.letters || []).find((x) => x.enabled) || null;
+}
+
+/** 任务级正文只为兼容旧字段：始终取第一封信，保证一封时全员收到同一封。 */
+function taskSavePayload(letter: GoodnightLetter, enabled: boolean) {
+  const first = firstEnabledLetter(letter);
+  return {
+    title: letter.title,
+    enabled,
+    sendAt: combineSendAt(letter),
+    html: letter.html,
+    subject: first?.title || "",
+    body: first?.body || "",
+    bodySource: letter.bodySource || (letter.uploadedFileName ? "upload" : "manual"),
+    uploadedFileName: letter.uploadedFileName || "",
+    dedicatedSender: !!letter.dedicatedSender,
+    distributionMode: (enabledCount(letter) > 1 ? "multi" : "all") as "all" | "multi",
+    letters: letter.letters || [],
+    assignByEmail: letter.assignByEmail || {},
+    assignBySchool: letter.assignBySchool || {},
+  };
+}
+
 function letterLabel(letter: GoodnightLetter, idx: number): string {
   const one = letter.letters?.[idx];
-  return `第 ${idx + 1} 封 · ${one?.title || (one?.sourceNickname || '')}`;
+  return `第 ${idx + 1} 封${one?.title ? ' · ' + one.title : ''}`;
 }
+
 function addEmailAssign(letter: GoodnightLetter) {
+
   const k = taskKey(letter);
+
   const email = (assignEmailKey.value[k] || '').trim();
+
   const idx = assignEmailIdx.value[k];
+
   if (!email) { Toast.warning('请选择报名者'); return; }
+
   if (idx === undefined || idx === null) { Toast.warning('请选择第几封'); return; }
+
   if (!letter.assignByEmail) letter.assignByEmail = {};
+
   letter.assignByEmail[email] = idx;
+
   assignEmailKey.value[k] = '';
+
 }
+
 function removeEmailAssign(letter: GoodnightLetter, email: string) {
+
   if (letter.assignByEmail) delete letter.assignByEmail[email];
+
 }
+
 function addSchoolAssign(letter: GoodnightLetter) {
+
   const k = taskKey(letter);
+
   const school = (assignSchoolKey.value[k] || '').trim();
+
   const idx = assignSchoolIdx.value[k];
+
   if (!school) { Toast.warning('请选择学校'); return; }
+
   if (idx === undefined || idx === null) { Toast.warning('请选择第几封'); return; }
+
   if (!letter.assignBySchool) letter.assignBySchool = {};
+
   letter.assignBySchool[school] = idx;
+
   assignSchoolKey.value[k] = '';
+
 }
+
 function removeSchoolAssign(letter: GoodnightLetter, school: string) {
+
   if (letter.assignBySchool) delete letter.assignBySchool[school];
+
 }
+
 /** 报名者的去重学校列表，供学校下拉用 */
+
 /** 自定义选择器选项 */
+
 const emailOptions = computed<Option[]>(() =>
   (items.value || []).map((s) => ({
     label: `${s.spec?.nickname || '未命名'} · ${s.spec?.email || ''}`,
@@ -594,12 +605,19 @@ const wallSelectOptions = computed<Option[]>(() => {
 const schoolSelectOptions = computed<Option[]>(() =>
   schoolOptions.value.map((sch) => ({ label: sch, value: sch }))
 );
+
 function letterOptions(letter: GoodnightLetter): Option[] {
+
   return Array.from({ length: enabledCount(letter) }, (_, i) => ({
+
     label: letterLabel(letter, i),
+
     value: i,
+
   }));
+
 }
+
 
 const schoolOptions = computed(() => {
   const set = new Set<string>();
@@ -610,18 +628,79 @@ const schoolOptions = computed(() => {
   return Array.from(set).sort();
 });
 
-// ===== 发信统计 =====
+// ===== 发信统计（以校墙为主） =====
 const stats = ref<SendStats | null>(null);
+const statsSignups = ref<Signup[]>([]);
 const statsLoading = ref(false);
+const schoolStatRows = computed(() => stats.value?.bySchool || []);
+const schoolStatTotalSignups = computed(() =>
+  schoolStatRows.value.reduce((sum, row) => sum + row.signups, 0));
+const schoolStatTotalSent = computed(() =>
+  schoolStatRows.value.reduce((sum, row) => sum + row.sent, 0));
+
+function schoolRate(signups: number, sent: number): number {
+  return signups > 0 ? Math.min(100, Math.round((sent / signups) * 100)) : 0;
+}
+
+/** 每个校墙展开后的成员与参与次数（按邮箱去重，统计接口里的 key 与这里保持一致）。 */
+function schoolMembers(school: string) {
+  const counts = new Map((stats.value?.byUser || []).map((u) => [u.user, u.count]));
+  const byEmail = new Map<string, { email: string; name: string; status: string; count: number }>();
+  for (const item of statsSignups.value) {
+    const spec = item.spec;
+    if (!spec || (spec.school || "").trim() !== school) continue;
+    const email = (spec.email || "").trim();
+    if (!email || byEmail.has(email.toLowerCase())) continue;
+    const nickname = spec.nickname || "";
+    byEmail.set(email.toLowerCase(), {
+      email,
+      name: nickname || email,
+      status: spec.status || "",
+      count: counts.get(`${nickname} <${email}>`) || 0,
+    });
+  }
+  return Array.from(byEmail.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+}
+
 async function fetchStats() {
   statsLoading.value = true;
   try {
-    stats.value = await getSendStats();
+    const [result, list] = await Promise.all([
+      getSendStats(),
+      listSignups(1, 10000),
+    ]);
+    stats.value = result;
+    statsSignups.value = list.items || [];
   } catch (error) {
     console.error("加载发信统计失败", error);
   } finally {
     statsLoading.value = false;
   }
+}
+
+async function refreshAllForOverview() {
+  await Promise.all([fetchList(), fetchLetters(), fetchWaitlist(), refreshStats(), loadSettings()]);
+}
+
+function clearStats() {
+  Dialog.warning({
+    title: "清除发信统计？",
+    description: "将删除全部发信记录与参与次数统计。报名数据、名额和候补名单不受影响，此操作不可恢复。",
+    confirmType: "danger",
+    onConfirm: async () => {
+      statsLoading.value = true;
+      try {
+        await clearSendStats();
+        Toast.success("发信统计已清除");
+        await fetchStats();
+      } catch (error) {
+        console.error("清除发信统计失败", error);
+        Toast.error("清除失败");
+      } finally {
+        statsLoading.value = false;
+      }
+    },
+  });
 }
 
 function loadExtras() {
@@ -657,16 +736,7 @@ async function toggleLetterEnabled(letter: GoodnightLetter, event?: Event) {
   try {
     await saveLetter({
       name: letter.name,
-      title: letter.title,
-      enabled,
-      sendAt: combineSendAt(letter),
-      subject: letter.subject,
-      body: letter.body,
-      html: letter.html,
-      distributionMode: letter.distributionMode || "all",
-      letters: letter.letters || [],
-      assignByEmail: letter.assignByEmail || {},
-      assignBySchool: letter.assignBySchool || {},
+      ...taskSavePayload(letter, enabled),
     });
     Toast.success(enabled ? "任务已启用" : "任务已停用");
     await fetchLetters();
@@ -694,16 +764,7 @@ async function saveOneLetter(letter: GoodnightLetter) {
   try {
     await saveLetter({
       ...(letter.name ? { name: letter.name } : {}),
-      title: letter.title,
-      enabled: letter.enabled,
-      sendAt: combineSendAt(letter),
-      subject: letter.subject,
-      body: letter.body,
-      html: letter.html,
-      distributionMode: letter.distributionMode || "all",
-      letters: letter.letters || [],
-      assignByEmail: letter.assignByEmail || {},
-      assignBySchool: letter.assignBySchool || {},
+      ...taskSavePayload(letter, letter.enabled),
     });
     Toast.success("任务已保存");
     await fetchLetters();
@@ -732,8 +793,9 @@ async function removeLetter(letter: GoodnightLetter) {
     onConfirm: async () => {
       try {
         await deleteLetter(letter.name);
+        letters.value = letters.value.filter((x) => x.name !== letter.name);
+        delete expandedTasks.value[taskUiKey(letter)];
         Toast.success("任务已删除");
-        await fetchLetters();
       } catch (error) {
         console.error("删除任务失败", error);
         Toast.error("删除失败，请稍后重试");
@@ -766,6 +828,255 @@ async function testOneLetter(letter: GoodnightLetter) {
   }
 }
 
+/** 与后端同样的内容级识别：有 HTML 标记就原样用，纯文本才按行包 <p>。 */
+function parseLetterFile(fileName: string, raw: string): string {
+  const lower = fileName.toLowerCase();
+  const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  const head = text.slice(0, 600).toLowerCase();
+  const htmlHints = ['<!doctype html', '<html', '<head', '<body', '<!--',
+    '<div', '<p', '<br', '<h1', '<h2', '<h3', '<h4', '<h5', '<h6',
+    '<ul', '<ol', '<li', '<table', '<tr', '<td', '<img', '<a ', '<a>',
+    '<span', '<strong', '<b>', '<em', '<style', '<section', '<article', '<center',
+    '&nbsp;', '&lt;', '&gt;', '&amp;'];
+  if (lower.endsWith('.html') || lower.endsWith('.htm')
+      || htmlHints.some((h) => head.includes(h) || text.toLowerCase().includes(h))) return text;
+  return text.split(/\r?\n/).map((line) => {
+    const safe = line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return `<p>${safe || '<br>'}</p>`;
+  }).join('');
+}
+
+/** 每封信单独上传 HTML/TXT：内容写入这封信正文；该文件也算启用了专用 SMTP。 */
+async function onTaskLetterUpload(event: Event, letter: GoodnightLetter, one: any) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  const lower = file.name.toLowerCase();
+  if (!lower.endsWith('.html') && !lower.endsWith('.htm') && !lower.endsWith('.txt')) {
+    Toast.warning('只支持 .html / .htm / .txt 文件');
+    return;
+  }
+  if (file.size > 3 * 1024 * 1024) { Toast.warning('文件不能超过 3MB'); return; }
+  try {
+    const raw = await file.text();
+    one.body = parseLetterFile(file.name, raw);
+    one.uploadedFileName = file.name;
+    letter.dedicatedSender = true;
+    Toast.success(`已解析「${file.name}」到这封信正文`);
+  } catch (error) {
+    console.error('解析信件文件失败', error);
+    Toast.error('读取文件失败');
+  }
+}
+
+/** 上传 HTML/TXT：先读成文本，后端解析并写入正文，再自动试发 admin/support。 */
+async function onUploadLetterBody(event: Event, letter: GoodnightLetter) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  const busyKey = letter.name || letter.uiId || "new";
+  markBusy(uploadBusy, busyKey, true);
+  try {
+    if (!letter.name) {
+      // 新任务还没落库，先用当前字段建一条任务，再上传正文，避免「选择文件点不动」
+      if (!letter.letters || letter.letters.length === 0) {
+        letter.letters = [{ title: "", body: letter.body || "", uploadedFileName: "", enabled: true }];
+      }
+      const createdPayload = taskSavePayload(letter, false);
+      createdPayload.title = letter.title || "未命名任务";
+      const createdName = await saveLetter(createdPayload);
+      if (!createdName) throw new Error("任务创建失败");
+      letter.name = createdName;
+      letter.uiId = createdName;
+      expandedTasks.value[createdName] = true;
+    }
+  } catch (error) {
+    console.error("上传前保存任务失败", error);
+    Toast.error("保存任务失败，无法上传");
+    markBusy(uploadBusy, busyKey, false);
+    return;
+  }
+  const lower = file.name.toLowerCase();
+  if (!lower.endsWith(".html") && !lower.endsWith(".htm") && !lower.endsWith(".txt")) {
+    Toast.warning("只支持 .html / .htm / .txt 文件");
+    return;
+  }
+  if (file.size > 3 * 1024 * 1024) {
+    Toast.warning("文件不能超过 3MB");
+    return;
+  }
+  try {
+    const content = await file.text();
+    const uploaded = await uploadLetterBody(letter.name, file.name, content);
+    letter.body = content;
+    letter.html = true;
+    letter.bodySource = "upload";
+    letter.uploadedFileName = uploaded.fileName;
+    letter.dedicatedSender = true;
+    Toast.success(`已解析「${file.name}」，正在试发到 admin/support`);
+    const result = await testUploadedBody(letter.name);
+    uploadCheck.value = {
+      name: letter.name,
+      title: letter.title,
+      fileName: file.name,
+      admin: result.admin,
+      support: result.support,
+      step: result.admin && result.support ? "ask" : "failed",
+    };
+    if (!result.admin || !result.support) {
+      // 试发没出去：不弹「是否正常」，直接给解决路径
+      const failed = [!result.admin ? "admin@nucma.cn" : "", !result.support ? "support@nucma.cn" : ""]
+        .filter(Boolean).join(" / ");
+      Toast.error(`试发失败：${failed}`);
+    }
+  } catch (error) {
+    console.error("上传正文失败", error);
+    Toast.error("上传或试发失败，请稍后重试");
+    uploadCheck.value = {
+      name: letter.name,
+      title: letter.title,
+      fileName: file.name,
+      admin: false,
+      support: false,
+      step: "failed",
+    };
+  } finally {
+    markBusy(uploadBusy, busyKey, false);
+  }
+}
+
+async function confirmUploadedOk() {
+  uploadCheck.value = null;
+  Toast.success("已确认试发正常，上传正文将用于本任务全部收件人");
+}
+
+async function fallbackUploadedToHalo() {
+  const check = uploadCheck.value;
+  if (!check) return;
+  try {
+    const ok = await setUploadedChannel(check.name, "halo");
+    if (!ok) throw new Error("fallback failed");
+    const letter = letters.value.find((l) => l.name === check.name);
+    if (letter) letter.dedicatedSender = false;
+    uploadCheck.value = null;
+    Toast.success("已切换为 Halo 系统发件，正文不变");
+  } catch (error) {
+    console.error("回落 Halo 失败", error);
+    Toast.error("切换失败，请稍后重试");
+  }
+}
+
+async function closeUploadedSend() {
+  const check = uploadCheck.value;
+  if (!check) return;
+  try {
+    await setUploadedChannel(check.name, "close");
+    await fetchLetters();
+    uploadCheck.value = null;
+    Toast.warning("已关闭本次发信，可继续修改正文");
+  } catch (error) {
+    console.error("关闭发信失败", error);
+    Toast.error("关闭失败，请稍后重试");
+  }
+}
+
+async function loadLetterPreview(letter: GoodnightLetter) {
+  if (!letter.name) {
+    Toast.warning("请先保存任务，再看发信方案");
+    return;
+  }
+  markBusy(previewLoading, letter.name, true);
+  try {
+    letterPreviews.value[letter.name] = await previewLetter(letter.name);
+  } catch (error) {
+    console.error("加载发信方案失败", error);
+    Toast.error("加载发信方案失败");
+  } finally {
+    markBusy(previewLoading, letter.name, false);
+  }
+}
+
+async function sendOneNow(letter: GoodnightLetter) {
+  if (!letter.name || letter.sent) return;
+  Dialog.warning({
+    title: "立即发送这条晚安信？",
+    description: `「${letter.title || "未命名"}」将立刻按当前主题与正文发给全部报名者；发送后定时取消、状态改为已发送，不能重复发。`,
+    confirmType: "primary",
+    onConfirm: async () => {
+      markBusy(letterSendingNow, letter.name, true);
+      try {
+        const result = await sendLetterNow(letter.name);
+        Toast.success(`已发送 ${result.sent} 封，失败 ${result.failed} 封`);
+        await fetchLetters();
+      } catch (error) {
+        console.error("立即发送失败", error);
+        Toast.error("发送失败，请稍后重试");
+      } finally {
+        markBusy(letterSendingNow, letter.name, false);
+      }
+    },
+  });
+}
+
+// ===== 候补通知名单 =====
+const waitlist = ref<WaitlistView[]>([]);
+const waitlistLoading = ref(false);
+const waitlistSending = ref(false);
+const waitlistSubject = ref("晚安计划下一轮报名开放通知");
+const waitlistBody = ref("晚安计划下一轮报名即将开放，欢迎回来写下你的晚安。");
+const waitlistHtml = ref(false);
+
+async function fetchWaitlist() {
+  waitlistLoading.value = true;
+  try {
+    waitlist.value = await listWaitlist();
+  } catch (error) {
+    console.error("加载候补名单失败", error);
+    Toast.error("加载候补名单失败");
+  } finally {
+    waitlistLoading.value = false;
+  }
+}
+
+function removeWaitlist(item: WaitlistView) {
+  Dialog.warning({
+    title: "删除这条候补登记？",
+    description: `${item.email} 将不再收到下一轮报名通知。`,
+    confirmType: "danger",
+    onConfirm: async () => {
+      try {
+        await deleteWaitlist(item.name);
+        waitlist.value = waitlist.value.filter((x) => x.name !== item.name);
+        Toast.success("已删除");
+      } catch (error) {
+        console.error("删除候补失败", error);
+        Toast.error("删除失败");
+      }
+    },
+  });
+}
+
+async function sendWaitlistNotice() {
+  if (!waitlist.value.length) { Toast.warning("候补名单为空"); return; }
+  waitlistSending.value = true;
+  try {
+    const result = await sendWaitlist({
+      subject: waitlistSubject.value,
+      body: waitlistBody.value,
+      html: waitlistHtml.value,
+    });
+    Toast.success(`已发送 ${result.sent} 封，失败 ${result.failed} 封`);
+    await fetchWaitlist();
+  } catch (error) {
+    console.error("候补群发失败", error);
+    Toast.error("发送失败");
+  } finally {
+    waitlistSending.value = false;
+  }
+}
+
 // ===== 设置面板 =====
 type SettingsTab = "basic" | "texts" | "mail";
 const settingsTab = ref<SettingsTab>("basic");
@@ -790,6 +1101,11 @@ const allSchools = computed(() => {
 });
 const schoolLabel = (school: string) =>
   allSchools.value.find((o) => o.school === school)?.label || school;
+/** 统计卡：按学校找成员头像与名称 */
+const schoolMember = (school: string) =>
+  members.value.find((m) => (m.spec?.school || "").trim() === school) || null;
+const schoolDisplayName = (school: string) => schoolMember(school)?.spec?.displayName || school;
+const schoolAvatar = (school: string) => schoolMember(school)?.spec?.avatar || "";
 
 /** 未参与的学校（收进选择器，不铺开显示） */
 const unselectedSchools = computed(() => {
@@ -904,9 +1220,70 @@ function toggleAccountSchool(acc: MailAccount, school: string) {
 }
 
 const textKeys = computed(() => Object.keys(textLabels.value));
-/** 隐私说明相关键单独成组：全文较长，放在文案面板最上方 */
-const privacyKeys = computed(() => textKeys.value.filter((k) => k.startsWith("privacy.")));
-const otherTextKeys = computed(() => textKeys.value.filter((k) => !k.startsWith("privacy.")));
+/** 文案分区：只列 key，显示名由后台 labels 提供，避免每项再写一遍「xx /」 */
+const TEXT_GROUPS: { title: string; hint?: string; keys: string[] }[] = [
+  {
+    title: "首屏",
+    hint: "报名页首屏的标题、导语与角落标语。",
+    keys: ["hero.eyebrow", "hero.title", "hero.en", "hero.lead", "hero.sig", "hero.slogan"],
+  },
+  {
+    title: "报名窗口与倒计时",
+    hint: "未开始 / 已结束 / 手动关闭三种状态与倒计时单位。",
+    keys: [
+      "window.notStarted.title", "window.notStarted.desc",
+      "window.ended.title", "window.ended.desc",
+      "window.closed.title", "window.closed.desc",
+      "window.countdown.prefix",
+      "window.unit.day", "window.unit.hour", "window.unit.min", "window.unit.sec",
+    ],
+  },
+  {
+    title: "报名表单",
+    hint: "字段标签、占位、同意条款与按钮。",
+    keys: [
+      "form.title",
+      "field.email.title", "field.email.ph",
+      "field.nick.title", "field.nick.ph",
+      "field.wall.title", "field.wall.ph",
+      "field.wish.title", "field.wish.example", "field.wish.ph",
+      "agree.text", "submit.text",
+    ],
+  },
+  {
+    title: "隐私说明",
+    hint: "弹层全文支持 HTML；留空则弹层正文为空。",
+    keys: ["privacy.title", "privacy.linktext", "privacy.meta", "privacy.close", "privacy.html"],
+  },
+  {
+    title: "验证码弹窗",
+    hint: "点报名后弹出的一次性验证码窗口。",
+    keys: [
+      "modal.title", "modal.sub.before", "modal.sub.after",
+      "modal.cancel", "modal.verify", "modal.resend", "modal.submitting",
+    ],
+  },
+  {
+    title: "校墙下拉",
+    hint: "「其他」项与无匹配时的提示。",
+    keys: ["wall.other", "wall.empty"],
+  },
+  {
+    title: "成功与提示",
+    hint: "报名成功庆祝层文案与表单错误提示。",
+    keys: ["celebrate.title", "celebrate.desc", "err.email", "err.wishMin", "err.code", "err.network"],
+  },
+];
+const textGroups = computed(() => {
+  const all = new Set(textKeys.value);
+  const groups = TEXT_GROUPS
+    .map((g) => ({ ...g, keys: g.keys.filter((k) => all.has(k)) }))
+    .filter((g) => g.keys.length > 0);
+  const grouped = new Set(groups.flatMap((g) => g.keys));
+  const rest = textKeys.value.filter((k) => !grouped.has(k));
+  if (rest.length) groups.push({ title: "其他", hint: "未归类的文案。", keys: rest });
+  return groups;
+});
 function resetText(key: string) {
   // 从公开配置里拿默认值做兜底重置（后台未存时为默认）
   const def = config.value?.texts?.[key];
@@ -967,10 +1344,10 @@ async function handleTestMail() {
         <div class="gn-stat-icon gn-stat-quota-icon">◎</div>
         <div class="gn-stat-body">
           <div class="gn-stat-num gn-stat-num--quota">
-            <template v-if="config?.totalQuota && config.totalQuota > 0">{{ config.totalUsed }}<span class="gn-quota-slash">/</span>{{ config.totalQuota }}</template>
+            <template v-if="quotaLimit > 0">{{ quotaUsed }}<span class="gn-quota-slash">/</span>{{ quotaLimit }}</template>
             <template v-else>不限</template>
           </div>
-          <div class="gn-stat-label">总名额使用</div>
+          <div class="gn-stat-label">{{ quotaMode === 'perSchool' ? '各校名额使用' : '总名额使用' }}</div>
           <div class="gn-progress">
             <div class="gn-progress-fill" :style="{ width: quotaPercent + '%' }"></div>
           </div>
@@ -980,14 +1357,15 @@ async function handleTestMail() {
 
     <!-- Tab -->
     <div class="gn-tabs">
+      <button :class="['gn-tab', { active: tab === 'overview' }]" @click="tab = 'overview'">总览</button>
       <button :class="['gn-tab', { active: tab === 'list' }]" @click="tab = 'list'">
         报名列表 <span class="gn-tab-badge">{{ total }}</span>
       </button>
-      <button :class="['gn-tab', { active: tab === 'swap' }]" @click="tab = 'swap'">
-        内容交换
-      </button>
       <button :class="['gn-tab', { active: tab === 'schedule' }]" @click="tab = 'schedule'">
         定时发信
+      </button>
+      <button :class="['gn-tab', { active: tab === 'waitlist' }]" @click="tab = 'waitlist'; fetchWaitlist()">
+        候补名单 <span class="gn-tab-badge">{{ waitlist.length }}</span>
       </button>
       <button :class="['gn-tab', { active: tab === 'unsubscribe' }]" @click="tab = 'unsubscribe'">
         退订名单 <span class="gn-tab-badge">{{ validUnsubscribes.length }}</span>
@@ -999,6 +1377,50 @@ async function handleTestMail() {
         设置
       </button>
     </div>
+
+    <!-- 总览 -->
+    <section v-show="tab === 'overview'" class="gn-panel">
+      <div class="gn-toolbar">
+        <div>
+          <h3 class="gn-card-title" style="margin-bottom:4px">今晚的整体情况</h3>
+          <p class="gn-help">一眼看清报名、名额、任务和发信是否正常。</p>
+        </div>
+        <div class="gn-spacer"></div>
+        <VButton size="sm" :loading="statsLoading" @click="refreshAllForOverview">刷新</VButton>
+      </div>
+      <div class="gn-overview-grid">
+        <div class="gn-overview-card">
+          <span>报名状态</span>
+          <strong>{{ signupStateText }}</strong>
+          <small>当前已报名 {{ total }} 人</small>
+        </div>
+        <div class="gn-overview-card">
+          <span>名额使用</span>
+          <strong>{{ quotaLimit > 0 ? quotaUsed + ' / ' + quotaLimit : '不限' }}</strong>
+          <small>{{ quotaMode === 'perSchool' ? '按各校名额' : '按全校总名额' }}</small>
+        </div>
+        <div class="gn-overview-card">
+          <span>参与校墙</span>
+          <strong>{{ (config?.allowedSchools || []).length }}</strong>
+          <small>{{ (config?.allowedSchools || []).length ? '已设置白名单' : '暂不限制' }}</small>
+        </div>
+        <div class="gn-overview-card">
+          <span>待发任务</span>
+          <strong>{{ letters.filter(x => x.enabled && !x.sent).length }}</strong>
+          <small>共 {{ letters.length }} 条定时任务</small>
+        </div>
+        <div class="gn-overview-card">
+          <span>成功发信</span>
+          <strong>{{ stats?.totalSent ?? 0 }}</strong>
+          <small>失败 {{ stats?.totalFailed ?? 0 }} 封</small>
+        </div>
+        <div class="gn-overview-card">
+          <span>候补名单</span>
+          <strong>{{ waitlist.length }}</strong>
+          <small>退订 {{ validUnsubscribes.length }} 人</small>
+        </div>
+      </div>
+    </section>
 
     <!-- 报名列表 -->
     <section v-show="tab === 'list'" class="gn-panel">
@@ -1013,12 +1435,9 @@ async function handleTestMail() {
         <div class="gn-spacer"></div>
         <VButton size="sm" @click="fetchList"><IconRefreshLine /></VButton>
         <VButton size="sm" :loading="exporting" @click="handleExport">导出 CSV</VButton>
-        <VButton size="sm" type="primary" :loading="sending" @click="handleSendNow">立即发信</VButton>
       </div>
 
-      <p v-if="sendResult" class="gn-hint">
-        上次发送：共 {{ sendResult.total }} 人，成功 {{ sendResult.sent }} 封，失败 {{ sendResult.failed }} 封。
-      </p>
+      <p class="gn-help">发信请到「定时发信」里操作，方便先预览会发给谁。</p>
 
       <VLoading v-if="loading" />
       <VEmpty v-else-if="filteredItems.length === 0" title="暂无报名" description="报名后会显示在这里" />
@@ -1063,6 +1482,52 @@ async function handleTestMail() {
       </div>
     </section>
 
+    <!-- 候补名单 -->
+    <section v-show="tab === 'waitlist'" class="gn-panel">
+      <div class="gn-toolbar">
+        <p class="gn-help gn-swap-help">
+          报名名额满时登记的邮箱，独立保存，不占报名名额。下一轮开放时可在这里手动群发通知。
+        </p>
+        <div class="gn-spacer"></div>
+        <VButton size="sm" @click="exportWaitlistCsv">导出 CSV</VButton>
+        <VButton size="sm" :loading="waitlistLoading" @click="fetchWaitlist"><IconRefreshLine /></VButton>
+      </div>
+      <div class="gn-form-card" style="margin-bottom: 14px">
+        <div class="gn-field-row">
+          <label>通知主题</label>
+          <input v-model="waitlistSubject" class="gn-input" />
+        </div>
+        <div class="gn-field-row">
+          <label>通知正文</label>
+          <textarea v-model="waitlistBody" class="gn-textarea" rows="5"></textarea>
+        </div>
+        <div class="gn-field-row">
+          <label class="gn-switch-line">
+            <input v-model="waitlistHtml" type="checkbox" />
+            <span>{{ waitlistHtml ? '按 HTML 原样发送' : '套用插件邮件信封' }}</span>
+          </label>
+          <VButton type="primary" :loading="waitlistSending" @click="sendWaitlistNotice">
+            给全部候补发送通知
+          </VButton>
+        </div>
+      </div>
+      <VLoading v-if="waitlistLoading" />
+      <VEmpty v-else-if="waitlist.length === 0" title="暂无候补" description="名额满时登记的邮箱会出现在这里" />
+      <div v-else class="gn-table-wrap">
+        <table class="gn-table">
+          <thead><tr><th>邮箱</th><th>登记时间</th><th>来源</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-for="item in waitlist" :key="item.name">
+              <td class="gn-email">{{ item.email }}</td>
+              <td class="gn-time">{{ item.createdAt }}</td>
+              <td>{{ item.source === 'quota-full' ? '名额已满' : item.source }}</td>
+              <td><VButton size="sm" type="danger" @click="removeWaitlist(item)">删除</VButton></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <!-- 退订名单 -->
     <section v-show="tab === 'unsubscribe'" class="gn-panel">
       <div class="gn-toolbar">
@@ -1093,446 +1558,698 @@ async function handleTestMail() {
     <!-- 发信统计 -->
     <section v-show="tab === 'stats'" class="gn-panel">
       <div class="gn-toolbar">
-        <p class="gn-help">统计每天发出的邮件数与每位报名者参与的次数，便于后期数据分析。成功投递才计入。</p>
+        <p class="gn-help">以校墙为主统计报名与发信；成功投递才计入。展开校墙可看成员参与次数。</p>
         <div class="gn-spacer"></div>
         <VButton size="sm" :loading="statsLoading" @click="fetchStats"><IconRefreshLine /></VButton>
+        <VButton size="sm" @click="exportFailuresCsv">下载失败名单</VButton>
+        <VButton size="sm" type="danger" :loading="statsLoading" @click="clearStats">清除统计</VButton>
       </div>
       <VLoading v-if="statsLoading" />
       <template v-else-if="stats">
         <div class="gn-stat-cards">
-          <div class="gn-stat-card"><span>成功送达</span><strong>{{ stats.totalSent }}</strong></div>
-          <div class="gn-stat-card"><span>投递失败</span><strong>{{ stats.totalFailed }}</strong></div>
-          <div class="gn-stat-card"><span>记录总数</span><strong>{{ stats.totalRecords }}</strong></div>
+          <div class="gn-stat-card"><span>参与校墙</span><strong>{{ schoolStatRows.length }}</strong></div>
+          <div class="gn-stat-card"><span>报名人数</span><strong>{{ schoolStatTotalSignups }}</strong></div>
+          <div class="gn-stat-card"><span>成功发信</span><strong>{{ schoolStatTotalSent }}</strong></div>
         </div>
-        <h3 class="gn-card-title gn-mt">每日发信量</h3>
-        <VEmpty v-if="stats.byDay.length === 0" title="暂无发信记录" description="发信后这里会按天汇总" />
-        <table v-else class="gn-table">
-          <thead><tr><th>日期</th><th>成功发信数</th></tr></thead>
-          <tbody>
-            <tr v-for="row in stats.byDay" :key="row.day">
-              <td>{{ row.day }}</td><td>{{ row.sent }} 封</td>
-            </tr>
-          </tbody>
-        </table>
-        <h3 class="gn-card-title gn-mt">每人参与次数</h3>
-        <VEmpty v-if="stats.byUser.length === 0" title="暂无参与记录" />
-        <table v-else class="gn-table">
-          <thead><tr><th>报名者</th><th>参与次数</th></tr></thead>
-          <tbody>
-            <tr v-for="row in stats.byUser" :key="row.user">
-              <td>{{ row.user }}</td><td>{{ row.count }} 次</td>
-            </tr>
-          </tbody>
-        </table>
+
+        <h3 class="gn-card-title gn-mt">各校墙报名与发信</h3>
+        <VEmpty v-if="schoolStatRows.length === 0" title="暂无校墙数据" description="报名后这里会按校墙汇总" />
+        <div v-else class="gn-school-stats">
+          <details v-for="row in schoolStatRows" :key="row.school" class="gn-school-stat">
+            <summary class="gn-school-stat-summary">
+              <div class="gn-school-stat-name">
+                <img v-if="schoolAvatar(row.school)" class="gn-school-stat-avatar gn-school-stat-avatar-img"
+                  :src="schoolAvatar(row.school)" :alt="schoolDisplayName(row.school)" />
+                <span v-else class="gn-school-stat-avatar">{{ schoolDisplayName(row.school).charAt(0) }}</span>
+                <strong :title="row.school">{{ schoolDisplayName(row.school) }}</strong>
+              </div>
+              <div class="gn-school-stat-metrics">
+                <div><span>报名人数</span><b>{{ row.signups }}</b></div>
+                <div><span>成功发信</span><b>{{ row.sent }}</b></div>
+                <div><span>完成率</span><b>{{ schoolRate(row.signups, row.sent) }}%</b></div>
+              </div>
+              <span class="gn-school-stat-caret">›</span>
+            </summary>
+            <div class="gn-school-stat-members">
+              <p v-if="schoolMembers(row.school).length === 0" class="gn-help">该校暂无报名成员。</p>
+              <table v-else class="gn-table">
+                <thead><tr><th>成员</th><th>邮箱</th><th>状态</th><th>参与次数</th></tr></thead>
+                <tbody>
+                  <tr v-for="m in schoolMembers(row.school)" :key="m.email">
+                    <td><b>{{ m.name }}</b></td>
+                    <td class="gn-email">{{ m.email }}</td>
+                    <td>{{ statusText(m.status) }}</td>
+                    <td>{{ m.count }} 次</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </details>
+        </div>
       </template>
       <VEmpty v-else title="未加载到统计" description="点刷新重试" />
     </section>
 
-    <!-- 内容交换 -->
-    <section v-show="tab === 'swap'" class="gn-panel">
-      <div class="gn-toolbar">
-        <p class="gn-help gn-swap-help">
-          把大家写下的晚安随机打乱后重新配对：每条卡片是「收件人」，下面的内容会发给 TA。内容可直接修改，保存后写回原作者的报名记录。
-        </p>
-        <div class="gn-spacer"></div>
-        <VButton size="sm" :loading="swapLoading" @click="loadSwap">重新随机配对</VButton>
-        <VButton size="sm" type="primary" @click="copySwap">复制全部配对</VButton>
-      </div>
-      <VLoading v-if="swapLoading" />
-      <VEmpty v-else-if="swapPairs.length === 0" title="暂无可交换的内容" description="有报名内容后可在这里配对" />
-      <div v-else>
-        <div class="gn-swap-bar">
-          <span class="gn-swap-stat">共 <b>{{ swapPairs.length }}</b> 组配对</span>
-          <span class="gn-swap-note">配对的晚安来自其他学校，点「保存修改」才会改动报名记录</span>
-        </div>
-        <div class="gn-swap-list">
-          <article v-for="(p, i) in swapPairs" :key="i" class="gn-swap-card">
-            <header class="gn-swap-head">
-              <div class="gn-swap-who">
-                <span class="gn-swap-to">收件人 · {{ p.to }}</span>
-                <span class="gn-swap-meta">
-                  {{ p.school || "—" }}<template v-if="p.from"> · 晚安来自 {{ p.from }}</template>
-                </span>
-              </div>
-              <button type="button" class="gn-link" @click="copyOne(p)">复制</button>
-            </header>
-            <textarea
-              v-model="p.wish"
-              class="gn-swap-input"
-              rows="3"
-              placeholder="这条晚安是空的，可以补一句…"
-            ></textarea>
-            <footer class="gn-swap-foot">
-              <span :class="['gn-swap-state', { dirty: swapDirty(i) }]">
-                {{ swapDirty(i) ? "已修改，待保存" : "与报名记录一致" }}
-              </span>
-              <div class="gn-spacer"></div>
-              <VButton
-                size="sm"
-                :disabled="!swapDirty(i)"
-                :loading="swapSaving === i"
-                @click="saveSwapWish(i)"
-              >保存修改</VButton>
-            </footer>
-          </article>
-        </div>
-      </div>
-    </section>
-
     <!-- 设置面板 -->
+
     <section v-show="tab === 'settings'" class="gn-panel">
+
       <div class="gn-subtabs">
+
         <button :class="['gn-subtab', { active: settingsTab === 'basic' }]" @click="settingsTab = 'basic'">报名与准入</button>
+
         <button :class="['gn-subtab', { active: settingsTab === 'texts' }]" @click="settingsTab = 'texts'">前台文案</button>
+
         <button :class="['gn-subtab', { active: settingsTab === 'mail' }]" @click="settingsTab = 'mail'">发信邮箱</button>
+
         <div class="gn-spacer"></div>
+
         <VButton size="sm" type="primary" :loading="settingsSaving" @click="handleSaveSettings">保存设置</VButton>
+
       </div>
+
+
 
       <VLoading v-if="settingsLoading" />
+
       <div v-else-if="settings" class="gn-settings">
+
         <!-- 报名与准入 -->
+
         <div v-show="settingsTab === 'basic'" class="gn-form-card">
+
           <h3 class="gn-card-title">报名开关与名额</h3>
+
           <div class="gn-switch-grid">
+
             <div class="gn-switch-cell">
+
               <div class="gn-switch-meta"><b>开放报名</b><span>关闭后前台无法提交</span></div>
+
               <label class="gn-switch-line">
+
                 <input v-model="settings.signupOpen" type="checkbox" />
+
                 <span :class="{ on: settings.signupOpen }">{{ settings.signupOpen ? "已开启" : "已关闭" }}</span>
+
               </label>
+
             </div>
+
             <div class="gn-switch-cell">
+
               <div class="gn-switch-meta"><b>同一设备禁止二次报名</b><span>按设备去重，防止重复提交</span></div>
+
               <label class="gn-switch-line">
+
                 <input v-model="settings.deviceDedupe" type="checkbox" />
+
                 <span :class="{ on: settings.deviceDedupe }">{{ settings.deviceDedupe ? "已开启" : "已关闭" }}</span>
+
               </label>
+
             </div>
+
           </div>
+
           <div class="gn-field-row gn-mt">
+
             <label>名额模式 <span class="gn-unit">（两种方式只能选一个）</span></label>
+
             <div class="gn-mode-switch">
+
               <button type="button" :class="['gn-mode-btn',{active:settings.quotaMode==='total'}]" @click="settings.quotaMode='total'">
+
                 <b>全校总名额</b><span>所有学校共用一个名额上限</span>
+
               </button>
+
               <button type="button" :class="['gn-mode-btn',{active:settings.quotaMode==='perSchool'}]" @click="settings.quotaMode='perSchool'">
+
                 <b>各校单独名额</b><span>每个校墙单独限额，总名额失效</span>
+
               </button>
+
             </div>
+
           </div>
+
           <div v-if="settings.quotaMode==='total'" class="gn-field-row">
+
             <label>总名额上限 <span class="gn-unit">人</span></label>
+
             <input v-model.number="settings.totalQuota" class="gn-input gn-input--sm" type="number" min="0" />
+
             <span class="gn-help">0 表示不限。此模式下「各校单独名额」不生效。</span>
+
           </div>
+
+
 
           <h3 class="gn-card-title gn-mt">报名时间</h3>
+
           <p class="gn-help">按北京时间生效。留空表示不限制；未到开放时间或已结束，前台不再显示报名表单，首屏改为显示倒计时或结束提示（文案可在「前台文案」里改）。</p>
+
           <div class="gn-two-col">
+
             <div class="gn-field-row">
+
               <label>开放报名时间</label>
+
               <input v-model="settings.signupStartAt" class="gn-input" type="datetime-local" />
+
             </div>
+
             <div class="gn-field-row">
+
               <label>结束报名时间</label>
+
               <input v-model="settings.signupEndAt" class="gn-input" type="datetime-local" />
+
             </div>
+
           </div>
+
           <p v-if="signupTimeWarning" class="gn-help gn-warn">{{ signupTimeWarning }}</p>
 
+
+
           <h3 class="gn-card-title gn-mt">
+
             参与校墙（白名单）
+
             <span class="gn-quota-total">已报名 {{ registeredTotal }} 人</span>
+
             <span class="gn-quota-total gn-quota-total--ghost">名额总数 {{ quotaTotal || '不限' }}</span>
+
           </h3>
+
           <p class="gn-help">从下方选择器添加参与本次活动的学校；只有加入的学校可报名，留空则不限制。</p>
 
+
+
           <!-- 已选学校：卡片 + 单独名额 + 报名进度 -->
+
           <div class="gn-school-list">
+
             <div v-for="school in settings.allowedSchools" :key="school" class="gn-school-card">
+
               <div class="gn-school-card-top">
+
                 <div class="gn-school-info">
+
                   <span class="gn-school-name">{{ schoolLabel(school) }}</span>
+
                   <span class="gn-school-full">{{ school }}</span>
+
                 </div>
+
                 <button type="button" class="gn-school-remove" title="移除该校" @click="removeSchool(school)">×</button>
+
               </div>
+
               <div class="gn-school-quota" :class="{ 'is-off': settings.quotaMode !== 'perSchool' }">
+
                 <label>名额</label>
+
                 <input
+
                   v-model.number="settings.schoolQuotas[school]"
+
                   class="gn-input gn-quota-input"
+
                   type="number"
+
                   min="0"
+
                   placeholder="不限"
+
                   :disabled="settings.quotaMode !== 'perSchool'"
+
                 />
+
               </div>
+
               <div class="gn-school-progress">
+
                 <div class="gn-progress" :class="{ 'is-off': settings.quotaMode !== 'perSchool' }">
+
                   <div class="gn-progress-fill" :style="{ width: schoolPercent(school) + '%' }"></div>
+
                 </div>
+
                 <span class="gn-school-count">
+
                   已报名 <b>{{ schoolUsed(school) }}</b>
+
                   <template v-if="settings.quotaMode === 'perSchool'">
+
                     <template v-if="schoolQuotaOf(school) > 0"> / {{ schoolQuotaOf(school) }}</template>
+
                     <template v-else> · 不限</template>
+
                   </template>
+
                 </span>
+
               </div>
+
             </div>
+
             <p v-if="settings.allowedSchools.length === 0" class="gn-help gn-school-empty">
+
               尚未添加参与学校（当前不限制），从下方选择器添加。
+
             </p>
+
           </div>
+
+
 
           <!-- 未选学校：收进下拉选择器，默认不展示 -->
+
           <div class="gn-add-school">
+
             <label class="gn-add-label">＋ 添加学校</label>
+
             <div class="gn-add-controls">
+
               <div class="gn-school-dd gn-add-dd">
+
                 <button
+
                   type="button"
+
                   :class="['gn-dd-trigger', { open: addSchoolOpen }]"
+
                   @click.stop="toggleAddSchool($event)"
+
                 >
+
                   <span :class="['gn-dd-text', { muted: !pendingSchool }]">
+
                     {{ pendingSchool ? schoolLabel(pendingSchool) : "请选择要添加的学校" }}
+
                   </span>
+
                   <span class="gn-dd-arrow">▾</span>
+
                 </button>
+
                 <div
+
                   v-if="addSchoolOpen"
+
                   :class="['gn-dd-panel', { 'gn-dd-panel--up': addSchoolUp }]"
+
                   @click.stop
+
                 >
+
                   <input
+
                     v-model="memberSearch"
+
                     class="gn-input gn-dd-search"
+
                     placeholder="输入关键字筛选学校…"
+
                   />
+
                   <div class="gn-dd-list">
+
                     <button
+
                       v-for="opt in unselectedSchools"
+
                       :key="opt.school"
+
                       type="button"
+
                       :class="['gn-dd-item', 'gn-dd-item--btn', { sel: pendingSchool === opt.school }]"
+
                       @click="pickAddSchool(opt.school)"
+
                     >
+
                       <span class="gn-dd-label">{{ opt.label }}</span>
+
                       <span class="gn-dd-sub">{{ opt.school }}</span>
+
                     </button>
+
                     <p v-if="unselectedSchools.length === 0" class="gn-help">没有更多可选学校了。</p>
+
                   </div>
+
                 </div>
+
               </div>
+
               <VButton size="sm" type="primary" :disabled="!pendingSchool" @click="addSchool">添加</VButton>
+
             </div>
+
           </div>
+
+
 
           <h3 class="gn-card-title gn-mt">提示文案</h3>
+
           <div class="gn-two-col">
+
             <div class="gn-field-row">
+
               <label>未参与提示</label>
+
               <input v-model="settings.notAllowedMessage" class="gn-input" />
+
             </div>
+
             <div class="gn-field-row">
+
               <label>总名额已满提示 <span class="gn-unit">（全校模式）</span></label>
+
               <input v-model="settings.quotaFullMessage" class="gn-input" />
+
             </div>
+
             <div class="gn-field-row">
+
               <label>单校名额已满提示 <span class="gn-unit">（各校模式）</span></label>
+
               <input v-model="settings.schoolQuotaFullMessage" class="gn-input" />
+
             </div>
+
             <div class="gn-field-row">
+
               <label>重复设备提示</label>
+
               <input v-model="settings.deviceDuplicateMessage" class="gn-input" />
+
             </div>
+
             <div class="gn-field-row">
+
               <label>联系邮箱</label>
+
               <input v-model="settings.contactEmail" class="gn-input" type="email" />
+
             </div>
+
           </div>
 
+
+
           <h3 class="gn-card-title gn-mt">发信台授权码</h3>
+
           <p class="gn-help">独立发信台网页的进入口令。设置后访问 <code class="gn-console-url">/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/console</code>，输入此授权码进入。留空则禁止进入。</p>
+
           <div class="gn-two-col">
+
             <div class="gn-field-row">
+
               <label>授权码</label>
+
               <input v-model="settings.consoleCode" class="gn-input" type="text" placeholder="设置一个仅团队知晓的口令" />
+
             </div>
+
             <div class="gn-field-row">
+
               <label>快速打开发信台</label>
+
               <a class="gn-console-link" :href="consoleUrl" target="_blank" rel="noopener">在新窗口打开发信台 ↗</a>
+
             </div>
+
           </div>
+
         </div>
+
+
 
         <!-- 前台文案 -->
         <div v-show="settingsTab === 'texts'" class="gn-form-card">
           <h3 class="gn-card-title">前台文案</h3>
-          <p class="gn-help">报名页上的所有文字都可以在这里修改，支持 HTML 的项已标注。修改后前台立即生效。</p>
+          <p class="gn-help">按区域修改报名页文字，改动保存后前台立即生效。</p>
 
-          <template v-if="privacyKeys.length">
-            <h4 class="gn-text-group-title">隐私说明（报名页弹层全文）</h4>
-            <p class="gn-help">
-              报名页「我已阅读并同意《隐私说明》」与表单下方链接点开的弹层，正文即下方的 privacy.html。
-              支持 HTML，建议沿用 h4 分节、ul 列点、b 加粗；留空则弹层正文为空。
-            </p>
-            <div
-              v-for="key in privacyKeys"
-              :key="key"
-              :class="['gn-text-row', { 'gn-text-row--wide': key === 'privacy.html' }]"
-            >
-              <div class="gn-text-label">
-                <span>{{ textLabels[key] || key }}</span>
-                <code>{{ key }}</code>
+          <details v-for="(group, gi) in textGroups" :key="group.title" class="gn-text-section" :open="gi < 3">
+            <summary class="gn-text-section-head">
+              <span>{{ group.title }}</span>
+              <small>{{ group.keys.length }} 项</small>
+            </summary>
+            <div class="gn-text-section-body">
+              <p v-if="group.hint" class="gn-help">{{ group.hint }}</p>
+              <div v-for="key in group.keys" :key="key"
+                :class="['gn-text-row', { 'gn-text-row--wide': key === 'privacy.html' }]">
+                <div class="gn-text-label"><span>{{ textLabels[key] || key }}</span></div>
+                <textarea v-model="settings.texts[key]" class="gn-text-input"
+                  :rows="key === 'privacy.html' ? 14 : 2"
+                  :placeholder="textLabels[key] || key"></textarea>
                 <button class="gn-link" type="button" @click="resetText(key)">还原默认</button>
               </div>
-              <textarea
-                v-model="settings.texts[key]"
-                class="gn-text-input"
-                :rows="key === 'privacy.html' ? 16 : 2"
-                :placeholder="key"
-              ></textarea>
             </div>
-          </template>
-
-          <h4 class="gn-text-group-title">页面其他文案</h4>
-          <div class="gn-text-row" v-for="key in otherTextKeys" :key="key">
-            <div class="gn-text-label">
-              <span>{{ textLabels[key] || key }}</span>
-              <code>{{ key }}</code>
-              <button class="gn-link" type="button" @click="resetText(key)">还原默认</button>
-            </div>
-            <textarea
-              v-model="settings.texts[key]"
-              class="gn-text-input"
-              rows="2"
-              :placeholder="key"
-            ></textarea>
-          </div>
+          </details>
         </div>
 
         <!-- 发信邮箱 -->
+
         <div v-show="settingsTab === 'mail'" class="gn-form-card">
+
           <h3 class="gn-card-title">发信方式</h3>
+
           <div class="gn-field-row">
+
             <label>使用独立邮箱发信（不依赖 Halo 邮件插件）</label>
+
             <label class="gn-switch-line">
+
               <input v-model="settings.smtpEnabled" type="checkbox" />
+
               <span>{{ settings.smtpEnabled ? "已开启" : "已关闭（回退 Halo 通知中心）" }}</span>
+
             </label>
+
             <span class="gn-help">开启后使用下方配置的 QQ 等邮箱发信，可配置多个账号按校墙分配。</span>
+
           </div>
 
+
+
           <div v-if="settings.smtpEnabled">
+
             <div class="gn-account" v-for="(acc, idx) in settings.mailAccounts" :key="acc.id">
+
               <div class="gn-account-head">
+
                 <strong>账号 {{ idx + 1 }}</strong>
+
                 <div class="gn-spacer"></div>
+
                 <label class="gn-switch-line">
+
                   <input v-model="acc.enabled" type="checkbox" />
+
                   <span>启用</span>
+
                 </label>
+
                 <VButton size="sm" type="danger" @click="removeAccount(idx)">删除</VButton>
+
               </div>
+
               <div class="gn-two-col">
+
                 <div class="gn-field-row">
+
                   <label>备注名</label>
+
                   <input v-model="acc.label" class="gn-input" placeholder="如：重庆大学校墙" />
+
                 </div>
+
                 <div class="gn-field-row">
+
                   <label>发件人显示名</label>
+
                   <input v-model="acc.fromName" class="gn-input" />
+
                 </div>
+
               </div>
+
               <div class="gn-three-col">
+
                 <div class="gn-field-row">
+
                   <label>SMTP 服务器</label>
+
                   <input v-model="acc.host" class="gn-input" placeholder="smtp.qq.com" />
+
                 </div>
+
                 <div class="gn-field-row">
+
                   <label>端口</label>
+
                   <input v-model.number="acc.port" class="gn-input" type="number" />
+
                 </div>
+
                 <div class="gn-field-row">
+
                   <label>SSL</label>
+
                   <label class="gn-switch-line">
+
                     <input v-model="acc.ssl" type="checkbox" />
+
                     <span>{{ acc.ssl ? "SSL(465)" : "STARTTLS(587)" }}</span>
+
                   </label>
+
                 </div>
+
               </div>
+
               <div class="gn-two-col">
+
                 <div class="gn-field-row">
+
                   <label>邮箱账号</label>
+
                   <input v-model="acc.username" class="gn-input" placeholder="xxx@qq.com" />
+
                 </div>
+
                 <div class="gn-field-row">
+
                   <label>授权码 / 密码</label>
+
                   <input v-model="acc.password" class="gn-input" type="password" placeholder="QQ 邮箱授权码" />
+
                 </div>
+
               </div>
+
               <div class="gn-field-row">
+
                 <label>负责的学校（报名时按学校匹配此账号；可多选，留空为通用账号）</label>
+
                 <div class="gn-school-dd">
+
                   <button
+
                     type="button"
+
                     :class="['gn-dd-trigger', { open: openSchoolDrop === acc.id }]"
+
                     @click.stop="toggleSchoolDrop(acc.id, $event)"
+
                   >
+
                     <span :class="['gn-dd-text', { muted: !acc.schools.length }]">{{ accountSchoolSummary(acc) }}</span>
+
                     <span class="gn-dd-arrow">▾</span>
+
                   </button>
+
                   <div
+
                     v-if="openSchoolDrop === acc.id"
+
                     :class="['gn-dd-panel', { 'gn-dd-panel--up': schoolDropUp }]"
+
                     @click.stop
+
                   >
+
                     <input
+
                       v-model="schoolDropSearch"
+
                       class="gn-input gn-dd-search"
+
                       placeholder="输入关键字筛选学校…"
+
                     />
+
                     <div v-if="acc.schools.length" class="gn-dd-chosen">
+
                       <span v-for="s in acc.schools" :key="s" class="gn-dd-tag">
+
                         {{ schoolLabel(s) }}
+
                         <button type="button" class="gn-dd-tag-x" @click="toggleAccountSchool(acc, s)">×</button>
+
                       </span>
+
                     </div>
+
                     <div class="gn-dd-list">
+
                       <label
+
                         v-for="opt in filteredAccountSchools()"
+
                         :key="opt.school"
+
                         :class="['gn-dd-item', { sel: acc.schools.includes(opt.school) }]"
+
                       >
+
                         <input
+
                           type="checkbox"
+
                           :checked="acc.schools.includes(opt.school)"
+
                           @change="toggleAccountSchool(acc, opt.school)"
+
                         />
+
                         <span class="gn-dd-label">{{ opt.label }}</span>
+
                         <span class="gn-dd-sub">{{ opt.school }}</span>
+
                       </label>
+
                       <p v-if="filteredAccountSchools().length === 0" class="gn-help">没有匹配的学校。</p>
+
                     </div>
+
                   </div>
+
                 </div>
+
               </div>
+
             </div>
+
             <VButton size="sm" @click="addAccount">+ 添加发信邮箱</VButton>
 
+
+
             <div class="gn-field-row gn-mt">
+
               <label>默认发信账号</label>
+
               <select v-model="settings.defaultMailAccountId" class="gn-input">
+
                 <option value="">自动（第一个启用的通用账号）</option>
+
                 <option v-for="acc in settings.mailAccounts" :key="acc.id" :value="acc.id">
+
                   {{ acc.label || acc.username || acc.id }}
+
                 </option>
+
               </select>
+
             </div>
+
           </div>
 
           <h3 class="gn-card-title gn-mt">群发邮件内容</h3>
@@ -1624,7 +2341,7 @@ async function handleTestMail() {
         <div class="gn-letter-toolbar">
           <div>
             <h3 class="gn-card-title" style="margin-bottom: 4px">定时发信任务</h3>
-            <p class="gn-help">每条任务独立设置时间、主题与内容，到点发一次后自动停用。时区为北京时间。</p>
+            <p class="gn-help">每条任务默认带第一封信，可在下面继续加信。一封 = 所有人收到同一封；两封及以上 = 系统自动随机分配。时区为北京时间。</p>
           </div>
           <VButton type="primary" @click="addLetter">+ 新增任务</VButton>
         </div>
@@ -1644,525 +2361,988 @@ async function handleTestMail() {
           </button>
 
           <div v-show="isTaskExpanded(letter)" class="gn-letter-body">
-          <div class="gn-two-col">
-            <div class="gn-field-row">
-              <label>任务名称</label>
-              <input v-model="letter.title" class="gn-input" placeholder="例如：第一晚 · 告别" />
-            </div>
-            <div class="gn-field-row">
-              <label>启用</label>
-              <span class="gn-switch-line">
-                <input :checked="letter.enabled" :disabled="letterSaving.has(letter.name || 'new') || letterToggling.has(letter.name || 'new')" type="checkbox"
-                  @change="toggleLetterEnabled(letter, $event)" />
-                <span>{{ letter.enabled ? "已开启" : "已关闭" }}</span>
-              </span>
-            </div>
-          </div>
-          <div class="gn-two-col">
-            <div class="gn-field-row">
-              <label>发送日期</label>
-              <input v-model="letter.date" class="gn-input" type="date" />
-            </div>
-            <div class="gn-field-row">
-              <label>发送时间</label>
-              <input v-model="letter.time" class="gn-input" type="time" />
-            </div>
-          </div>
-          <div class="gn-field-row">
-            <label>邮件主题</label>
-            <input v-model="letter.subject" class="gn-input" />
-          </div>
-          <div class="gn-field-row">
-            <label>邮件正文（支持 HTML）</label>
-            <textarea v-model="letter.body" class="gn-textarea" rows="7"
-              placeholder="写下这封信想对大家说的话…" />
-            <div class="gn-help">可用占位符：&#123;&#123;NAME&#125;&#125; 称呼、&#123;&#123;SCHOOL&#125;&#125; 学校、&#123;&#123;EMAIL&#125;&#125; 邮箱、&#123;&#123;WALL&#125;&#125; 校墙、&#123;&#123;WISH&#125;&#125; 晚安内容</div>
-          </div>
-          <div class="gn-field-row">
-            <label>HTML 原样发送</label>
-            <label class="gn-switch-line">
-              <input v-model="letter.html" type="checkbox" />
-              <span>{{ letter.html ? "开启（正文完全采用填入的 HTML，不套信封）" : "关闭（套用插件信封外壳）" }}</span>
-            </label>
-          </div>
-
-          <div class="gn-field-row">
-            <label>分发方式</label>
-            <div class="gn-mode-row">
-              <button type="button" :class="['gn-mode-btn', { active: (letter.distributionMode || 'all') === 'all' }]"
-                @click="letter.distributionMode = 'all'">所有人同一封</button>
-              <button type="button" :class="['gn-mode-btn', { active: letter.distributionMode === 'multi' }]"
-                @click="letter.distributionMode = 'multi'">多封自动分配</button>
-            </div>
-            <span class="gn-help">「多封自动分配」= 一个任务里写几封不同的信，每位报名者只收到其中一封；你指定的人收指定那封，其余人系统按顺序轮流分配。</span>
-          </div>
-
-          <div v-if="letter.distributionMode === 'multi'" class="gn-multi-dist">
-            <div class="gn-multi-head">
-              <strong>本任务要发的信（共 {{ (letter.letters || []).filter(x => x.enabled).length }} 封）</strong>
-              <VButton size="sm" @click="addTaskLetter(letter)">+ 加一封</VButton>
-            </div>
-            <p class="gn-help">一天想发几封就加几封。每封可单独写正文和「来自谁」；关闭开关则不参与分配。</p>
-
-            <div v-for="(one, idx) in letter.letters" :key="idx" class="gn-task-letter">
-              <div class="gn-task-letter-head">
-                <strong>第 {{ idx + 1 }} 封 · {{ one.title || '未命名' }}</strong>
-                <label class="gn-switch-line">
-                  <input v-model="one.enabled" type="checkbox" />
-                  <span>参与分配</span>
-                </label>
-                <VButton size="sm" type="danger" @click="letter.letters.splice(idx, 1)">删除</VButton>
+            <div class="gn-two-col">
+              <div class="gn-field-row">
+                <label>任务名称</label>
+                <input v-model="letter.title" class="gn-input" placeholder="例如：第一晚 · 告别" />
               </div>
               <div class="gn-field-row">
-                <label>信件标题（后台识别用）</label>
-                <input v-model="one.title" class="gn-input" placeholder="如：来自北京的阿舟来信" />
+                <label>启用</label>
+                <span class="gn-switch-line">
+                  <input :checked="letter.enabled" :disabled="letterSaving.has(letter.name || 'new') || letterToggling.has(letter.name || 'new')" type="checkbox"
+                    @change="toggleLetterEnabled(letter, $event)" />
+                  <span>{{ letter.enabled ? "已开启" : "已关闭" }}</span>
+                </span>
               </div>
+            </div>
+            <div class="gn-two-col">
+              <div class="gn-field-row">
+                <label>发送日期</label>
+                <input v-model="letter.date" class="gn-input" type="date" />
+              </div>
+              <div class="gn-field-row">
+                <label>发送时间</label>
+                <input v-model="letter.time" class="gn-input" type="time" />
+              </div>
+            </div>
+            <div class="gn-field-row">
+              <label>HTML 原样发送</label>
+              <label class="gn-switch-line">
+                <input v-model="letter.html" type="checkbox" />
+                <span>{{ letter.html ? "开启（正文完全采用填入的 HTML，不套信封）" : "关闭（套用插件信封外壳）" }}</span>
+              </label>
+            </div>
+
+            <div class="gn-multi-dist">
+              <div class="gn-multi-head">
+                <strong>本任务要发的信（共 {{ (letter.letters || []).filter(x => x.enabled).length }} 封）</strong>
+                <VButton size="sm" @click="addTaskLetter(letter)">+ 加一封</VButton>
+              </div>
+              <p class="gn-help">一封 = 所有人收到同一封；两封及以上 = 系统自动随机分配（每人只收一封）。第一封始终生效；可继续加信，每封单独设置标题和上传正文。</p>
+
+              <div v-for="(one, idx) in letter.letters" :key="idx" class="gn-task-letter">
+                <div class="gn-task-letter-head">
+                  <strong>第 {{ idx + 1 }} 封{{ one.title ? ' · ' + one.title : '' }}</strong>
+                  <span v-if="idx === 0" class="gn-first-letter-tag">首封 · 始终生效</span>
+                  <VButton v-else size="sm" type="danger" @click="letter.letters.splice(idx, 1)">删除</VButton>
+                </div>
+
+                <div class="gn-field-row">
+                  <label>信件标题（用户可见，作为邮件主题）</label>
+                  <input v-model="one.title" class="gn-input" placeholder="如：第一晚 · 告别" />
+                </div>
+
+                <div class="gn-field-row">
+                  <label>正文文件（HTML / TXT，可选）</label>
+                  <div class="gn-upload-zone" :class="{ busy: uploadBusy.has(letter.name || letter.uiId || 'new') }">
+                    <input class="gn-upload-file" type="file" accept=".html,.htm,.txt,text/html,text/plain"
+                      @change="onTaskLetterUpload($event, letter, one)" />
+                    <span class="gn-upload-btn">{{ one.uploadedFileName ? '重新选择' : '选择文件' }}</span>
+                    <span class="gn-upload-name">{{ one.uploadedFileName || '上传后自动解析为该封正文，未选择则手动填写' }}</span>
+                  </div>
+                </div>
+
+                <div class="gn-field-row">
+                  <label>正文（HTML，支持 &#123;&#123;NAME&#125;&#125; 等报名者变量）</label>
+                  <textarea v-model.lazy="one.body" class="gn-textarea" rows="6"
+                    placeholder="<p>亲爱的 &#123;&#123;NAME&#125;&#125;，晚安。</p>" />
+                  <span class="gn-help">署名、城市等由你在 HTML/TXT 正文里自己写，后台不再单独设置。</span>
+                </div>
+              </div>
+
               <div class="gn-two-col">
                 <div class="gn-field-row">
-                  <label>署名 · 昵称</label>
-                  <input v-model="one.sourceNickname" class="gn-input" placeholder="如：阿舟" />
+                  <label>指定报名者收哪一封</label>
+                  <div class="gn-assign-row">
+                    <GnSelect v-model="assignEmailKey[taskKey(letter)]" :options="emailOptions"
+                      placeholder="选择报名者" searchable class="gn-sel-wrap" />
+                    <GnSelect v-model="assignEmailIdx[taskKey(letter)]" :options="letterOptions(letter)"
+                      placeholder="第几封" class="gn-sel-wrap-short" />
+                    <VButton size="sm" type="primary" class="gn-add-btn" @click="addEmailAssign(letter)">＋ 添加</VButton>
+                  </div>
+                  <div class="gn-assign-list">
+                    <span v-for="(idx, email) in (letter.assignByEmail || {})" :key="email" class="gn-assign-chip">
+                      {{ email }} → {{ letterLabel(letter, Number(idx)) }}
+                      <button type="button" @click="removeEmailAssign(letter, email)">×</button>
+                    </span>
+                    <span v-if="!letter.assignByEmail || Object.keys(letter.assignByEmail).length === 0" class="gn-help">未指定，全部自动分配</span>
+                  </div>
                 </div>
                 <div class="gn-field-row">
-                  <label>署名 · 省份 / 城市</label>
-                  <div class="gn-field-row">
-                    <input v-model="one.sourceProvince" class="gn-input gn-input--sm" placeholder="省" />
-                    <input v-model="one.sourceCity" class="gn-input gn-input--sm" placeholder="市" />
+                  <label>指定学校收哪一封</label>
+                  <div class="gn-assign-row">
+                    <GnSelect v-model="assignSchoolKey[taskKey(letter)]" :options="schoolSelectOptions"
+                      placeholder="选择学校" searchable class="gn-sel-wrap" />
+                    <GnSelect v-model="assignSchoolIdx[taskKey(letter)]" :options="letterOptions(letter)"
+                      placeholder="第几封" class="gn-sel-wrap-short" />
+                    <VButton size="sm" type="primary" class="gn-add-btn" @click="addSchoolAssign(letter)">＋ 添加</VButton>
+                  </div>
+                  <div class="gn-assign-list">
+                    <span v-for="(idx, sch) in (letter.assignBySchool || {})" :key="sch" class="gn-assign-chip">
+                      {{ sch }} → {{ letterLabel(letter, Number(idx)) }}
+                      <button type="button" @click="removeSchoolAssign(letter, sch)">×</button>
+                    </span>
+                    <span v-if="!letter.assignBySchool || Object.keys(letter.assignBySchool).length === 0" class="gn-help">未指定，全部自动分配</span>
                   </div>
                 </div>
               </div>
-              <div class="gn-field-row">
-                <label>正文（HTML，支持 &#123;&#123;NAME&#125;&#125; 与 &#123;&#123;SOURCE&#125;&#125;）</label>
-                <textarea v-model="one.body" class="gn-textarea" rows="6"
-                  placeholder="<p>&#123;&#123;SOURCE&#125;&#125;</p><p>亲爱的 &#123;&#123;NAME&#125;&#125;，晚安。</p>" />
+              <p class="gn-help">邮箱指定优先于学校；没指定的报名者由系统自动分配。</p>
+            </div>
+
+            <div v-if="letter.name" class="gn-send-preview">
+              <div class="gn-preview-head">
+                <div>
+                  <strong>发信方案</strong>
+                  <span class="gn-help">预计 {{ letterPreviews[letter.name]?.total ?? '—' }} 人收到；{{ enabledCount(letter) > 1 ? '多人自动分配' : '所有人同一封' }}</span>
+                </div>
+                <VButton size="sm" :loading="previewLoading.has(letter.name)" @click="loadLetterPreview(letter)">刷新方案</VButton>
+              </div>
+              <div v-if="letterPreviews[letter.name]" class="gn-preview-list">
+                <div v-for="row in letterPreviews[letter.name].assignments" :key="row.email" class="gn-preview-row">
+                  <span class="gn-preview-who">{{ row.nickname || row.email }}</span>
+                  <span class="gn-preview-school">{{ row.school || '—' }}</span>
+                  <strong>第 {{ row.letterIndex + 1 }} 封 · {{ row.letterTitle || '未命名' }}</strong>
+                </div>
+                <p v-if="letterPreviews[letter.name].assignments.length === 0" class="gn-help">当前没有可接收的报名者。</p>
+              </div>
+              <p v-else class="gn-help">点「刷新方案」查看每个人会收到哪一封。</p>
+              <div v-if="letterPreviews[letter.name]?.warnings?.length" class="gn-preview-warnings">
+                <b>发信前提醒</b>
+                <span v-for="warning in letterPreviews[letter.name].warnings" :key="warning">{{ warning }}</span>
               </div>
             </div>
 
-            <div class="gn-two-col">
-              <div class="gn-field-row">
-                <label>指定报名者收哪一封</label>
-                <div class="gn-assign-row">
-                  <GnSelect v-model="assignEmailKey[taskKey(letter)]" :options="emailOptions"
-                    placeholder="选择报名者" searchable class="gn-sel-wrap" />
-                  <GnSelect v-model="assignEmailIdx[taskKey(letter)]" :options="letterOptions(letter)"
-                    placeholder="第几封" class="gn-sel-wrap-short" />
-                  <VButton size="sm" type="primary" class="gn-add-btn" @click="addEmailAssign(letter)">＋ 添加</VButton>
-                </div>
-                <div class="gn-assign-list">
-                  <span v-for="(idx, email) in (letter.assignByEmail || {})" :key="email" class="gn-assign-chip">
-                    {{ email }} → {{ letterLabel(letter, Number(idx)) }}
-                    <button type="button" @click="removeEmailAssign(letter, email)">×</button>
-                  </span>
-                  <span v-if="!letter.assignByEmail || Object.keys(letter.assignByEmail).length === 0" class="gn-help">未指定，全部自动分配</span>
-                </div>
+            <div v-if="letter.message || letter.nextRunAt || letter.lastRunAt" class="gn-status-box">
+              <div v-if="letter.message"><strong>状态：</strong>{{ letter.message }}</div>
+              <div v-if="letter.nextRunAt">计划发送：{{ formatDatetime(letter.nextRunAt) }}</div>
+              <div v-if="letter.lastRunAt">上次执行：{{ formatDatetime(letter.lastRunAt) }}</div>
+            </div>
+
+            <div class="gn-letter-actions">
+              <div class="gn-letter-test">
+                <input v-model="testEmails[letter.name]" class="gn-input" placeholder="测试收件邮箱" />
+                <input v-model="testNames[letter.name]" class="gn-input" placeholder="测试称呼（预览抬头）" />
+                <VButton :loading="letterTesting.has(letter.name)" @click="testOneLetter(letter)">测试发送</VButton>
               </div>
-              <div class="gn-field-row">
-                <label>指定学校收哪一封</label>
-                <div class="gn-assign-row">
-                  <GnSelect v-model="assignSchoolKey[taskKey(letter)]" :options="schoolSelectOptions"
-                    placeholder="选择学校" searchable class="gn-sel-wrap" />
-                  <GnSelect v-model="assignSchoolIdx[taskKey(letter)]" :options="letterOptions(letter)"
-                    placeholder="第几封" class="gn-sel-wrap-short" />
-                  <VButton size="sm" type="primary" class="gn-add-btn" @click="addSchoolAssign(letter)">＋ 添加</VButton>
-                </div>
-                <div class="gn-assign-list">
-                  <span v-for="(idx, sch) in (letter.assignBySchool || {})" :key="sch" class="gn-assign-chip">
-                    {{ sch }} → {{ letterLabel(letter, Number(idx)) }}
-                    <button type="button" @click="removeSchoolAssign(letter, sch)">×</button>
-                  </span>
-                  <span v-if="!letter.assignBySchool || Object.keys(letter.assignBySchool).length === 0" class="gn-help">未指定，全部自动分配</span>
-                </div>
+              <div class="gn-letter-buttons">
+                <VButton v-if="letter.name && !letter.sent" :loading="letterSendingNow.has(letter.name)"
+                  @click="sendOneNow(letter)">立即发送</VButton>
+                <VButton type="primary" :loading="letterSaving.has(letter.name || 'new')" @click="saveOneLetter(letter)">保存任务</VButton>
+                <VButton @click="removeLetter(letter)">删除</VButton>
               </div>
             </div>
-            <p class="gn-help">用下拉选人和信件，点「添加」即固定；已添加的显示在下方，点 × 移除。没指定的报名者系统按顺序轮流分配，邮箱指定优先于学校。</p>
-          </div>
-
-          <div v-if="letter.message || letter.nextRunAt || letter.lastRunAt" class="gn-status-box">
-            <div v-if="letter.message"><strong>状态：</strong>{{ letter.message }}</div>
-            <div v-if="letter.nextRunAt">计划发送：{{ formatDatetime(letter.nextRunAt) }}</div>
-            <div v-if="letter.lastRunAt">上次执行：{{ formatDatetime(letter.lastRunAt) }}</div>
-          </div>
-
-          <div class="gn-letter-actions">
-            <div class="gn-letter-test">
-              <input v-model="testEmails[letter.name]" class="gn-input" placeholder="测试收件邮箱" />
-              <input v-model="testNames[letter.name]" class="gn-input" placeholder="测试称呼（预览抬头）" />
-              <VButton :loading="letterTesting.has(letter.name)" @click="testOneLetter(letter)">测试发送</VButton>
-            </div>
-            <div class="gn-letter-buttons">
-              <VButton type="primary" :loading="letterSaving.has(letter.name || 'new')" @click="saveOneLetter(letter)">保存任务</VButton>
-              <VButton @click="removeLetter(letter)">删除</VButton>
-            </div>
-          </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- 报名记录编辑弹窗 -->
-    <div v-if="editingSignup" class="gn-modal-mask" @click.self="closeSignupEditor">
-      <div class="gn-modal gn-edit-modal">
+
+
+    <!-- 上传正文试发确认 -->
+    <div v-if="uploadCheck" class="gn-modal-mask" @click.self="uploadCheck = null">
+      <div class="gn-modal gn-upload-modal">
         <div class="gn-modal-head">
-          <h3>编辑报名信息</h3>
-          <button type="button" class="gn-modal-x" @click="closeSignupEditor">×</button>
+          <h3>{{ uploadCheck.step === 'ask' ? '试发是否收到并显示正常？' : '试发未完成' }}</h3>
+          <button type="button" class="gn-modal-x" @click="uploadCheck = null">×</button>
         </div>
-        <p class="gn-help">可直接修正邮箱等填写错误；晚安内容可全选复制，用于编写信件。</p>
-        <div class="gn-two-col">
-          <div class="gn-field-row">
-            <label>称呼</label>
-            <input v-model="signupForm.nickname" class="gn-input" />
-          </div>
-          <div class="gn-field-row">
-            <label>邮箱</label>
-            <input v-model="signupForm.email" class="gn-input" type="email" />
-          </div>
+        <p class="gn-help">已将「{{ uploadCheck.fileName }}」试发到 admin@nucma.cn 与 support@nucma.cn。系统只确认是否投递给 SMTP，无法替你判断邮箱是否收到、样式是否正常。</p>
+        <div class="gn-upload-test">
+          <span>admin@nucma.cn：{{ uploadCheck.admin ? '已投递 SMTP' : '投递失败' }}</span>
+          <span>support@nucma.cn：{{ uploadCheck.support ? '已投递 SMTP' : '投递失败' }}</span>
         </div>
-        <div class="gn-two-col">
-          <div class="gn-field-row">
-            <label>学校</label>
-            <input v-model="signupForm.school" class="gn-input" />
-          </div>
-          <div class="gn-field-row">
-            <label>校墙</label>
-            <GnSelect v-model="signupForm.wall" :options="wallSelectOptions" placeholder="选择校墙" searchable />
-          </div>
+        <div v-if="uploadCheck.step === 'ask'" class="gn-modal-actions">
+          <VButton type="primary" @click="confirmUploadedOk">收到且显示正常</VButton>
+          <VButton type="danger" @click="uploadCheck.step = 'failed'">没收到 / 显示不正常</VButton>
         </div>
-        <div class="gn-field-row">
-          <label>
-            晚安内容
-            <button type="button" class="gn-copy-btn" @click="copyWish(signupForm.wish)">复制内容</button>
-          </label>
-          <textarea v-model="signupForm.wish" class="gn-textarea" rows="9" />
-        </div>
-        <div class="gn-modal-actions">
-          <VButton @click="closeSignupEditor">取消</VButton>
-          <VButton type="primary" :loading="signupSaving" @click="saveSignupEditor">保存</VButton>
+        <div v-else class="gn-fallback-path">
+          <p>请选择解决路径：</p>
+          <div class="gn-modal-actions">
+            <VButton @click="fallbackUploadedToHalo">1. 落回 Halo 本身发件系统</VButton>
+            <VButton type="danger" @click="closeUploadedSend">2. 关闭本次发信并修改内容</VButton>
+          </div>
         </div>
       </div>
     </div>
+
+    <!-- 报名记录编辑弹窗 -->
+
+    <div v-if="editingSignup" class="gn-modal-mask" @click.self="closeSignupEditor">
+
+      <div class="gn-modal gn-edit-modal">
+
+        <div class="gn-modal-head">
+
+          <h3>编辑报名信息</h3>
+
+          <button type="button" class="gn-modal-x" @click="closeSignupEditor">×</button>
+
+        </div>
+
+        <p class="gn-help">可直接修正邮箱等填写错误；晚安内容可全选复制，用于编写信件。</p>
+
+        <div class="gn-two-col">
+
+          <div class="gn-field-row">
+
+            <label>称呼</label>
+
+            <input v-model="signupForm.nickname" class="gn-input" />
+
+          </div>
+
+          <div class="gn-field-row">
+
+            <label>邮箱</label>
+
+            <input v-model="signupForm.email" class="gn-input" type="email" />
+
+          </div>
+
+        </div>
+
+        <div class="gn-two-col">
+
+          <div class="gn-field-row">
+
+            <label>学校</label>
+
+            <input v-model="signupForm.school" class="gn-input" />
+
+          </div>
+
+          <div class="gn-field-row">
+
+            <label>校墙</label>
+
+            <GnSelect v-model="signupForm.wall" :options="wallSelectOptions" placeholder="选择校墙" searchable />
+
+          </div>
+
+        </div>
+
+        <div class="gn-field-row">
+
+          <label>
+
+            晚安内容
+
+            <button type="button" class="gn-copy-btn" @click="copyWish(signupForm.wish)">复制内容</button>
+
+          </label>
+
+          <textarea v-model="signupForm.wish" class="gn-textarea" rows="9" />
+
+        </div>
+
+        <div class="gn-modal-actions">
+
+          <VButton @click="closeSignupEditor">取消</VButton>
+
+          <VButton type="primary" :loading="signupSaving" @click="saveSignupEditor">保存</VButton>
+
+        </div>
+
+      </div>
+
+    </div>
+
   </div>
+
 </template>
 
+
+
 <style scoped>
+
 /* 报名记录：可点击的单元格与编辑弹窗 */
+
 .gn-cell-link { display: block; width: 100%; max-width: 100%; padding: 0; border: 0; background: none;
+
   color: inherit; font: inherit; text-align: left; text-overflow: ellipsis; overflow: hidden;
+
   white-space: nowrap; cursor: pointer; }
+
 .gn-cell-link:hover { color: #6d4f96; text-decoration: underline; }
+
 .gn-wish-link { white-space: nowrap; }
+
 .gn-modal-mask { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center;
+
   justify-content: center; padding: 20px; background: rgba(30,22,45,.45); }
+
 .gn-modal { width: 100%; max-width: 620px; max-height: 88vh; overflow: auto; padding: 22px 24px;
+
   border: 1px solid #e5dcf0; border-radius: 14px; background: #fff; box-shadow: 0 24px 70px rgba(40,25,70,.28); }
+
 .gn-edit-modal h3 { margin: 0; font-size: 16px; color: #4a3a6a; }
+
 .gn-modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+
 .gn-modal-x { width: 28px; height: 28px; border: 0; border-radius: 50%; background: #f4eefb;
+
   color: #8f8298; font-size: 18px; line-height: 28px; cursor: pointer; }
+
 .gn-modal-x:hover { background: #e8ddf5; color: #6d4f96; }
+
 .gn-copy-btn { margin-left: 10px; padding: 2px 9px; border: 1px solid #d8cbec; border-radius: 5px;
+
   background: #faf7fd; color: #6d4f96; font-size: 11px; font-weight: 400; cursor: pointer; }
+
 .gn-copy-btn:hover { background: #f2ebfa; }
+
 .gn-modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+
 .gn-admin { padding: 8px 26px 32px; max-width: 1232px; box-sizing: border-box; }
+
 .gn-titlebar { margin-bottom: 20px; }
+
 .gn-titlebar h2 { margin: 0; font-size: 23px; font-weight: 650; letter-spacing: .3px; }
+
 .gn-sub { margin: 6px 0 0; color: #9a8fae; font-size: 12px; letter-spacing: .2px; }
+
 .gn-sub i { font-style: normal; margin: 0 7px; color: #d3cbe0; }
 
+
+
 .gn-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 20px; }
+
 .gn-stat { display: flex; align-items: center; gap: 15px; padding: 18px 20px; border-radius: 12px;
+
   min-height: 84px; box-sizing: border-box;
+
   background: linear-gradient(135deg, #faf7fd, #fff); border: 1px solid #efe9f6; }
+
 .gn-stat-icon { flex: none; width: 44px; height: 44px; border-radius: 12px; display: flex;
+
   align-items: center; justify-content: center; font-size: 22px; color: #fff; }
+
 .gn-stat-people { background: linear-gradient(135deg, #8b6fb5, #6d4f96); }
+
 .gn-stat-sent { background: linear-gradient(135deg, #e08a6a, #c96f52); }
+
 .gn-stat-quota-icon { background: linear-gradient(135deg, #dd6b6b, #c24747); }
+
 .gn-stat-body { min-width: 0; flex: 1; }
+
 .gn-stat-num { font-size: 26px; font-weight: 700; color: #4a3a6a; line-height: 1.1; }
+
 .gn-stat-num--quota { font-size: 21px; }
+
 .gn-quota-slash { margin: 0 3px; color: #c9bed7; font-weight: 400; }
+
 .gn-stat-label { font-size: 12px; color: #9a8fae; margin-top: 4px; }
+
 .gn-progress { margin-top: 9px; height: 6px; background: #efe9f6; border-radius: 6px; overflow: hidden; }
+
 .gn-progress-fill { height: 100%; background: linear-gradient(90deg, #d13e43, #e08a6a); border-radius: 6px; transition: width .3s; }
 
+
+
 .gn-tabs { display: flex; gap: 4px; border-bottom: 1px solid #eae5f0; margin-bottom: 18px; }
+
 .gn-tab { appearance: none; border: none; background: transparent; padding: 10px 18px; cursor: pointer;
+
   font: inherit; font-size: 14px; color: #8a7fa8; border-bottom: 2px solid transparent; }
+
 .gn-tab.active { color: #6d4f96; font-weight: 600; border-bottom-color: #6d4f96; }
+
 .gn-tab-badge { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 10px;
+
   background: #f0eaf7; color: #6d4f96; font-size: 12px; }
+
+
 
 .gn-panel { background: #fff; border-radius: 12px; padding: 20px 22px; border: 1px solid #efe9f6; }
+
+.gn-overview-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+.gn-overview-card { display: flex; flex-direction: column; gap: 6px; padding: 18px 20px;
+  border: 1px solid #e5dcf0; border-radius: 12px; background: #faf7fd; }
+.gn-overview-card span { font-size: 12px; color: #8f8298; }
+.gn-overview-card strong { font-size: 24px; color: #4a3a6a; }
+.gn-overview-card small { font-size: 11px; color: #9a8fae; }
+
 .gn-toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 16px; flex-wrap: wrap; }
+
 .gn-spacer { flex: 1; }
+
 .gn-search-wrap { position: relative; }
+
 .gn-search-icon { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); color: #b6aec6; font-size: 16px; }
+
 .gn-search { padding-left: 30px; }
+
 .gn-search, .gn-select, .gn-input, .gn-textarea {
+
   font: inherit; font-size: 14px; padding: 8px 12px; border: 1px solid #ddd6e8;
+
   border-radius: 8px; background: #fff; color: #3b3450; outline: none; transition: border-color .15s;
+
 }
+
 .gn-search:focus, .gn-input:focus, .gn-textarea:focus, .gn-select:focus { border-color: #a98fc7; }
+
 .gn-search { min-width: 250px; }
+
 .gn-input { min-width: 240px; }
+
 .gn-textarea { width: 100%; max-width: 760px; resize: vertical; line-height: 1.7; }
+
 .gn-hint { color: #047857; font-size: 13px; margin: 0 0 12px; }
+
 .gn-table-wrap { overflow-x: auto; }
+
 .gn-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+
 .gn-table th, .gn-table td { padding: 11px 12px; text-align: left; border-bottom: 1px solid #f1edf6; vertical-align: top; }
+
 .gn-table th { color: #9a8fae; font-weight: 600; white-space: nowrap; }
+
 .gn-table tbody tr:hover { background: #fbf9fd; }
+
 .gn-nick { font-weight: 600; white-space: nowrap; color: #4a3a6a; }
+
 .gn-email { color: #6d4f96; word-break: break-all; }
+
 .gn-school { font-weight: 500; }
+
 .gn-wall { color: #a193b8; font-size: 12px; margin-top: 2px; }
+
 .gn-wish { max-width: 260px; color: #6b6478; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 .gn-time { color: #9a8fae; white-space: nowrap; }
+
 .gn-pager { margin-top: 16px; display: flex; justify-content: flex-end; }
 
+
+
 /* 设置面板 */
+
 .gn-subtabs { display: flex; gap: 6px; align-items: center; border-bottom: 1px solid #eae5f0;
+
   padding-bottom: 12px; margin-bottom: 18px; flex-wrap: wrap; }
+
 .gn-subtab { appearance: none; border: none; background: #f5f1fa; padding: 7px 14px; border-radius: 8px;
+
   cursor: pointer; font: inherit; font-size: 13px; color: #7a6e94; }
+
 .gn-subtab.active { background: #6d4f96; color: #fff; }
+
 .gn-schedule { max-width: 900px; }
+
 .gn-letter-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
+
 .gn-letter-toolbar .gn-card-title { margin-bottom: 4px; }
+
 .gn-letter-card { padding: 16px 20px; }
+
 .gn-letter-head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 0; border: none;
+
   background: none; font: inherit; font-size: 15px; text-align: left; color: #4a3a6a; cursor: pointer; }
+
 .gn-letter-head:hover strong { color: #6d4f96; }
+
 .gn-letter-caret { flex: none; font-size: 20px; line-height: 1; color: #6d4f96; transition: transform .15s; }
+
 .gn-letter-caret.open { transform: rotate(90deg); }
+
 .gn-letter-summary { flex: 1; font-size: 12px; font-weight: 400; color: #9a8fae; }
+
 .gn-letter-body { padding-top: 16px; }
+
 .gn-letter-badge { padding: 2px 9px; border-radius: 999px; background: #f0ecf5; color: #8b7fa0; font-size: 12px; }
+
 .gn-letter-badge.active { background: #e7f7ef; color: #12805d; }
+
 .gn-letter-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; flex-wrap: wrap; }
+
 .gn-letter-test, .gn-letter-buttons { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
 .gn-letter-test .gn-input { min-width: 220px; }
+
 .gn-settings { max-width: 1000px; }
+
 .gn-form-card { padding: 20px 22px; margin-bottom: 16px; border: 1px solid #efe9f6; border-radius: 12px;
+
   background: linear-gradient(180deg, #fdfbff, #fff); }
+
 .gn-card-title { margin: 0 0 16px; font-size: 15px; color: #4a3a6a; font-weight: 600; }
+
 .gn-card-title.gn-mt { margin-top: 26px; }
+
 .gn-field-row { display: flex; flex-direction: column; gap: 7px; margin-bottom: 16px; }
+
 .gn-field-row > label:first-child { font-weight: 600; font-size: 13px; color: #6b5a80; }
+
 .gn-unit { font-weight: 400; color: #b6aec6; }
+
 .gn-switch-line { display: flex !important; align-items: center; gap: 7px; font-weight: 400 !important;
+
   font-size: 13px !important; color: #9a8fae !important; cursor: pointer; }
+
 .gn-switch-line input { width: 16px; height: 16px; accent-color: #6d4f96; margin: 0; }
+
 .gn-switch-line span.on { color: #4a3a6a; font-weight: 600; }
+
 .gn-field-row input[type="checkbox"] { width: 16px; height: 16px; }
+
 .gn-help { color: #9a8fae; font-size: 12px; line-height: 1.6; }
+.gn-upload-zone { position: relative; display: inline-flex; align-items: center; gap: 10px;
+  max-width: 100%; padding: 7px 10px; border: 1px dashed #cbb9e0; border-radius: 10px;
+  background: #faf7fd; color: #4a3a6a; }
+.gn-upload-zone:hover { border-color: #9e83c4; background: #f6f0fc; }
+.gn-upload-zone.busy { opacity: .7; cursor: wait; }
+.gn-upload-file { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; z-index: 2; }
+.gn-upload-btn { flex: none; padding: 6px 12px; border-radius: 8px; background: #6d4f96; color: #fff; font-size: 12px; font-weight: 600; }
+.gn-upload-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.gn-upload-status { flex: none; font-size: 11px; color: #9a8fae; }
+.gn-upload-test { display: flex; flex-direction: column; gap: 6px; margin: 14px 0;
+  padding: 12px 14px; border-radius: 10px; background: #faf7fd; color: #4a3a6a; font-size: 13px; }
+.gn-fallback-path { margin-top: 14px; padding-top: 12px; border-top: 1px solid #efe9f6; }
+.gn-fallback-path p { margin: 0; color: #6d4f96; font-size: 13px; font-weight: 600; }
+
+
 
 /* 开关卡片：两个开关并排，各自说明 */
+
 .gn-switch-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 18px; }
+
 .gn-switch-cell { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+
   padding: 13px 15px; border: 1px solid #ebe4f3; border-radius: 10px; background: #fcfaff; }
+
 .gn-switch-meta { display: flex; flex-direction: column; gap: 3px; }
+
 .gn-switch-meta b { font-size: 13px; color: #4a3a6a; font-weight: 600; }
+
 .gn-switch-meta span { font-size: 11px; color: #a79bb9; }
+
 .gn-quota-row { margin-top: 2px; }
+
 .gn-input--sm { max-width: 320px; }
+
 /* 名额模式切换 */
+
 .gn-mode-switch { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+
 .gn-mode-btn { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; text-align: left;
+
   padding: 13px 15px; border: 1px solid #e7dff0; border-radius: 10px; background: #fff;
+
   cursor: pointer; transition: border-color .15s, background .15s; }
+
 .gn-mode-btn b { font-size: 13px; color: #4a3a6a; }
+
 .gn-mode-btn span { font-size: 11px; color: #a79bb9; }
+
 .gn-mode-btn:hover { border-color: #b9a5d1; }
+
 .gn-mode-btn.active { border-color: #6d4f96; background: #f5f0fb; box-shadow: inset 0 0 0 1px #6d4f96; }
+
 .gn-mode-btn.active b { color: #6d4f96; }
+
 /* 白名单标题旁：已报名人数 + 名额总数 */
+
 .gn-quota-total { display: inline-block; vertical-align: middle; margin-left: 8px;
+
   font-size: 12px; font-weight: 500; color: #6d4f96;
+
   background: #f0eaf7; padding: 3px 11px; border-radius: 12px; }
+
 .gn-quota-total--ghost { color: #8a7fa8; background: #f7f3fb; }
+
 .gn-warn { color: #c24747; }
 
+
+
 /* 内容交换：与设置页共用同一套卡片语言 */
+
 .gn-swap-help { margin: 0; flex: 1 1 320px; min-width: 0; }
+
 .gn-swap-bar { display: flex; align-items: center; gap: 12px; margin: 0 0 14px; flex-wrap: wrap; }
+
 .gn-swap-stat { font-size: 12px; color: #6d4f96; background: #f0eaf7; padding: 4px 11px; border-radius: 12px; }
+
 .gn-swap-stat b { font-size: 14px; margin: 0 2px; }
+
 .gn-swap-note { font-size: 12px; color: #a79bb9; }
+
 .gn-swap-list { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+
 .gn-swap-card { display: flex; flex-direction: column; padding: 15px 16px; border: 1px solid #e7ddf2;
+
   border-radius: 11px; background: linear-gradient(160deg, #fcfaff, #fff);
+
   box-shadow: 0 1px 3px rgba(80, 50, 120, .04); }
+
 .gn-swap-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+
 .gn-swap-who { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+
 .gn-swap-to { font-size: 13px; font-weight: 600; color: #4a3a6a; }
+
 .gn-swap-meta { font-size: 11px; color: #a79bb9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 .gn-swap-input { width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; line-height: 1.75;
+
   color: #3b3450; padding: 10px 11px; border: 1px solid #ddd6e8; border-radius: 9px; background: #fff;
+
   outline: none; resize: vertical; transition: border-color .15s; }
+
 .gn-swap-input:focus { border-color: #a98fc7; box-shadow: 0 0 0 3px rgba(169,143,199,.14); }
+
 .gn-swap-foot { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+
 .gn-swap-state { font-size: 11px; color: #a79bb9; }
+
 .gn-swap-state.dirty { color: #c24747; }
+
 @media (max-width: 900px) { .gn-swap-list { grid-template-columns: 1fr; } }
 
+
+
 /* 发信邮箱「负责的学校」下拉多选 */
+
 .gn-school-dd { position: relative; max-width: 520px; }
+
 .gn-dd-trigger { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+
   width: 100%; height: 38px; padding: 0 12px; font: inherit; font-size: 13px; text-align: left;
+
   border: 1px solid #ddd6e8; border-radius: 8px; background: #fff; color: #3b3450; cursor: pointer; }
+
 .gn-dd-trigger:hover { border-color: #b9a5d1; }
+
 .gn-dd-trigger.open { border-color: #a98fc7; box-shadow: 0 0 0 3px rgba(169,143,199,.14); }
+
 .gn-dd-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 .gn-dd-text.muted { color: #a79bb9; }
+
 .gn-dd-arrow { flex: none; color: #a79bb9; font-size: 12px; transition: transform .15s; }
+
 .gn-dd-trigger.open .gn-dd-arrow { transform: rotate(180deg); }
+
 .gn-dd-panel { position: absolute; z-index: 30; left: 0; right: 0; top: calc(100% + 6px);
+
   background: #fff; border: 1px solid #e5ddef; border-radius: 10px; padding: 10px;
+
   box-shadow: 0 16px 44px rgba(74,58,106,.16); }
+
 .gn-dd-panel--up { top: auto; bottom: calc(100% + 6px); }
+
 .gn-dd-search { width: 100%; min-width: 0; margin-bottom: 8px; }
+
 .gn-dd-chosen { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+
 .gn-dd-tag { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 12px;
+
   background: #f0eaf7; color: #6d4f96; font-size: 12px; }
+
 .gn-dd-tag-x { border: none; background: none; padding: 0; color: #8a7fa8; cursor: pointer; font-size: 13px; line-height: 1; }
+
 .gn-dd-tag-x:hover { color: #d13e43; }
+
 .gn-dd-list { max-height: 240px; overflow-y: auto; }
+
 .gn-dd-item { display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 7px; cursor: pointer; }
+
 .gn-dd-item:hover { background: #faf7fd; }
+
 .gn-dd-item.sel { background: #f5f0fb; }
+
 .gn-dd-item input { width: 14px; height: 14px; margin: 0; flex: none; accent-color: #6d4f96; }
+
 .gn-dd-label { font-size: 13px; color: #4a3a6a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
 .gn-dd-sub { font-size: 11px; color: #a79bb9; margin-left: auto; white-space: nowrap;
+
   overflow: hidden; text-overflow: ellipsis; max-width: 45%; }
+
 .gn-school-quota.is-off { opacity: .45; }
+
 .gn-school-progress .gn-progress.is-off { opacity: .3; }
+
 .gn-console-link { display: inline-flex; align-items: center; height: 38px; font-size: 13px; color: #6d4f96; font-weight: 600; }
+
 .gn-console-link:hover { text-decoration: underline; }
+
 .gn-console-url { font-size: 11px; color: #8a7fa8; word-break: break-all; }
+
 .gn-status-box { margin-top: 20px; padding: 14px 16px; background: #f7f3fb; border-radius: 8px;
+
   font-size: 13px; line-height: 2; color: #5b5270; }
+
 .gn-test-row { display: flex; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
+
 .gn-two-col, .gn-three-col { display: grid; gap: 16px; }
+
 .gn-two-col { grid-template-columns: 1fr 1fr; }
+
 .gn-three-col { grid-template-columns: 1.4fr 0.6fr 1fr; }
+
 .gn-mt { margin-top: 18px; }
+
 .gn-wall-toolbar { display: flex; align-items: center; justify-content: space-between;
+
   gap: 12px; margin-bottom: 12px; }
+
 .gn-search-member { width: 340px; max-width: 70%; margin-bottom: 0; }
+
 .gn-wall-count { font-size: 12px; color: #9a8fae; white-space: nowrap; }
+
 .gn-wall-count b { color: #6d4f96; font-size: 15px; margin: 0 2px; }
+
 .gn-wall-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(212px, 1fr)); gap: 8px;
+
   margin-bottom: 4px; max-height: 264px; overflow-y: auto; padding-right: 2px; }
+
 .gn-wall-grid--sm { max-height: 180px; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
+
 .gn-wall-chip { display: flex; align-items: center; gap: 7px; padding: 8px 10px;
+
   border-radius: 9px; border: 1px solid #e5ddef; background: #fff; cursor: pointer;
+
   min-width: 0; box-sizing: border-box; transition: border-color .15s, background .15s; }
+
 .gn-wall-chip:hover { border-color: #b9a5d1; background: #fdfbff; }
+
 .gn-wall-chip.sel { border-color: #6d4f96; background: #f5f0fb; }
+
 .gn-wall-chip input { width: 14px; height: 14px; margin: 0; flex: none; accent-color: #6d4f96; }
+
 .gn-wall-chip span { font-size: 12px; font-weight: 500; color: #4a3a6a;
+
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; }
+
 .gn-wall-chip small { font-size: 11px; color: #a79bb9; text-align: right;
+
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1 1 auto; min-width: 0; }
 
+
+
 /* 已选学校卡片：名额 + 报名进度 */
+
 .gn-school-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+
   gap: 12px; margin-bottom: 18px; }
+
 .gn-school-card { padding: 14px 15px; border: 1px solid #e7ddf2; border-radius: 11px;
+
   background: linear-gradient(160deg, #fcfaff, #fff); box-shadow: 0 1px 3px rgba(80, 50, 120, .04); }
+
 .gn-school-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+
 .gn-school-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+
 .gn-school-name { font-size: 14px; font-weight: 600; color: #4a3a6a;
+
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
 .gn-school-full { font-size: 11px; color: #a79bb9;
+
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
 .gn-school-remove { flex: none; width: 22px; height: 22px; line-height: 20px; text-align: center;
+
   border: none; border-radius: 6px; background: #f5f0fa; color: #9a8fae;
+
   font-size: 16px; cursor: pointer; transition: background .15s, color .15s; }
+
 .gn-school-remove:hover { background: #fbe9e9; color: #c24747; }
+
 .gn-school-quota { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 12px 0 10px; }
+
 .gn-school-quota label { font-size: 12px; color: #6b5a80; font-weight: 600; white-space: nowrap; }
+
 .gn-quota-input { width: 110px; padding: 6px 10px; text-align: right; }
+
 .gn-school-progress { display: flex; align-items: center; gap: 10px; }
+
 .gn-school-progress .gn-progress { flex: 1; margin-top: 0; }
+
 .gn-school-count { flex: none; font-size: 11px; color: #8a7fa8; white-space: nowrap; }
+
 .gn-school-count b { color: #6d4f96; font-size: 13px; }
+
 .gn-school-empty { grid-column: 1 / -1; padding: 14px; border: 1px dashed #e0d6ec;
+
   border-radius: 10px; margin: 0; }
 
+
+
 /* 添加学校选择器 */
+
 .gn-add-school { padding: 14px 15px; border: 1px dashed #ddd2ec; border-radius: 11px; background: #fcfbfe; }
+
 .gn-add-label { display: block; font-size: 13px; font-weight: 600; color: #6b5a80; margin-bottom: 10px; }
+
 .gn-add-controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+
 .gn-search-member { width: 240px; max-width: 100%; }
+
 .gn-school-select { flex: 1; min-width: 220px; }
+
 /* 添加学校：与发信邮箱同款下拉，替换原生 select 的系统弹层 */
+
 .gn-add-dd { flex: 1; min-width: 260px; max-width: none; }
+
 .gn-dd-item--btn { width: 100%; border: none; background: none; font: inherit; text-align: left; cursor: pointer; }
+
 .gn-dd-item--btn.sel { background: #f5f0fb; }
-.gn-text-row { display: grid; grid-template-columns: 220px 1fr; gap: 14px; padding: 12px 0;
-  border-bottom: 1px solid #f1edf6; align-items: start; }
-/* 隐私说明整段正文：独占一行，方便长文编辑 */
-.gn-text-group-title { margin: 18px 0 4px; font-size: 14px; font-weight: 600; color: #4a3a6a; }
-.gn-text-group-title:first-of-type { margin-top: 4px; }
-.gn-text-row--wide { grid-template-columns: 180px 1fr; }
-.gn-text-row--wide .gn-text-input { min-height: 300px; line-height: 1.7; font-size: 12.5px; }
-.gn-text-label { display: flex; flex-direction: column; gap: 3px; }
+
+.gn-text-section { margin: 12px 0; border: 1px solid #e9e2f2; border-radius: 12px;
+  background: #fcfaff; overflow: hidden; }
+.gn-text-section-head { display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 14px; cursor: pointer; list-style: none; color: #4a3a6a;
+  font-size: 13.5px; font-weight: 600; }
+.gn-text-section-head::-webkit-details-marker { display: none; }
+.gn-text-section-head::before { content: "›"; margin-right: 8px; color: #9a8fae; transition: transform .18s; }
+.gn-text-section[open] .gn-text-section-head::before { transform: rotate(90deg); }
+.gn-text-section-head span { flex: 1; }
+.gn-text-section-head small { font-size: 11px; font-weight: 400; color: #a193b8; }
+.gn-text-section[open] .gn-text-section-head { border-bottom: 1px solid #f1edf6; }
+.gn-text-section-body { padding: 4px 14px 12px; }
+.gn-text-row { display: grid; grid-template-columns: 170px 1fr 62px; gap: 12px; padding: 10px 0;
+  border-bottom: 1px solid #f4f0f8; align-items: start; }
+.gn-text-row:last-child { border-bottom: 0; }
+.gn-text-row--wide .gn-text-input { min-height: 240px; line-height: 1.7; font-size: 12.5px; }
+.gn-text-label { padding-top: 9px; }
 .gn-text-label span { font-size: 13px; font-weight: 600; color: #6b5a80; }
+.gn-link { align-self: flex-start; margin-top: 10px; padding: 0; border: none; background: none;
+  color: #6d4f96; font-size: 11px; cursor: pointer; white-space: nowrap; }
+
+.gn-text-input { min-height: 300px; line-height: 1.7; font-size: 12.5px; }
+
+.gn-text-label { display: flex; flex-direction: column; gap: 3px; }
+
+.gn-text-label span { font-size: 13px; font-weight: 600; color: #6b5a80; }
+
 .gn-text-label code { font-size: 11px; color: #a193b8; }
+
 .gn-link { align-self: flex-start; padding: 0; border: none; background: none; color: #6d4f96;
+
   font-size: 11px; cursor: pointer; }
+
 .gn-text-input { width: 100%; font: inherit; font-size: 13px; padding: 8px 10px; border: 1px solid #ddd6e8;
+
   border-radius: 8px; outline: none; resize: vertical; color: #3b3450; }
+
 .gn-text-input:focus { border-color: #a98fc7; }
+
+.gn-school-stats { display: flex; flex-direction: column; gap: 10px; margin: 12px 0 4px; }
+.gn-school-stat { box-sizing: border-box; width: 100%; border: 1px solid #e5dcf0;
+  border-radius: 10px; background: #faf7fd; }
+.gn-school-stat-summary { display: flex; align-items: center; gap: 12px; padding: 10px 14px;
+  cursor: pointer; list-style: none; }
+.gn-school-stat-summary::-webkit-details-marker { display: none; }
+.gn-school-stat-name { display: flex; flex: 1 1 auto; align-items: center; gap: 8px; min-width: 0; }
+.gn-school-stat-avatar { width: 28px; height: 28px; flex: none; display: flex; align-items: center;
+  justify-content: center; border-radius: 8px; font-size: 12px; font-weight: 700; color: #6d4f96;
+  background: #eee6f7; border: 1px solid #ddd0ee; }
+.gn-school-stat-avatar-img { object-fit: cover; border-radius: 50%; }
+.gn-school-stat-name strong { max-width: 180px; font-size: 13px; color: #4a3a6a;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gn-school-stat-metrics { display: flex; gap: 18px; flex: none; }
+.gn-school-stat-metrics div { min-width: 48px; display: flex; flex-direction: column;
+  align-items: flex-end; gap: 2px; }
+.gn-school-stat-metrics span { font-size: 10.5px; color: #9a8fae; white-space: nowrap; }
+.gn-school-stat-metrics b { font-size: 16px; line-height: 1; color: #4a3a6a;
+  font-variant-numeric: tabular-nums; }
+.gn-school-stat-caret { flex: none; font-size: 20px; line-height: 1; color: #9a8fae;
+  transition: transform .15s; }
+.gn-school-stat[open] .gn-school-stat-caret { transform: rotate(90deg); }
+.gn-school-stat-members { padding: 0 14px 14px; border-top: 1px solid #efe9f6; }
+.gn-school-stat-members .gn-table { margin-top: 10px; }
 .gn-account { padding: 16px; margin-bottom: 14px; border: 1px solid #e5dcf0; border-radius: 10px;
+
   background: #faf7fd; }
+
 .gn-account-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; color: #4a3a6a; }
 
+
+
 /* 交换信件池与分发配置 */
+
 .gn-stat-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 14px 0; }
+
 .gn-stat-card { display: flex; flex-direction: column; gap: 6px; padding: 16px; border: 1px solid #e5dcf0;
+
   border-radius: 10px; background: #faf7fd; }
+
 .gn-stat-card span { font-size: 12px; color: #8f8298; }
+
 .gn-stat-card strong { font-size: 24px; color: #4a3a6a; }
+
 .gn-assign-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+
 .gn-select-ex { min-width: 0; flex: 1 1 60%; height: 34px; padding: 0 10px; border: 1px solid #d8cbec;
+
   border-radius: 7px; background: #fff; color: #4a3a6a; font-size: 12px; outline: none;
+
   appearance: none; -webkit-appearance: none;
+
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2 4.5 L6 8.5 L10 4.5' stroke='%236d4f96' stroke-width='1.6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");
+
   background-repeat: no-repeat; background-position: right 10px center; padding-right: 28px;
+
   transition: border-color .15s, box-shadow .15s; }
+
 .gn-select-ex:hover { border-color: #b9a5d1; }
+
 .gn-select-ex:focus { border-color: #6d4f96; box-shadow: 0 0 0 3px rgba(109,79,150,.12); }
+
 .gn-select-ex--short { flex: 0 0 116px; }
+
 .gn-assign-row .gn-add-btn { flex: 0 0 auto; }
+
 .gn-assign-row .gn-sel-wrap { flex: 1 1 55%; min-width: 120px; }
+
 .gn-assign-row .gn-sel-wrap-short { flex: 0 0 116px; min-width: 116px; }
+
 .gn-assign-list { display: flex; flex-wrap: wrap; gap: 6px; }
+
 .gn-assign-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px;
+
   border: 1px solid #d8cbec; border-radius: 12px; background: #f5f0fb;
+
   font-size: 11px; color: #5a4a72; }
+
 .gn-assign-chip button { border: none; background: none; color: #a88fb5; cursor: pointer; font-size: 14px; line-height: 1; }
 
+
+
 .gn-mode-row { display: flex; gap: 8px; margin-bottom: 6px; }
+
 .gn-mode-btn { padding: 6px 14px; border: 1px solid #d8cbec; border-radius: 6px; background: #fff;
+
   color: #6b5b83; cursor: pointer; font-size: 12px; }
+
 .gn-mode-btn.active { border-color: #6d4f96; background: #f2ebfa; color: #6d4f96; font-weight: 600; }
+
+.gn-send-preview { margin-top: 14px; padding: 14px; border: 1px solid #e5dcf0; border-radius: 10px; background: #fdfbff; }
+.gn-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.gn-preview-head > div { display: flex; flex-direction: column; gap: 4px; }
+.gn-preview-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow: auto; }
+.gn-preview-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px; align-items: center;
+  padding: 8px 10px; border-radius: 8px; background: #f7f3fb; font-size: 12px; }
+.gn-preview-who { color: #4a3a6a; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gn-preview-school { color: #8f8298; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gn-preview-row strong { color: #6d4f96; white-space: nowrap; }
+.gn-preview-warnings { display: flex; flex-direction: column; gap: 4px; margin-top: 10px;
+  padding: 10px 12px; border-radius: 8px; background: #fff7e6; color: #8a5a00; font-size: 12px; }
+.gn-preview-warnings b { font-size: 12px; }
 .gn-multi-dist { padding: 14px; border: 1px dashed #d8cbec; border-radius: 10px; background: #fcfaff; }
+
 .gn-multi-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; color: #4a3a6a; font-size: 13px; }
+
 .gn-task-letter { padding: 12px 14px; margin: 10px 0; border: 1px solid #e5dcf0; border-radius: 10px; background: #fff; }
+
 .gn-task-letter-head { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; color: #4a3a6a; font-size: 13px; }
+.gn-first-letter-tag { margin-left: auto; padding: 2px 9px; border-radius: 999px; background: #f0eaf7; color: #6d4f96; font-size: 11px; }
+
 .gn-row-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
 code { padding: 1px 5px; border-radius: 4px; background: #f2ebfa; color: #6d4f96; font-size: 11px; }
 
+
+
 /* 窄屏自适应：后台侧栏宽度有限，两/三列栅格与固定最小宽会撑破容器。
+
    宽屏（>900px）保持原布局不变，只在窄下来时收敛为单列 + 弹性宽。 */
+
 @media (max-width: 900px) {
+
   .gn-two-col, .gn-three-col { grid-template-columns: 1fr; }
+
   .gn-search, .gn-input { min-width: 0; width: 100%; }
+
   .gn-text-row, .gn-text-row--wide { grid-template-columns: 1fr; gap: 6px; }
+
   .gn-letter-head { flex-wrap: wrap; }
+
   .gn-letter-summary { order: 3; flex-basis: 100%; padding-left: 28px; }
+
 }
+
 </style>
+

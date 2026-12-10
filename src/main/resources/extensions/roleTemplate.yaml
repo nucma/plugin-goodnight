@@ -30,6 +30,11 @@ rules:
     resources: [ "plugins/unsubscribe" ]
     resourceNames: [ "PluginGoodnight" ]
     verbs: [ "get", "create" ]
+  # 候补通知：GET 取图形验证码，POST 登记邮箱（不占报名名额）
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/waitlist/captcha", "plugins/waitlist" ]
+    resourceNames: [ "PluginGoodnight" ]
+    verbs: [ "get", "create" ]
   # 发信台：网页 + 登录 + 业务接口（业务接口内部用授权码会话 token 二次校验）
   # PUT 请求在 Halo 里按「父资源 plugins/console + 末段作为对象名」鉴权，
   # 所以 update 必须挂在 plugins/console 上，否则 /console/content、/console/schedule 的保存会 403。
@@ -59,24 +64,28 @@ metadata:
       ["plugin:goodnight:view"]
 rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "signups", "goodnightschedules", "goodnightletters", "sendrecords", "unsubscribes" ]
+    resources: [ "signups", "goodnightschedules", "goodnightletters", "sendrecords", "unsubscribes", "goodnightwaitlists" ]
     verbs: [ "get", "list" ]
+  # 候补名单导出：GET /waitlist/-/export.csv
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "waitlist/-/export.csv" ]
+    verbs: [ "get" ]
   # 导出报名的动作端点：GET /signups/-/export.csv
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "signups/-/export.csv" ]
     verbs: [ "get" ]
   # 配置读取：GET /settings、GET /settings/text-labels
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "settings", "settings/text-labels", "letters", "unsubscribes", "stats" ]
+    resources: [ "settings", "settings/text-labels", "letters", "letters/preview", "waitlist", "unsubscribes", "stats", "stats/-/failures.csv" ]
     verbs: [ "get" ]
   # 单条任务测试发信：POST /letters/{name}/test
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "letters/test" ]
     verbs: [ "create" ]
-  # 内容交换：GET /signups/-/swap
+  # 上传正文后试发到 admin/support：POST /letters/{name}/upload-test
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "signups/-/swap" ]
-    verbs: [ "get" ]
+    resources: [ "letters/upload-test" ]
+    verbs: [ "create" ]
 ---
 apiVersion: v1alpha1
 kind: Role
@@ -93,16 +102,28 @@ metadata:
       ["role-template-goodnight-view"]
 rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "signups", "goodnightschedules", "goodnightletters", "exchangeletters" ]
+    resources: [ "signups", "goodnightschedules", "goodnightletters", "sendrecords" ]
     verbs: [ "update", "delete", "deletecollection" ]
+  # 清空发信统计：DELETE /stats
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "stats" ]
+    verbs: [ "delete" ]
   # 新增/删除定时晚安信任务：POST /letters、DELETE /letters/{name}
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "goodnightletters", "letters", "exchangeletters", "exchange-letters", "unsubscribes" ]
+    resources: [ "goodnightletters", "letters", "unsubscribes", "unsubscribes/-/restore" ]
     verbs: [ "create", "delete" ]
-  # 立即发送 / 测试邮件动作端点
+  # 测试邮件动作端点
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "signups/-/send-now", "mail/test" ]
+    resources: [ "mail/test" ]
     verbs: [ "create" ]
+  # 上传正文 / 选择回落通道 / 单条定时信立即发送
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "letters/upload-body", "letters/upload-channel", "letters/send-now", "waitlist/-/send" ]
+    verbs: [ "create" ]
+  # 候补名单删除：DELETE /waitlist/{name}
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "goodnightwaitlists", "waitlist" ]
+    verbs: [ "delete" ]
   # 配置保存：PUT /settings
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "settings" ]

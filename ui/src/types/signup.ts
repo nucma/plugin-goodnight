@@ -61,6 +61,9 @@ export interface GoodnightLetter {
   subject: string;
   body: string;
   html: boolean;
+  bodySource?: string;
+  uploadedFileName?: string;
+  dedicatedSender?: boolean;
   sent: boolean;
   message: string;
   nextRunAt: string;
@@ -77,15 +80,35 @@ export interface GoodnightLetter {
   uiId?: string;
 }
 
+/** 发信方案预览：预计人数 + 每人收到哪一封 */
+export interface LetterPreview {
+  total: number;
+  mode: "all" | "multi";
+  assignments: {
+    email: string;
+    nickname: string;
+    school: string;
+    letterIndex: number;
+    letterTitle: string;
+  }[];
+  warnings: string[];
+}
+
 /** 任务内的一封信 */
 export interface TaskLetter {
   title: string;
-  subject: string;
+  subject?: string;
   body: string;
-  sourceNickname: string;
-  sourceProvince: string;
-  sourceCity: string;
+  uploadedFileName?: string;
   enabled: boolean;
+}
+
+/** 候补通知登记 */
+export interface WaitlistView {
+  name: string;
+  email: string;
+  createdAt: string;
+  source: string;
 }
 
 /** 退订记录 */
@@ -158,4 +181,5 @@ export interface SendStats {
   totalRecords: number;
   byDay: { day: string; sent: number }[];
   byUser: { user: string; count: number }[];
+  bySchool: { school: string; signups: number; sent: number }[];
 }
