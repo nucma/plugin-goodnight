@@ -13,7 +13,13 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.util.Map;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -94,6 +100,14 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             .POST("/plugins/PluginGoodnight/signups", this::createSignup,
                 builder -> builder.operationId("CreateGoodnightSignup")
                     .description("提交晚安计划报名（公开）")
+                    .tag(tag))
+            .GET("/plugins/PluginGoodnight/waitlist/captcha", this::waitlistCaptcha,
+                builder -> builder.operationId("GetGoodnightWaitlistCaptcha")
+                    .description("候补登记的四位字母图形验证码（公开）")
+                    .tag(tag))
+            .POST("/plugins/PluginGoodnight/waitlist", this::createWaitlist,
+                builder -> builder.operationId("CreateGoodnightWaitlist")
+                    .description("名额满后登记候补邮箱（公开，不发邮件验证码）")
                     .tag(tag))
             .GET("/plugins/PluginGoodnight/unsubscribe", this::unsubscribePage,
                 builder -> builder.operationId("GoodnightUnsubscribePage")
@@ -185,7 +199,10 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 .contentType(MediaType.APPLICATION_JSON).bodyValue(new ErrorResponse(e.getMessage())))
             .onErrorResume(IllegalArgumentException.class, e -> ServerResponse.badRequest()
                 .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(new ErrorResponse(e.getMessage()))));
+                .bodyValue(new ErrorResponse(e.getMessage()))))
+            .onErrorResume(TooManyRequestsException.class, e -> ServerResponse.status(429)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())));
     }
 
     private Mono<ServerResponse> createSignup(ServerRequest request) {
@@ -228,7 +245,10 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 log.error("提交晚安计划报名失败", error);
                 return ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
                     .bodyValue(new ErrorResponse("提交失败，请稍后重试"));
-            }));
+            }))
+            .onErrorResume(TooManyRequestsException.class, e -> ServerResponse.status(429)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())));
     }
 
     /** 校墙白名单准入：名单为空表示不限制；非空时学校全称必须精确命中。 */
@@ -378,55 +398,179 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         return "perSchool".equalsIgnoreCase(cfg.getQuotaMode());
     }
 
+    /** 候补登记图形验证码：4 位大写字母，token 用 HMAC 签名，5 分钟内有效。 */
+    private static final SecureRandom CAPTCHA_RANDOM = new SecureRandom();
+    private static final String CAPTCHA_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+    private static final long CAPTCHA_TTL_SECONDS = 300;
+
+    private Mono<ServerResponse> waitlistCaptcha(ServerRequest request) {
+        var code = new StringBuilder(4);
+        for (int i = 0; i < 4; i++) {
+            code.append(CAPTCHA_ALPHABET.charAt(CAPTCHA_RANDOM.nextInt(CAPTCHA_ALPHABET.length())));
+        }
+        return setting.get().flatMap(cfg -> {
+            var expiry = String.valueOf(Instant.now().getEpochSecond() + CAPTCHA_TTL_SECONDS);
+            var token = expiry + "." + waitlistSign(code.toString() + "|" + expiry, cfg);
+            return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new CaptchaView(token, captchaSvg(code.toString())));
+        });
+    }
+
+    /** 候补登记：两次邮箱一致 + 图形验证码通过，登记到独立名单，不占报名名额。 */
+    private Mono<ServerResponse> createWaitlist(ServerRequest request) {
+        return request.bodyToMono(WaitlistRequest.class)
+            .defaultIfEmpty(new WaitlistRequest(null, null, null, null))
+            .flatMap(body -> {
+                var email = StringUtils.trimToNull(body.email());
+                var confirm = StringUtils.trimToNull(body.emailConfirm());
+                if (email == null || !isEmail(email)) {
+                    return Mono.error(new IllegalArgumentException("请填写正确的邮箱地址"));
+                }
+                if (confirm == null || !email.toLowerCase(Locale.ROOT)
+                    .equals(confirm.toLowerCase(Locale.ROOT))) {
+                    return Mono.error(new IllegalArgumentException("两次填写的邮箱不一致"));
+                }
+                var answer = body.captcha() == null ? "" : body.captcha().trim().toUpperCase(Locale.ROOT);
+                return isValidCaptchaToken(body.captchaToken(), answer)
+                    .flatMap(ok -> Boolean.TRUE.equals(ok)
+                        ? registerWaitlist(normalizeEmail(email))
+                        : Mono.error(new IllegalArgumentException("验证码错误或已过期，请重新输入")));
+            })
+            .onErrorResume(IllegalArgumentException.class, e -> ServerResponse.badRequest()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage() == null ? "提交失败" : e.getMessage())))
+            .onErrorResume(error -> {
+                log.warn("候补登记失败: {}", error.toString());
+                return ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorResponse("登记失败，请稍后重试"));
+            });
+    }
+
+    private Mono<ServerResponse> registerWaitlist(String normalized) {
+        var options = ListOptions.builder()
+            .andQuery(equal("spec.email", normalized)).build();
+        return client.listAll(GoodnightWaitlist.class, options, null).collectList()
+            .flatMap(existing -> {
+                if (!existing.isEmpty()) {
+                    return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(new OkView(true, "已登记，无需重复提交"));
+                }
+                var item = new GoodnightWaitlist();
+                var metadata = new Metadata();
+                metadata.setName("gn-wait-" + UUID.randomUUID().toString().replace("-", ""));
+                item.setMetadata(metadata);
+                var spec = new GoodnightWaitlist.Spec();
+                spec.setEmail(normalized);
+                spec.setCreatedAt(TIME_FORMATTER.format(Instant.now().atZone(ZONE_SHANGHAI)));
+                spec.setSource("quota-full");
+                item.setSpec(spec);
+                return client.create(item)
+                    .then(ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(new OkView(true, "已登记，下一轮开放会通知你")));
+            });
+    }
+
+    private Mono<Boolean> isValidCaptchaToken(String token, String answer) {
+        if (token == null || answer == null || answer.length() != 4) {
+            return Mono.just(false);
+        }
+        var parts = token.split("\\.", 2);
+        if (parts.length != 2) {
+            return Mono.just(false);
+        }
+        try {
+            var expiry = Long.parseLong(parts[0]);
+            if (expiry < Instant.now().getEpochSecond()) {
+                return Mono.just(false);
+            }
+            return setting.get().map(cfg -> {
+                var expected = waitlistSign(answer + "|" + parts[0], cfg);
+                return MessageDigest.isEqual(expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    parts[1].getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            });
+        } catch (NumberFormatException e) {
+            return Mono.just(false);
+        }
+    }
+
+    private static String waitlistSign(String payload, GoodnightSetting.BasicConfig cfg) {
+        var secret = cfg.getUnsubscribeSecret() == null || cfg.getUnsubscribeSecret().isBlank()
+            ? "nucma-goodnight-waitlist-2026" : cfg.getUnsubscribeSecret();
+        try {
+            var mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(java.nio.charset.StandardCharsets.UTF_8), "HmacSHA256"));
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(
+                mac.doFinal(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            throw new IllegalStateException("无法生成候补验证码签名", e);
+        }
+    }
+
+    private static String captchaSvg(String code) {
+        var noise = new StringBuilder();
+        for (int i = 0; i < 6; i++) {
+            var x1 = CAPTCHA_RANDOM.nextInt(110);
+            var y1 = CAPTCHA_RANDOM.nextInt(38);
+            var x2 = CAPTCHA_RANDOM.nextInt(110);
+            var y2 = CAPTCHA_RANDOM.nextInt(38);
+            noise.append("<line x1=\"").append(x1).append("\" y1=\"").append(y1)
+                .append("\" x2=\"").append(x2).append("\" y2=\"").append(y2)
+                .append("\" stroke='#cbb9e0' stroke-width='1' opacity='.7'/>");
+        }
+        var chars = new StringBuilder();
+        for (int i = 0; i < code.length(); i++) {
+            var rotate = CAPTCHA_RANDOM.nextInt(16) - 8;
+            chars.append("<text x='").append(15 + i * 25).append("' y='29' font-size='23' "
+                + "font-family='Georgia,serif' font-weight='700' fill='#5b4278' "
+                + "transform='rotate(").append(rotate).append(" ").append(15 + i * 25).append(" 24)'>")
+                .append(code.charAt(i)).append("</text>");
+        }
+        var svg = "<svg xmlns='http://www.w3.org/2000/svg' width='112' height='40' viewBox='0 0 112 40'>"
+            + "<rect width='112' height='40' rx='7' fill='#faf7fd'/>" + noise + chars + "</svg>";
+        return "data:image/svg+xml;base64,"
+            + Base64.getEncoder().encodeToString(svg.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
     /**
-     * 名额校验：两种模式互斥。
+     * 名额校验：两种模式互斥，与后台「名额模式（两种方式只能选一个）」一致。
      * <ul>
-     *   <li>total：只校验总名额，超限用 quotaFullMessage；</li>
-     *   <li>perSchool：只校验该校名额（单独配置优先、回落全局每校名额），
-     *       超限用 schoolQuotaFullMessage（引导联系校墙/申请加名额）。</li>
+     *   <li>perSchool：只查所选校墙（单独配置优先、回落 perSchoolQuota），总名额失效；</li>
+     *   <li>total：只查 totalQuota / totalUsed，满了用 quotaFullMessage。</li>
      * </ul>
      */
     private Mono<Void> ensureQuotaAvailable(SignupRequest body) {
-        return setting.get().flatMap(cfg -> {
-            final boolean perSchool = isPerSchool(cfg);
-            final String school = body.school();
-            final int limit;
-            if (perSchool) {
-                int quota = cfg.getPerSchoolQuota();
-                var overrides = cfg.getSchoolQuotas();
-                if (school != null && overrides != null && overrides.containsKey(school)) {
-                    var specific = overrides.get(school);
-                    quota = specific == null ? 0 : specific;
-                }
-                limit = quota;
-            } else {
-                limit = cfg.getTotalQuota();
-            }
-            if (limit <= 0) {
-                return Mono.empty(); // 不限
-            }
-            return client.listAll(Signup.class, null, null).collectList().flatMap(all -> {
-                long used;
-                if (perSchool && school != null) {
-                    used = all.stream()
-                        .filter(s -> s.getSpec() != null && school.equals(s.getSpec().getSchool()))
-                        .count();
-                } else if (!perSchool) {
-                    used = all.size();
-                } else {
+        return setting.get().flatMap(cfg -> client
+            .listAll(Signup.class, null, null).collectList()
+            .flatMap(all -> {
+                if (!isPerSchool(cfg)) {
+                    int totalQuota = cfg.getTotalQuota();
+                    if (totalQuota > 0 && all.size() >= totalQuota) {
+                        return Mono.<Void>error(new QuotaFullException(notBlank(
+                            cfg.getQuotaFullMessage(), "本次晚安计划报名名额已满，感谢你的热情支持！")));
+                    }
                     return Mono.empty();
                 }
-                if (used >= limit) {
-                    String msg = perSchool
-                        ? notBlank(cfg.getSchoolQuotaFullMessage(),
-                            "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。")
-                        : notBlank(cfg.getQuotaFullMessage(),
-                            "本次晚安计划报名名额已满，感谢你的热情支持！");
-                    return Mono.<Void>error(new QuotaFullException(msg));
+                if (body.school() != null) {
+                    int quota = cfg.getPerSchoolQuota();
+                    var overrides = cfg.getSchoolQuotas();
+                    if (overrides != null && overrides.containsKey(body.school())) {
+                        var specific = overrides.get(body.school());
+                        quota = specific == null ? 0 : specific;
+                    }
+                    if (quota > 0) {
+                        var school = body.school();
+                        long used = all.stream()
+                            .filter(s -> s.getSpec() != null && school.equals(s.getSpec().getSchool()))
+                            .count();
+                        if (used >= quota) {
+                            return Mono.<Void>error(new QuotaFullException(notBlank(
+                                cfg.getSchoolQuotaFullMessage(),
+                                "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。")));
+                        }
+                    }
                 }
                 return Mono.empty();
-            });
-        });
+            }));
     }
 
     private static Signup toEntity(SignupRequest body, String ip, String province, String city) {
@@ -455,7 +599,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         RateLimiter limiter = rateLimiterRegistry.rateLimiter(name, RATE_CONFIG);
         return source.transformDeferred(RateLimiterOperator.of(limiter))
             .onErrorResume(io.github.resilience4j.ratelimiter.RequestNotPermitted.class,
-                e -> Mono.error(new IllegalArgumentException("操作过于频繁，请稍后再试")));
+                e -> Mono.error(new TooManyRequestsException("操作过于频繁，请稍后再试")));
     }
 
     /** 取客户端 IP（直连 socket 地址；可信代理读 XFF 右值）。 */
@@ -480,17 +624,41 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         return value == null ? "" : value;
     }
 
+    /** 页面里即使有 {email} 也只显示遮罩形式，避免页面源码泄露完整邮箱。 */
+    private static String maskEmail(String email) {
+        var value = nz(email);
+        var at = value.indexOf('@');
+        if (at <= 0) return value.isEmpty() ? "" : value.charAt(0) + "***";
+        var name = value.substring(0, at);
+        var head = name.length() <= 2 ? name : name.substring(0, 2);
+        return head + "***" + value.substring(at);
+    }
+
     /** 退订确认页：令牌校验通过后渲染「确认 → 二次提醒 → 完成」的前端页面。 */
     private Mono<ServerResponse> unsubscribePage(ServerRequest request) {
+        var key = nz(request.queryParam("k").orElse(""));
         var email = nz(request.queryParam("email").orElse(""));
         var token = nz(request.queryParam("token").orElse(""));
+        // 新链接只带加密标识，不把邮箱放进 URL；旧链接继续兼容。
+        if (!key.isBlank()) {
+            return unsubscribeService.resolveEmail(key).flatMap(resolved -> {
+                if (resolved.isBlank()) {
+                    return ServerResponse.ok().contentType(MediaType.TEXT_HTML)
+                        .bodyValue(errorPage("退订链接无效", "链接已失效，请从最新一封邮件的底部重新打开。"));
+                }
+                var payload = "{\"k\":" + jsonString(key) + "}";
+                return setting.get().map(cfg -> unsubscribeHtml(cfg, resolved, payload))
+                    .flatMap(html -> ServerResponse.ok().contentType(MediaType.TEXT_HTML).bodyValue(html));
+            });
+        }
         return unsubscribeService.verify(email, token)
             .flatMap(ok -> {
                 if (!Boolean.TRUE.equals(ok)) {
                     return ServerResponse.ok().contentType(MediaType.TEXT_HTML)
                         .bodyValue(errorPage("退订链接无效", "链接已失效或邮箱不匹配，请从邮件底部的退订入口重新打开。"));
                 }
-                return setting.get().map(cfg -> unsubscribeHtml(cfg, email, token))
+                var payload = "{\"email\":" + jsonString(email) + ",\"token\":" + jsonString(token) + "}";
+                return setting.get().map(cfg -> unsubscribeHtml(cfg, email, payload))
                     .flatMap(html -> ServerResponse.ok().contentType(MediaType.TEXT_HTML).bodyValue(html));
             });
     }
@@ -500,32 +668,35 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         return request.bodyToMono(java.util.Map.class)
             .defaultIfEmpty(java.util.Map.of())
             .flatMap(body -> {
+                var key = nz(String.valueOf(body.getOrDefault("k", "")));
                 var email = nz(String.valueOf(body.getOrDefault("email", "")));
                 var token = nz(String.valueOf(body.getOrDefault("token", "")));
-                return unsubscribeService.verify(email, token)
-                    .flatMap(ok -> {
-                        if (!Boolean.TRUE.equals(ok)) {
-                            return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                                .bodyValue(new ErrorResponse("退订链接无效，请重新打开邮件底部的退订入口"));
-                        }
-                        return unsubscribeService.unsubscribe(email, "mail")
-                            .flatMap(done -> Boolean.TRUE.equals(done)
-                                ? ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                                    .bodyValue(new OkView(true, "退订成功"))
-                                : ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
-                                    .bodyValue(new ErrorResponse("退订失败，请稍后重试")));
-                    });
+                var resolved = key.isBlank()
+                    ? unsubscribeService.verify(email, token).flatMap(ok -> Mono.just(Boolean.TRUE.equals(ok) ? email : ""))
+                    : unsubscribeService.resolveEmail(key);
+                return resolved.flatMap(target -> {
+                    if (target.isBlank()) {
+                        return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                            .bodyValue(new ErrorResponse("退订链接无效，请重新打开邮件底部的退订入口"));
+                    }
+                    return unsubscribeService.unsubscribe(target, "mail")
+                        .flatMap(done -> Boolean.TRUE.equals(done)
+                            ? ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                                .bodyValue(new OkView(true, "退订成功"))
+                            : ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
+                                .bodyValue(new ErrorResponse("退订失败，请稍后重试")));
+                });
             })
             .onErrorResume(error -> ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorResponse("退订失败，请稍后重试")));
     }
 
     /** 拼出退订确认页 HTML：文案全部来自后台设置，二次提醒在前端两步切换。 */
-    private String unsubscribeHtml(GoodnightSetting.BasicConfig cfg, String email, String token) {
+    private String unsubscribeHtml(GoodnightSetting.BasicConfig cfg, String email, String payload) {
         var title = notBlank(cfg.getUnsubscribePageTitle(), "确认退订晚安计划");
         var bodyHtml = notBlank(cfg.getUnsubscribePageBody(),
-            "<p>你正在退订 <b>{email}</b> 的晚安计划邮件。</p>")
-            .replace("{email}", escapeHtml(email));
+            "<p>你正在退订晚安计划邮件。</p>")
+            .replace("{email}", escapeHtml(maskEmail(email)));
         var confirmText = notBlank(cfg.getUnsubscribeConfirmButton(), "确认退订");
         var cancelText = notBlank(cfg.getUnsubscribeCancelButton(), "先不退订");
         var warnTitle = notBlank(cfg.getUnsubscribeWarnTitle(), "再确认一次");
@@ -534,10 +705,6 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         var finalText = notBlank(cfg.getUnsubscribeFinalButton(), "我确定，退订");
         var doneTitle = notBlank(cfg.getUnsubscribeDoneTitle(), "已退订");
         var doneBody = notBlank(cfg.getUnsubscribeDoneBody(), "<p>愿你今晚依然好眠。</p>");
-        var payload = "{"
-            + "\"email\":" + jsonString(email) + ","
-            + "\"token\":" + jsonString(token)
-            + "}";
         var api = "/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/unsubscribe";
         return """
 <!DOCTYPE html>
@@ -686,6 +853,13 @@ h1{font-size:20px;color:#f4dfae}p{line-height:1.9;color:#ded6c6}
         }
     }
     public record ErrorResponse(String message) {}
+    public record CaptchaView(String token, String svg) {}
+    public record WaitlistRequest(String email, String emailConfirm, String captcha, String captchaToken) {}
+
+    /** 限流专用异常：转换成 429，不再让 Halo 报通用 500。 */
+    static class TooManyRequestsException extends RuntimeException {
+        TooManyRequestsException(String message) { super(message); }
+    }
 
     static class SchoolNotAllowedException extends RuntimeException {
         SchoolNotAllowedException(String message) { super(message); }

@@ -40,33 +40,25 @@ public final class GoodnightTexts {
         // 引言卡
         // 表单头
         m.put("form.title", "报名参与晚安计划");
-        m.put("form.desc", "留下联系方式，五个夜晚的来信，就从今晚开始。");
-        m.put("form.required", "<i>*</i> 为必填项 · 每晚 20:00 送达");
         // 字段
         m.put("field.email.title", "邮箱地址");
-        m.put("field.email.tip", "只用于这五封信，不会打扰你");
         m.put("field.email.ph", "用于接收这五封信");
         m.put("field.nick.title", "你的称呼");
-        m.put("field.nick.tip", "会出现在写给你的信里");
         m.put("field.nick.ph", "我们该怎样称呼你");
         m.put("field.wall.title", "所属校墙");
-        m.put("field.wall.tip", "来自联盟成员校墙，找不到可选「其他」");
         m.put("field.wall.ph", "输入校墙名称搜索…");
         m.put("field.wish.title", "寄出你的晚安");
-        m.put("field.wish.tip", "你的这句话，也许会成为某封信的开头");
+        m.put("field.wish.example", "示例：希望你能在新的一年里，依然保有勇气和温柔，每晚都能安心入睡。");
         m.put("field.wish.ph", "想说的话，都写在这里…");
         // 按钮与说明
         m.put("agree.text", "我已阅读并同意<a href=\"#\" data-gn-open=\"privacy\">《隐私说明》</a>，同意接收晚安计划邮件，并知晓每封邮件均可退订。");
         m.put("submit.text", "写下晚安 · 收下第一封信");
-        m.put("privacy.text", "邮箱信息受保护 · 随时可退订");
         // 隐私说明弹层
         m.put("privacy.linktext", "《隐私说明》");
         m.put("privacy.title", "隐私说明");
         m.put("privacy.meta", "生效日期：2026 年 11 月 23 日 · 全国高校自媒体联盟（NUCMA）");
         m.put("privacy.close", "我知道了");
         m.put("privacy.html", privacyHtml());
-        m.put("done.title", "报名成功");
-        m.put("done.desc", "12 月 27 日晚 20:00，第一封晚安会如约抵达。");
         // 报名成功庆祝层（全屏烟花）
         m.put("celebrate.title", "恭喜你报名成功！");
         m.put("celebrate.desc", "12 月 27 日晚 20:00，第一封晚安会如约抵达。<br>愿这个跨年，有人陪你一起入睡。");
@@ -74,7 +66,6 @@ public final class GoodnightTexts {
         m.put("modal.title", "验证邮箱");
         m.put("modal.sub.before", "验证码已发送至 ");
         m.put("modal.sub.after", "，填好后自动提交报名。");
-        m.put("modal.code.ph", "••••••");
         m.put("modal.cancel", "取消");
         m.put("modal.verify", "确认提交");
         m.put("modal.resend", "重新发送验证码");
@@ -82,14 +73,11 @@ public final class GoodnightTexts {
         // 校墙下拉
         m.put("wall.other", "其他 / 未列出");
         m.put("wall.empty", "没有匹配的校墙，可直接选「其他 / 未列出」");
-        m.put("wall.restricted.tip", "仅显示参与本次计划的校墙");
         // 通用提示
         m.put("err.email", "请填写正确的邮箱地址");
-        m.put("err.required", "请填写必填项");
+        m.put("err.wishMin", "寄出你的晚安至少写 20 字");
         m.put("err.code", "请填写 6 位验证码");
         m.put("err.network", "网络异常，请稍后重试");
-        m.put("msg.code.sent", "验证码已发送，请查收邮件");
-        m.put("msg.success", "报名成功");
         return m;
     }
 
@@ -137,69 +125,58 @@ public final class GoodnightTexts {
     }
 
     /** 后台文案面板里每个 key 的中文说明；按分组顺序。 */
+    /** 后台文案区的显示名：只写简短标签，分区由前端 UI 负责。 */
     public static Map<String, String> labels() {
         Map<String, String> m = new LinkedHashMap<>();
-        m.put("hero.eyebrow", "首屏 / 顶部小标签");
-        m.put("hero.title", "首屏 / 大标题");
-        m.put("hero.en", "首屏 / 英文副标题");
-        m.put("hero.lead", "首屏 / 导语（支持 HTML）");
-        m.put("hero.sig", "首屏 / 落款");
-        m.put("hero.slogan", "首屏 / 角落标语");
-        m.put("window.notStarted.title", "报名未开始 / 标题");
-        m.put("window.notStarted.desc", "报名未开始 / 说明（{time} 替换为开始时间）");
-        m.put("window.ended.title", "报名已结束 / 标题");
-        m.put("window.ended.desc", "报名已结束 / 说明（{time} 替换为结束时间）");
-        m.put("window.closed.title", "手动关闭 / 标题");
-        m.put("window.closed.desc", "手动关闭 / 说明");
-        m.put("window.countdown.prefix", "倒计时 / 前缀");
-        m.put("window.unit.day", "倒计时 / 单位「天」");
-        m.put("window.unit.hour", "倒计时 / 单位「时」");
-        m.put("window.unit.min", "倒计时 / 单位「分」");
-        m.put("window.unit.sec", "倒计时 / 单位「秒」");
-        m.put("form.title", "表单 / 标题");
-        m.put("form.desc", "表单 / 描述");
-        m.put("form.required", "表单 / 必填说明（支持 HTML）");
-        m.put("field.email.title", "字段 / 邮箱 标签");
-        m.put("field.email.tip", "字段 / 邮箱 提示");
-        m.put("field.email.ph", "字段 / 邮箱 占位");
-        m.put("field.nick.title", "字段 / 称呼 标签");
-        m.put("field.nick.tip", "字段 / 称呼 提示");
-        m.put("field.nick.ph", "字段 / 称呼 占位");
-        m.put("field.wall.title", "字段 / 校墙 标签");
-        m.put("field.wall.tip", "字段 / 校墙 提示");
-        m.put("field.wall.ph", "字段 / 校墙 占位");
-        m.put("field.wish.title", "字段 / 晚安内容 标签");
-        m.put("field.wish.tip", "字段 / 晚安内容 提示");
-        m.put("field.wish.ph", "字段 / 晚安内容 占位");
-        m.put("agree.text", "表单 / 同意条款（支持 HTML，链接用 data-gn-open=\"privacy\"）");
-        m.put("submit.text", "表单 / 提交按钮");
-        m.put("privacy.text", "表单 / 隐私说明");
-        m.put("privacy.linktext", "隐私说明 / 入口链接文字");
-        m.put("privacy.title", "隐私说明 / 弹层标题");
-        m.put("privacy.meta", "隐私说明 / 生效日期行");
-        m.put("privacy.close", "隐私说明 / 关闭按钮");
-        m.put("privacy.html", "隐私说明 / 全文（支持 HTML，较长）");
-        m.put("done.title", "成功页 / 标题");
-        m.put("done.desc", "成功页 / 说明");
-        m.put("celebrate.title", "成功庆祝层 / 大字标题");
-        m.put("celebrate.desc", "成功庆祝层 / 说明（支持 HTML）");
-        m.put("modal.title", "验证码弹窗 / 标题");
-        m.put("modal.sub.before", "验证码弹窗 / 前缀");
-        m.put("modal.sub.after", "验证码弹窗 / 后缀");
-        m.put("modal.code.ph", "验证码弹窗 / 输入框占位");
-        m.put("modal.cancel", "验证码弹窗 / 取消按钮");
-        m.put("modal.verify", "验证码弹窗 / 确认按钮");
-        m.put("modal.resend", "验证码弹窗 / 重发按钮");
-        m.put("modal.submitting", "验证码弹窗 / 提交中文案");
-        m.put("wall.other", "校墙 / 其他项");
-        m.put("wall.empty", "校墙 / 无匹配提示");
-        m.put("wall.restricted.tip", "校墙 / 白名单提示");
-        m.put("err.email", "提示 / 邮箱格式错误");
-        m.put("err.required", "提示 / 必填未填");
-        m.put("err.code", "提示 / 验证码位数错误");
-        m.put("err.network", "提示 / 网络异常");
-        m.put("msg.code.sent", "提示 / 验证码已发送");
-        m.put("msg.success", "提示 / 报名成功");
+        m.put("hero.eyebrow", "顶部小标签");
+        m.put("hero.title", "大标题");
+        m.put("hero.en", "英文副标题");
+        m.put("hero.lead", "导语（支持 HTML）");
+        m.put("hero.sig", "落款");
+        m.put("hero.slogan", "角落标语");
+        m.put("window.notStarted.title", "未开始标题");
+        m.put("window.notStarted.desc", "未开始说明（{time} = 开始时间）");
+        m.put("window.ended.title", "已结束标题");
+        m.put("window.ended.desc", "已结束说明（{time} = 结束时间）");
+        m.put("window.closed.title", "手动关闭标题");
+        m.put("window.closed.desc", "手动关闭说明");
+        m.put("window.countdown.prefix", "倒计时前缀");
+        m.put("window.unit.day", "单位：天");
+        m.put("window.unit.hour", "单位：时");
+        m.put("window.unit.min", "单位：分");
+        m.put("window.unit.sec", "单位：秒");
+        m.put("form.title", "表单标题");
+        m.put("field.email.title", "邮箱标签");
+        m.put("field.email.ph", "邮箱占位");
+        m.put("field.nick.title", "称呼标签");
+        m.put("field.nick.ph", "称呼占位");
+        m.put("field.wall.title", "校墙标签");
+        m.put("field.wall.ph", "校墙占位");
+        m.put("field.wish.title", "晚安内容标签");
+        m.put("field.wish.example", "晚安内容示例");
+        m.put("field.wish.ph", "晚安内容占位");
+        m.put("agree.text", "同意条款（支持 HTML）");
+        m.put("submit.text", "提交按钮");
+        m.put("privacy.linktext", "入口链接文字");
+        m.put("privacy.title", "弹层标题");
+        m.put("privacy.meta", "生效日期行");
+        m.put("privacy.close", "关闭按钮");
+        m.put("privacy.html", "弹层全文（支持 HTML）");
+        m.put("celebrate.title", "大字标题");
+        m.put("celebrate.desc", "说明（支持 HTML）");
+        m.put("modal.title", "标题");
+        m.put("modal.sub.before", "说明前缀");
+        m.put("modal.sub.after", "说明后缀");
+        m.put("modal.cancel", "取消按钮");
+        m.put("modal.verify", "确认按钮");
+        m.put("modal.resend", "重发按钮");
+        m.put("modal.submitting", "提交中文案");
+        m.put("wall.other", "其他项");
+        m.put("wall.empty", "无匹配提示");
+        m.put("err.email", "邮箱格式错误");
+        m.put("err.wishMin", "晚安内容不足 20 字");
+        m.put("err.code", "验证码位数错误");
+        m.put("err.network", "网络异常");
         return m;
     }
 

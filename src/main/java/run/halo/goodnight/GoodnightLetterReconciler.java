@@ -58,6 +58,11 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
             letter.setStatus(status);
         }
 
+        // 正在手动发送时不要碰这条扩展，避免和立即发送抢版本号导致重复投递
+        if (status.isSending()) {
+            return Result.doNotRetry();
+        }
+
         if (!spec.isEnabled() || status.isSent()) {
             var message = status.isSent() ? "已发送" : "定时任务已停用";
             if (status.getNextRunAt() != null || !message.equals(status.getMessage())) {

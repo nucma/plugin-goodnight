@@ -1,11 +1,16 @@
 package run.halo.goodnight;
 
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.time.Instant;
+import java.util.Base64;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Set;
+import javax.crypto.Cipher;
 import javax.crypto.Mac;
+import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -29,6 +34,10 @@ public class UnsubscribeService {
     /** 未配置密钥时的兜底值；后台设置可覆盖，改密钥会使旧链接失效（可接受）。 */
     private static final String DEFAULT_SECRET = "nucma-goodnight-unsubscribe-2026";
     private static final String HMAC_ALGORITHM = "HmacSHA256";
+    private static final String AES_ALGORITHM = "AES/GCM/NoPadding";
+    private static final int GCM_IV_LENGTH = 12;
+    private static final int GCM_TAG_LENGTH = 128;
+    private static final SecureRandom LINK_RANDOM = new SecureRandom();
 
     private final ReactiveExtensionClient client;
     private final GoodnightSetting setting;
@@ -38,17 +47,59 @@ public class UnsubscribeService {
         return secret().map(s -> sign(normalize(email), s));
     }
 
-    /** 生成邮件页底的退订链接（含邮箱与签名令牌）。baseUrl 为空时用站点默认地址。 */
+    /** 生成邮件页底的退订链接：只带加密标识，不把邮箱暴露在链接里。 */
     public Mono<String> unsubscribeUrl(String email, String baseUrl) {
         var root = baseUrl == null || baseUrl.isBlank()
             ? "https://nucma.cn" : baseUrl.replaceAll("/+$", "");
         var path = "/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/unsubscribe";
+        return secret()
+            .map(s -> root + path + "?k=" + encrypt(normalize(email), s))
+            .onErrorReturn(root + path);
+    }
+
+    /** 从加密标识还原邮箱；失败返回空串。 */
+    public Mono<String> resolveEmail(String key) {
+        if (key == null || key.isBlank()) return Mono.just("");
+        return secret()
+            .map(s -> decrypt(key.trim(), s))
+            .onErrorReturn("");
+    }
+
+    private static String encrypt(String email, String secret) {
         try {
-            var encoded = java.net.URLEncoder.encode(normalize(email), StandardCharsets.UTF_8);
-            return token(email).map(token -> root + path + "?email=" + encoded + "&token=" + token);
+            var iv = new byte[GCM_IV_LENGTH];
+            LINK_RANDOM.nextBytes(iv);
+            var cipher = Cipher.getInstance(AES_ALGORITHM);
+            cipher.init(Cipher.ENCRYPT_MODE, aesKey(secret), new GCMParameterSpec(GCM_TAG_LENGTH, iv));
+            var payload = cipher.doFinal(email.getBytes(StandardCharsets.UTF_8));
+            var combined = new byte[iv.length + payload.length];
+            System.arraycopy(iv, 0, combined, 0, iv.length);
+            System.arraycopy(payload, 0, combined, iv.length, payload.length);
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(combined);
         } catch (Exception e) {
-            return Mono.just(root + path);
+            throw new IllegalStateException("生成退订链接失败", e);
         }
+    }
+
+    private static String decrypt(String key, String secret) {
+        try {
+            var combined = Base64.getUrlDecoder().decode(key);
+            if (combined.length <= GCM_IV_LENGTH) return "";
+            var iv = new byte[GCM_IV_LENGTH];
+            var payload = new byte[combined.length - GCM_IV_LENGTH];
+            System.arraycopy(combined, 0, iv, 0, iv.length);
+            System.arraycopy(combined, iv.length, payload, 0, payload.length);
+            var cipher = Cipher.getInstance(AES_ALGORITHM);
+            cipher.init(Cipher.DECRYPT_MODE, aesKey(secret), new GCMParameterSpec(GCM_TAG_LENGTH, iv));
+            return new String(cipher.doFinal(payload), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static SecretKeySpec aesKey(String secret) throws Exception {
+        var digest = MessageDigest.getInstance("SHA-256");
+        return new SecretKeySpec(digest.digest(secret.getBytes(StandardCharsets.UTF_8)), "AES");
     }
 
     /** 校验令牌与邮箱是否匹配。 */

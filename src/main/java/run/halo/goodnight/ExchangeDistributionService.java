@@ -25,7 +25,7 @@ public class ExchangeDistributionService {
 
     /** 分发计划：邮箱（小写）→ 该收件人应收到的信件内容快照。 */
     public record Plan(Map<String, LetterSnapshot> byEmail) {
-        public record LetterSnapshot(String subject, String body, String sourceText) {}
+        public record LetterSnapshot(String subject, String body) {}
     }
 
     /** 从任务配置生成分发计划（纯内存，无需访问存储）。 */
@@ -79,21 +79,11 @@ public class ExchangeDistributionService {
     }
 
     private static Plan.LetterSnapshot snapshot(GoodnightLetter.Letter letter, String defaultSubject) {
-        var parts = new ArrayList<String>();
-        if (!nz(letter.getSourceProvince()).isEmpty()) {
-            parts.add(nz(letter.getSourceProvince()));
-        }
-        if (!nz(letter.getSourceCity()).isEmpty()
-            && !nz(letter.getSourceCity()).equals(nz(letter.getSourceProvince()))) {
-            parts.add(nz(letter.getSourceCity()));
-        }
-        var place = String.join("", parts);
-        var who = nz(letter.getSourceNickname());
-        var sourceText = "来自" + place + "的" + who + "来信";
-        var subject = letter.getSubject() == null || letter.getSubject().isBlank()
-            ? defaultSubject : letter.getSubject();
-        return new Plan.LetterSnapshot(subject == null ? "" : subject,
-            nz(letter.getBody()), sourceText);
+        /* 标题是给用户看的，作为邮件主题；署名等变量由信件正文自己写，后端不再拼装。 */
+        var title = nz(letter.getTitle());
+        var subject = !title.isEmpty() ? title
+            : (!nz(letter.getSubject()).isEmpty() ? nz(letter.getSubject()) : defaultSubject);
+        return new Plan.LetterSnapshot(subject == null ? "" : subject, nz(letter.getBody()));
     }
 
     private static String normalize(String email) {

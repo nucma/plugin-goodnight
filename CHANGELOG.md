@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## 0.0.26（2026-12-10）· 发信防重、方案预览、退订加密与后台总览（用户采纳项 1/2/3/4/6/7/8/11/12/15）
+
+- 【大】防重复发信：`GoodnightLetter.Status` 新增 `sending` 占位态；立即发信先占状态再投递，带最新版本号重试 5 次，第二次请求直接 409 且不再发第二封；定时协调器看到 `sending` 直接跳过，根治乐观锁冲突导致的重复投递。
+- 【中】发信方案预览：新增 `GET /letters/{name}/preview`，返回预计收件人数、逐人分配到第几封、以及检查提醒（无人可发、无启用信件、标题/正文为空、正文超 100KB、缺 `{{UNSUB_URL}}`）；后台写任务时就显示每位用户会收到哪一封。分发方式按当前启用信件数自动重算，一封=`all`、多封=`multi`，旧任务残留的 `multi` 标记不再生效。
+- 【中】退订链接不再暴露邮箱：`unsubscribeUrl` 改为只输出 `?k=<AES-GCM 密文>`，密钥由原退订密钥 SHA-256 派生，随机 IV，URL-safe Base64，不可篡改；旧 `email+token` 链接继续兼容。退订页与确认接口都认 `k`，页面只显示遮罩邮箱（如 `20***@qq.com`），提交载荷不再带明文邮箱。
+- 【中】测试发信走真实内容：`sendLetterTest` 取第一封启用信件的标题与正文，并生成真实退订链接，不再拿后台已隐藏的任务级正文或空退订占位符。
+- 【中】后台「总览」页：`SignupList.vue` 新增默认 Tab；顶部三卡改为参与校墙 / 报名人数 / 成功发信（全部按校墙汇总），校墙卡整行可展开，展开后按邮箱去重列出成员、状态与参与次数；删除「每日发信量」和独立「每人参与次数」。
+- 【中】失败名单下载：新增 `GET /stats/-/failures.csv`，统计页可下载失败明细。
+- 【小】「恢复发信」路由改为 `POST /unsubscribes/-/restore`，避开与 Halo 通用扩展 create 路由冲突导致的 500。
+- 【小】公开接口限流改抛 `TooManyRequestsException` 返回 429，不再 500。
+- 【小】下线旧的一键群发：删除 `POST /signups/-/send-now` 及对应按钮、API 与权限项；报名列表、任务、候补、退订删除后本地立即移除，不等刷新。
+- 【小】权限模板同步补齐 `letters/preview`、`stats/-/failures.csv`、`unsubscribes/-/restore`，移除旧 `signups/-/send-now`。
+- 【小】单测跟随接口签名更新，`./gradlew jar test` 全通过（28 项）。
+
 ## 0.0.24（2026-12-07）· 移除页面模板切换
 
 - 移除 `/page-template` 读写端点、`getPageTemplate/savePageTemplate`、`findGoodnightPage` 及相关 DTO 与权限声明；晚安页固定使用主题的原版模板。

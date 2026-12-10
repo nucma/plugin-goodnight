@@ -89,6 +89,12 @@ public class GoodnightMailService {
      */
     public Mono<SendResult> sendBatch(List<Signup> signups, String subject, String body,
                                       boolean rawHtml) {
+        return sendBatch(signups, subject, body, rawHtml, false);
+    }
+
+    /** dedicated=true 时只用独立 SMTP；失败即失败，不回落 Halo 通知中心。 */
+    public Mono<SendResult> sendBatch(List<Signup> signups, String subject, String body,
+                                      boolean rawHtml, boolean dedicated) {
         // 按邮箱去重，并记住该邮箱对应的报名信息（学校用于匹配发信账号，称呼用于抬头）
         Map<String, Signup.SignupSpec> emailToSpec = new LinkedHashMap<>();
         for (var s : signups) {
@@ -121,6 +127,10 @@ public class GoodnightMailService {
                             .flatMap(sentBySmtp -> {
                                 if (Boolean.TRUE.equals(sentBySmtp)) {
                                     return Mono.just(true);
+                                }
+                                // 上传正文的任务禁止回落：独立 SMTP 失败就按失败计，避免样式/正文被换掉或重复发信
+                                if (dedicated) {
+                                    return Mono.just(false);
                                 }
                                 // 回退：Halo 通知中心（模板按 mailSubject / mailBody 渲染）
                                 return emitOne(email, title, personalized, rawHtml)
@@ -273,6 +283,13 @@ public class GoodnightMailService {
      */
     public Mono<Boolean> sendLetterTest(String email, String school, String testName,
                                         String subject, String body, boolean rawHtml) {
+        return sendLetterTest(email, school, testName, subject, body, rawHtml, false);
+    }
+
+    /** dedicated=true 时只用独立 SMTP，发不出去直接返回 false，不静默改走 Halo 模板。 */
+    public Mono<Boolean> sendLetterTest(String email, String school, String testName,
+                                        String subject, String body, boolean rawHtml,
+                                        boolean dedicated) {
         if (!isEmail(email)) {
             return Mono.just(false);
         }
@@ -282,20 +299,32 @@ public class GoodnightMailService {
         spec.setEmail(to);
         spec.setSchool(school);
         spec.setNickname(testName == null || testName.isBlank() ? "同学" : testName.trim());
-        var content = personalize(body == null ? "" : body, spec);
-        var html = rawHtml ? content : wrapHtml(title, content);
-        return smtpMailService.sendOne(to, title, html, school)
-            .flatMap(sentBySmtp -> {
-                if (Boolean.TRUE.equals(sentBySmtp)) {
-                    return Mono.just(true);
-                }
-                return emitOne(to, title, content, rawHtml)
-                    .subscribeOn(Schedulers.boundedElastic())
-                    .timeout(SEND_TIMEOUT)
-                    .thenReturn(true)
-                    .onErrorResume(error -> {
-                        log.warn("定时信测试邮件派发失败: {}", error.toString());
-                        return Mono.just(false);
+        // 测试邮件也走真实占位符替换，管理员能直接看到退订链接/文案是否正常。
+        return setting.get()
+            .flatMap(cfg -> unsubscribeService.unsubscribeUrl(to, cfg.getSiteBaseUrl())
+                .defaultIfEmpty("")
+                .map(url -> new String[]{url, nz(cfg.getUnsubscribeMailText()), nz(cfg.getUnsubscribeHint())}))
+            .defaultIfEmpty(new String[]{"", "", ""})
+            .flatMap(unsub -> {
+                var content = personalize(body == null ? "" : body, spec,
+                    unsub[0], unsub[1], unsub[2]);
+                var html = rawHtml ? content : wrapHtml(title, content);
+                return smtpMailService.sendOne(to, title, html, school)
+                    .flatMap(sentBySmtp -> {
+                        if (Boolean.TRUE.equals(sentBySmtp)) {
+                            return Mono.just(true);
+                        }
+                        if (dedicated) {
+                            return Mono.just(false);
+                        }
+                        return emitOne(to, title, content, rawHtml)
+                            .subscribeOn(Schedulers.boundedElastic())
+                            .timeout(SEND_TIMEOUT)
+                            .thenReturn(true)
+                            .onErrorResume(error -> {
+                                log.warn("定时信测试邮件派发失败: {}", error.toString());
+                                return Mono.just(false);
+                            });
                     });
             })
             .onErrorResume(error -> {
