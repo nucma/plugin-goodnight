@@ -32,8 +32,11 @@ class UnsubscribeAndDistributionTest {
 
         var url = service.unsubscribeUrl("zhang@qq.com", "https://nucma.cn/").block();
         assertNotNull(url);
-        assertTrue(url.startsWith("https://nucma.cn/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/unsubscribe?email="));
-        assertTrue(url.contains("token=" + token));
+        var prefix = "https://nucma.cn/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/unsubscribe?k=";
+        assertTrue(url.startsWith(prefix), "退订链接不应再暴露邮箱");
+        assertFalse(url.contains("email="));
+        var key = url.substring(prefix.length());
+        assertEquals("zhang@qq.com", service.resolveEmail(key).block());
     }
 
     @Test
@@ -68,10 +71,10 @@ class UnsubscribeAndDistributionTest {
         var service = new ExchangeDistributionService();
         var plan = service.build(signups, spec).block();
         assertNotNull(plan);
-        assertTrue(plan.byEmail().get("fix@qq.com").sourceText().contains("甲"));
-        assertTrue(plan.byEmail().get("auto1@qq.com").sourceText().contains("丙"));
-        assertTrue(plan.byEmail().get("auto2@qq.com").sourceText().contains("甲"));
-        assertTrue(plan.byEmail().get("auto3@qq.com").sourceText().contains("乙"));
+        assertTrue(plan.byEmail().get("fix@qq.com").body().contains("甲"));
+        assertTrue(plan.byEmail().get("auto1@qq.com").body().contains("丙"));
+        assertTrue(plan.byEmail().get("auto2@qq.com").body().contains("甲"));
+        assertTrue(plan.byEmail().get("auto3@qq.com").body().contains("乙"));
         assertEquals(4, plan.byEmail().size(), "每位收件人恰好一封");
     }
 
@@ -85,7 +88,7 @@ class UnsubscribeAndDistributionTest {
         var client = mock(run.halo.app.extension.ExtensionClient.class);
         when(client.fetch(Signup.class, "s1")).thenReturn(java.util.Optional.of(ok));
         var mail = mock(GoodnightMailService.class);
-        when(mail.sendBatch(anyList(), any(), any())).thenReturn(Mono.just(
+        when(mail.sendBatch(anyList(), any(), any(), anyBoolean(), anyBoolean())).thenReturn(Mono.just(
             new GoodnightMailService.SendResult(1, 0, Map.of("keep@qq.com", true))));
         var unsubscribe = mock(UnsubscribeService.class);
         when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(Set.of("gone@qq.com")));
@@ -98,14 +101,14 @@ class UnsubscribeAndDistributionTest {
         assertEquals(1, result.total(), "退订者不应进入发信名单");
         assertEquals(1, result.sent());
         verify(mail).sendBatch(argThat(list -> list.size() == 1
-            && "keep@qq.com".equals(list.get(0).getSpec().getEmail())), any(), any());
+            && "keep@qq.com".equals(list.get(0).getSpec().getEmail())), any(), any(),
+            anyBoolean(), anyBoolean());
     }
 
     private static GoodnightLetter.Letter taskLetter(String title, String nickname) {
         var l = new GoodnightLetter.Letter();
         l.setTitle(title);
-        l.setBody("<p>" + title + "</p>");
-        l.setSourceNickname(nickname);
+        l.setBody("<p>" + nickname + "</p>");
         l.setSourceProvince("北京市");
         l.setEnabled(true);
         return l;

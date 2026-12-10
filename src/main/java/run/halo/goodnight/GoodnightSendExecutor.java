@@ -1,6 +1,7 @@
 package run.halo.goodnight;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -50,19 +51,125 @@ public class GoodnightSendExecutor {
         if (spec == null) {
             return Mono.just(new Result(0, 0, 0));
         }
+        var dedicated = spec.isDedicatedSender();
+        // 以当前启用的信件数重新决定发送方式，旧任务里残留的 distributionMode 不再生效。
+        var enabledLetters = spec.getLetters() == null ? List.<GoodnightLetter.Letter>of()
+            : spec.getLetters().stream().filter(l -> l != null && l.isEnabled()).toList();
+        var first = enabledLetters.isEmpty() ? null : enabledLetters.get(0);
+        var effectiveMode = enabledLetters.size() > 1 ? "multi" : "all";
+        var effectiveSubject = spec.getMailSubject();
+        var effectiveBody = spec.getMailBody();
+        if (first != null) {
+            if (first.getTitle() != null && !first.getTitle().isBlank()) {
+                effectiveSubject = first.getTitle();
+            } else if (first.getSubject() != null && !first.getSubject().isBlank()) {
+                effectiveSubject = first.getSubject();
+            }
+            if (first.getBody() != null && !first.getBody().isBlank()) {
+                effectiveBody = first.getBody();
+            }
+        }
+        final String subject = effectiveSubject;
+        final String body = effectiveBody;
         return recipients().flatMap(signups -> {
-            if (!"multi".equalsIgnoreCase(spec.getDistributionMode())) {
-                return send(signups, spec.getMailSubject(), spec.getMailBody(), spec.isHtml(), null);
+            if (!"multi".equals(effectiveMode)) {
+                return send(signups, subject, body, spec.isHtml(), dedicated, null);
             }
             return distributionService.build(signups, spec)
                 .flatMap(plan -> {
                     if (plan.byEmail().isEmpty()) {
-                        // 没有有效信件时回落任务默认正文，避免这一晚一封都发不出去
-                        return send(signups, spec.getMailSubject(), spec.getMailBody(), spec.isHtml(), null);
+                        // 没有有效信件时回落第一封/任务默认正文，避免这一晚一封都发不出去
+                        return send(signups, subject, body, spec.isHtml(), dedicated, null);
                     }
-                    return sendWithPlan(signups, plan, spec.isHtml());
+                    return sendWithPlan(signups, plan, spec.isHtml(), dedicated);
                 });
         });
+    }
+
+    /** 发信前预览：有多少人会收到，以及每个人会收到哪一封。 */
+    public record DistributionPreview(int total, String mode, List<Assignment> assignments,
+                                      List<String> warnings) {
+        public record Assignment(String email, String nickname, String school,
+                                 int letterIndex, String letterTitle) {}
+    }
+
+    /** 生成发信方案预览，不发送任何邮件。 */
+    public Mono<DistributionPreview> preview(GoodnightLetter letter) {
+        var spec = letter.getSpec();
+        if (spec == null) {
+            return Mono.just(new DistributionPreview(0, "all", List.of(), List.of("任务配置为空")));
+        }
+        var enabled = spec.getLetters() == null ? List.<GoodnightLetter.Letter>of()
+            : spec.getLetters().stream().filter(l -> l != null && l.isEnabled()).toList();
+        var mode = enabled.size() > 1 ? "multi" : "all";
+        return recipients().flatMap(signups -> {
+            var rows = new ArrayList<DistributionPreview.Assignment>();
+            var warnings = checkPreview(signups.size(), enabled);
+            if ("all".equals(mode)) {
+                var title = enabled.isEmpty() ? "" : letterTitle(enabled.get(0));
+                for (var signup : signups) {
+                    rows.add(assignment(signup, 0, title));
+                }
+                return Mono.just(new DistributionPreview(signups.size(), mode, rows, warnings));
+            }
+            return distributionService.build(signups, spec).map(plan -> {
+                for (var signup : signups) {
+                    var snapshot = plan.byEmail().get(normalize(signup.getSpec().getEmail()));
+                    var index = 0;
+                    for (var i = 0; i < enabled.size(); i++) {
+                        var one = enabled.get(i);
+                        if (snapshot != null
+                            && sameText(letterTitle(one), snapshot.subject())
+                            && sameText(one.getBody(), snapshot.body())) {
+                            index = i;
+                            break;
+                        }
+                    }
+                    rows.add(assignment(signup, index, letterTitle(enabled.get(index))));
+                }
+                return new DistributionPreview(signups.size(), mode, rows, warnings);
+            });
+        });
+    }
+
+    /** 发信前检查：把明显会导致发空信/显示异常的问题提前告诉管理员。 */
+    private static List<String> checkPreview(int recipients, List<GoodnightLetter.Letter> enabled) {
+        var warnings = new ArrayList<String>();
+        if (recipients == 0) warnings.add("当前没有可接收的报名者");
+        if (enabled.isEmpty()) warnings.add("没有启用的信件");
+        for (var i = 0; i < enabled.size(); i++) {
+            var one = enabled.get(i);
+            var label = "第 " + (i + 1) + " 封";
+            if (letterTitle(one).isBlank()) warnings.add(label + "没写标题");
+            var body = nz(one.getBody());
+            if (body.isBlank()) warnings.add(label + "正文是空的");
+            if (body.length() > 100 * 1024) warnings.add(label + "正文超过 100KB，部分邮箱可能显示不全");
+            if (!body.contains("{{UNSUB_URL}}")) warnings.add(label + "没有放退订链接占位符");
+        }
+        return warnings;
+    }
+
+    private static DistributionPreview.Assignment assignment(Signup signup, int index, String title) {
+        var spec = signup.getSpec();
+        return new DistributionPreview.Assignment(
+            spec == null ? "" : nz(spec.getEmail()),
+            spec == null ? "" : nz(spec.getNickname()),
+            spec == null ? "" : nz(spec.getSchool()),
+            index, title);
+    }
+
+    private static String letterTitle(GoodnightLetter.Letter letter) {
+        if (letter.getTitle() != null && !letter.getTitle().isBlank()) return letter.getTitle();
+        if (letter.getSubject() != null && !letter.getSubject().isBlank()) return letter.getSubject();
+        return "";
+    }
+
+    private static boolean sameText(String a, String b) {
+        return (a == null ? "" : a).equals(b == null ? "" : b);
+    }
+
+    private static String nz(String value) {
+        return value == null ? "" : value;
     }
 
     /** 拉取有效报名并排除全部退订邮箱。 */
@@ -83,6 +190,11 @@ public class GoodnightSendExecutor {
     /** 统一发信：同一正文给所有人，按邮箱去重，逐封替换占位符。 */
     private Mono<Result> send(List<Signup> signups, String subject, String body,
                               boolean rawHtml, Map<String, String> unused) {
+        return send(signups, subject, body, rawHtml, false, unused);
+    }
+
+    private Mono<Result> send(List<Signup> signups, String subject, String body,
+                              boolean rawHtml, boolean dedicated, Map<String, String> unused) {
         if (signups.isEmpty()) {
             return Mono.just(new Result(0, 0, 0));
         }
@@ -95,8 +207,8 @@ public class GoodnightSendExecutor {
         var title = subject == null || subject.isBlank() ? "今晚，也祝你晚安 · 全国高校自媒体联盟" : subject;
         // 普通模式沿用旧三参签名（兼容既有调用与测试）；HTML 模式走四参原样发送。
         var sendMono = rawHtml
-            ? mailService.sendBatch(signups, title, bodyText, true)
-            : mailService.sendBatch(signups, title, bodyText);
+            ? mailService.sendBatch(signups, title, bodyText, true, dedicated)
+            : mailService.sendBatch(signups, title, bodyText, false, dedicated);
         return sendMono
             .flatMap(sendResult -> finish(signups, sendResult.outcomes(),
                 sendResult.sent(), sendResult.failed(), "", "", ""));
@@ -105,6 +217,11 @@ public class GoodnightSendExecutor {
     /** 按分发计划发信：每封可能主题/正文/署名不同，逐封单独发送。 */
     private Mono<Result> sendWithPlan(List<Signup> signups, ExchangeDistributionService.Plan plan,
                                       boolean rawHtml) {
+        return sendWithPlan(signups, plan, rawHtml, false);
+    }
+
+    private Mono<Result> sendWithPlan(List<Signup> signups, ExchangeDistributionService.Plan plan,
+                                      boolean rawHtml, boolean dedicated) {
         if (signups.isEmpty()) {
             return Mono.just(new Result(0, 0, 0));
         }
@@ -119,10 +236,11 @@ public class GoodnightSendExecutor {
                         .map(Signup::getSpec).findFirst().orElse(null);
                     var subject = snapshot.subject().isBlank()
                         ? "今晚，也祝你晚安 · 全国高校自媒体联盟" : snapshot.subject();
-                    var body = snapshot.body().replace("{{SOURCE}}", snapshot.sourceText());
+                    var body = snapshot.body();
                     try {
                         var ok = Boolean.TRUE.equals(
-                            mailService.sendBatch(List.of(specOf(email, signups)), subject, body, rawHtml)
+                            mailService.sendBatch(List.of(specOf(email, signups)), subject, body,
+                                    rawHtml, dedicated)
                                 .map(r -> r.sent() > 0).block());
                         outcomes.put(email, ok);
                     } catch (Exception e) {
@@ -178,6 +296,7 @@ public class GoodnightSendExecutor {
                         var rs = new SendRecord.Spec();
                         rs.setEmail(normalize(spec.getEmail()));
                         rs.setNickname(spec.getNickname() == null ? "" : spec.getNickname());
+                        rs.setSchool(spec.getSchool() == null ? "" : spec.getSchool());
                         rs.setTaskName(taskName == null ? "" : taskName);
                         rs.setSubject(subject == null ? "" : subject);
                         rs.setLetterTitle(letterTitle == null ? "" : letterTitle);

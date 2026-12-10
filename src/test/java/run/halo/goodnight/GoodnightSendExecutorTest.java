@@ -40,7 +40,7 @@ class GoodnightSendExecutorTest {
         when(client.fetch(Signup.class, "ok-1")).thenReturn(Optional.of(ok));
         when(client.fetch(Signup.class, "bad-1")).thenReturn(Optional.of(bad));
         var mail = mock(GoodnightMailService.class);
-        when(mail.sendBatch(anyList(), any(), any())).thenReturn(Mono.just(
+        when(mail.sendBatch(anyList(), any(), any(), anyBoolean(), anyBoolean())).thenReturn(Mono.just(
             new GoodnightMailService.SendResult(1, 1,
                 Map.of("aa@qq.com", true, "bb@qq.com", false))));
 
@@ -73,7 +73,7 @@ class GoodnightSendExecutorTest {
         when(client.fetch(Signup.class, "x-1")).thenReturn(Optional.of(one));
         var mail = mock(GoodnightMailService.class);
         // 模拟 onErrorReturn：整批失败，outcomes 全 false
-        when(mail.sendBatch(anyList(), any(), any())).thenReturn(Mono.just(
+        when(mail.sendBatch(anyList(), any(), any(), anyBoolean(), anyBoolean())).thenReturn(Mono.just(
             new GoodnightMailService.SendResult(0, 1, Map.of("x@qq.com", false))));
 
         var unsubscribe = mock(UnsubscribeService.class);

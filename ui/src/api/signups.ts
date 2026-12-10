@@ -7,7 +7,9 @@ import type {
   GoodnightLetter,
   TaskLetter,
   UnsubscribeView,
+  WaitlistView,
   SendStats,
+  LetterPreview,
 } from "@/types/signup";
 
 const SIGNUPS_URL = "/apis/goodnight.plugin.halo.run/v1alpha1/signups";
@@ -122,35 +124,6 @@ export async function exportCsv(): Promise<void> {
   URL.revokeObjectURL(url);
 }
 
-export async function sendNow(subject?: string, body?: string): Promise<{
-  sent: number;
-  failed: number;
-  total: number;
-}> {
-  const { data } = await axiosInstance.post(
-    `${SIGNUPS_URL}/-/send-now`,
-    { subject: subject || null, body: body || null },
-    { headers: { "Content-Type": "application/json" } }
-  );
-  return data;
-}
-
-/** 内容交换：随机打乱报名内容后返回配对结果（不落库） */
-export interface SwapPair {
-  to: string;
-  school: string;
-  email: string;
-  wish: string;
-  /** 这条晚安来自哪条报名（改动写回该报名） */
-  name: string;
-  from: string;
-}
-
-export async function getSwapPairs(): Promise<SwapPair[]> {
-  const { data } = await axiosInstance.get(`${SIGNUPS_URL}/-/swap`);
-  return (data || []) as SwapPair[];
-}
-
 /** 修改整条报名记录（称呼/邮箱/学校/校墙/晚安内容）。先取回完整对象再整体写回，避免丢字段。 */
 export async function updateSignup(name: string, patch: {
   nickname?: string;
@@ -195,10 +168,53 @@ export async function getSchedule(): Promise<GoodnightSchedule | undefined> {
   }
 }
 
+/** 候补名单 */
+export async function listWaitlist(): Promise<WaitlistView[]> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/waitlist`);
+  return (data || []) as WaitlistView[];
+}
+
+export async function deleteWaitlist(name: string): Promise<void> {
+  await axiosInstance.delete(`${ADMIN_URL}/waitlist/${encodeURIComponent(name)}`);
+}
+
+export async function exportWaitlistCsv(): Promise<void> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/waitlist/-/export.csv`, {
+    responseType: "blob",
+  });
+  const url = URL.createObjectURL(new Blob([data], { type: "text/csv;charset=utf-8" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "goodnight-waitlist.csv";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export async function sendWaitlist(input: {
+  subject: string;
+  body: string;
+  html: boolean;
+}): Promise<{ sent: number; failed: number; total: number }> {
+  const { data } = await axiosInstance.post(`${ADMIN_URL}/waitlist/-/send`, input, {
+    headers: { "Content-Type": "application/json" },
+  });
+  return data;
+}
+
 /** 列出全部定时晚安信任务 */
 export async function listLetters(): Promise<GoodnightLetter[]> {
   const { data } = await axiosInstance.get(`${ADMIN_URL}/letters`);
   return (data || []) as GoodnightLetter[];
+}
+
+/** 预览这条任务会发给谁、每人收到哪一封 */
+export async function previewLetter(name: string): Promise<LetterPreview> {
+  const { data } = await axiosInstance.get(
+    `${ADMIN_URL}/letters/${encodeURIComponent(name)}/preview`
+  );
+  return data as LetterPreview;
 }
 
 /** 新增或更新一条任务（带 name 即为更新） */
@@ -210,6 +226,9 @@ export async function saveLetter(input: {
   subject: string;
   body: string;
   html: boolean;
+  bodySource?: string;
+  uploadedFileName?: string;
+  dedicatedSender?: boolean;
   distributionMode?: "all" | "multi";
   letters?: TaskLetter[];
   assignByEmail?: Record<string, number>;
@@ -227,6 +246,46 @@ export async function deleteLetter(name: string): Promise<void> {
 }
 
 /** 按单条任务内容发测试邮件到指定邮箱 */
+export async function uploadLetterBody(name: string, fileName: string, content: string): Promise<{
+  fileName: string; length: number; dedicatedSender: boolean;
+}> {
+  const { data } = await axiosInstance.post(
+    `${ADMIN_URL}/letters/${encodeURIComponent(name)}/upload-body`,
+    { fileName, content },
+    { headers: { "Content-Type": "application/json" } }
+  );
+  return data;
+}
+
+export async function testUploadedBody(name: string): Promise<{ admin: boolean; support: boolean }> {
+  const { data } = await axiosInstance.post(
+    `${ADMIN_URL}/letters/${encodeURIComponent(name)}/upload-test`,
+    {},
+    { headers: { "Content-Type": "application/json" } }
+  );
+  return data;
+}
+
+export async function setUploadedChannel(name: string, mode: "halo" | "close"): Promise<boolean> {
+  const { data } = await axiosInstance.post(
+    `${ADMIN_URL}/letters/${encodeURIComponent(name)}/upload-channel`,
+    { mode },
+    { headers: { "Content-Type": "application/json" } }
+  );
+  return data?.ok === true;
+}
+
+export async function sendLetterNow(name: string): Promise<{
+  sent: number; failed: number; total: number;
+}> {
+  const { data } = await axiosInstance.post(
+    `${ADMIN_URL}/letters/${encodeURIComponent(name)}/send-now`,
+    {},
+    { headers: { "Content-Type": "application/json" } }
+  );
+  return data;
+}
+
 export async function testLetter(name: string, email: string, testName?: string): Promise<boolean> {
   const { data } = await axiosInstance.post(
     `${ADMIN_URL}/letters/${encodeURIComponent(name)}/test`,
@@ -245,7 +304,7 @@ export async function listUnsubscribes(): Promise<UnsubscribeView[]> {
 /** 移出退订名单，恢复发信 */
 export async function removeUnsubscribe(email: string): Promise<boolean> {
   const { data } = await axiosInstance.post(
-    `${ADMIN_URL}/unsubscribes`,
+    `${ADMIN_URL}/unsubscribes/-/restore`,
     { email },
     { headers: { "Content-Type": "application/json" } }
   );
@@ -255,6 +314,26 @@ export async function removeUnsubscribe(email: string): Promise<boolean> {
 export async function getSendStats(): Promise<SendStats> {
   const { data } = await axiosInstance.get(`${ADMIN_URL}/stats`);
   return data as SendStats;
+}
+
+/** 清空发信统计（只删 SendRecord） */
+export async function clearSendStats(): Promise<void> {
+  await axiosInstance.delete(`${ADMIN_URL}/stats`);
+}
+
+/** 下载发信失败名单 CSV */
+export async function exportFailuresCsv(): Promise<void> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/stats/-/failures.csv`, {
+    responseType: "blob",
+  });
+  const url = URL.createObjectURL(new Blob([data], { type: "text/csv;charset=utf-8" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "晚安计划-发信失败名单.csv";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 export async function updateSchedule(spec: ScheduleSpec, version?: number): Promise<void> {

@@ -42,6 +42,15 @@ public class GoodnightLetter extends AbstractExtension {
         @Schema(description = "正文按完整 HTML 原样发送，不套插件信封外壳")
         private boolean html = false;
 
+        /** 正文来源：manual=后台手填；upload=上传 HTML/TXT 文件解析。 */
+        private String bodySource = "manual";
+
+        /** 上传文件名（仅记录，便于后台核对） */
+        private String uploadedFileName = "";
+
+        /** 上传正文后强制走独立 SMTP，失败不回落 Halo 通知中心，避免同一封信发两遍/样式变样。 */
+        private boolean dedicatedSender = false;
+
         /* ---------- 多封分发（一条任务里写多封，每人收一封） ---------- */
         @Schema(description = "分发模式：all=全部收同一封（默认）；multi=本任务多封分发")
         private String distributionMode = "all";
@@ -59,17 +68,20 @@ public class GoodnightLetter extends AbstractExtension {
     /** 任务内的一封信：正文与署名来源，分配时按序号定位。 */
     @Data
     public static class Letter {
-        @Schema(description = "信件标题（后台识别用）")
+        @Schema(description = "信件标题（用户可见，作为邮件主题）")
         private String title = "";
-        @Schema(description = "邮件主题（留空用任务主题）")
+        @Schema(description = "兼容旧配置：邮件主题（现在优先用 title）")
         private String subject = "";
-        @Schema(description = "正文（HTML，支持 {{NAME}} 与 {{SOURCE}} 占位符）")
+        @Schema(description = "正文（HTML；署名等变量由信件内容自己写）")
         private String body = "";
-        @Schema(description = "署名来源昵称（来自谁）")
+        @Schema(description = "上传文件名（仅后台识别）")
+        private String uploadedFileName = "";
+        /** 旧版署名字段，保留仅为兼容历史配置，后台不再展示、发信不再使用。 */
+        @Deprecated
         private String sourceNickname = "";
-        @Schema(description = "署名来源省份")
+        @Deprecated
         private String sourceProvince = "";
-        @Schema(description = "署名来源城市")
+        @Deprecated
         private String sourceCity = "";
         @Schema(description = "是否参与分发")
         private boolean enabled = true;
@@ -79,6 +91,9 @@ public class GoodnightLetter extends AbstractExtension {
     public static class Status {
         @Schema(description = "是否已发送")
         private boolean sent = false;
+
+        /** 正在发送中：防止并发点击/定时任务与立即发送重复投递同一封信。 */
+        private boolean sending = false;
 
         @Schema(description = "上次执行时间（ISO-8601）")
         private String lastRunAt;

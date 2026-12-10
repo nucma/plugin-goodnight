@@ -26,6 +26,8 @@ public class SendRecord extends AbstractExtension {
         private String email;
         @Schema(description = "收件人昵称")
         private String nickname;
+        @Schema(description = "所属学校全称（新版发信记录写入；旧记录按邮箱回查报名表）")
+        private String school;
         @Schema(description = "来源任务名")
         private String taskName;
         @Schema(description = "邮件主题")
