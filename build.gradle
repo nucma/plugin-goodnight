@@ -6,7 +6,7 @@ plugins {
 }
 
 group 'run.halo.goodnight'
-version '0.0.29'
+version '0.0.30'
 
 repositories {
     maven { url 'https://maven.aliyun.com/repository/public' }
