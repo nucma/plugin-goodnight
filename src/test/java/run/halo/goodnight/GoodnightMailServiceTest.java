@@ -116,4 +116,26 @@ class GoodnightMailServiceTest {
             argThat(html -> html.contains("0%,#6b4a7a") && html.contains("<p>96% 通过</p>")),
             eq("某大学"));
     }
+    @Test
+    void 动态分批按实际人数计算() {
+        var p120 = GoodnightMailService.batchPlan(120);
+        assertEquals(2, p120.batches());
+        assertEquals(60, p120.perBatch());
+        assertEquals(600_000, p120.gapMs());
+
+        var p300 = GoodnightMailService.batchPlan(300);
+        assertEquals(3, p300.batches());
+        assertEquals(100, p300.perBatch());
+        assertEquals(600_000, p300.gapMs());
+
+        var p480 = GoodnightMailService.batchPlan(480);
+        assertEquals(5, p480.batches());
+        assertEquals(96, p480.perBatch());
+        assertEquals(420_000, p480.gapMs());
+
+        var p1 = GoodnightMailService.batchPlan(1);
+        assertEquals(1, p1.batches());
+        assertEquals(0, p1.gapMs());
+    }
+
 }
