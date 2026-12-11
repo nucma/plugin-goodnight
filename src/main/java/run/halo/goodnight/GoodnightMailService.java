@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
@@ -34,6 +35,14 @@ public class GoodnightMailService {
     public static final String MAIL_RAW_REASON = "goodnight-mail-raw";
     static final String RECEIPT_EMAIL_ATTR = "receiptEmail";
     static final Duration SEND_TIMEOUT = Duration.ofSeconds(15);
+    /** 群发节奏：每封之间随机 3–5 秒，避免固定间隔像脚本；最后一封不等待。 */
+    static final long SEND_GAP_MIN_MS = 3000;
+    static final long SEND_GAP_MAX_MS = 5000;
+    /** 动态分批：目标 1 小时发完，每批最多 100 人，批间最多 10 分钟，抖动 ±30 秒。 */
+    static final int BATCH_MAX_SIZE = 100;
+    static final long BATCH_TARGET_MS = 3_600_000;
+    static final long BATCH_GAP_MAX_MS = 600_000;
+    static final long BATCH_GAP_JITTER_MS = 30_000;
     static final String DEFAULT_SUBJECT = "今晚，也祝你晚安 · 全国高校自媒体联盟";
 
     private static final Pattern EMAIL_PATTERN =
@@ -92,6 +101,19 @@ public class GoodnightMailService {
         return sendBatch(signups, subject, body, rawHtml, false);
     }
 
+    /** 按实际人数算分批：返回批数、每批人数、批间基础休息毫秒数。 */
+    static BatchPlan batchPlan(int total) {
+        if (total <= 0) return new BatchPlan(0, 0, 0);
+        var batches = Math.max(1, (total + BATCH_MAX_SIZE - 1) / BATCH_MAX_SIZE);
+        var perBatch = (total + batches - 1) / batches;
+        var gap = batches > 1
+            ? Math.min(BATCH_GAP_MAX_MS, Math.max(0, (BATCH_TARGET_MS - (long) total * 4000L) / (batches - 1)))
+            : 0;
+        return new BatchPlan(batches, perBatch, gap);
+    }
+
+    record BatchPlan(int batches, int perBatch, long gapMs) {}
+
     /** dedicated=true 时只用独立 SMTP；失败即失败，不回落 Halo 通知中心。 */
     public Mono<SendResult> sendBatch(List<Signup> signups, String subject, String body,
                                       boolean rawHtml, boolean dedicated) {
@@ -110,8 +132,13 @@ public class GoodnightMailService {
         var bodyText = body == null ? "" : body;
         var title = subject == null || subject.isBlank() ? DEFAULT_SUBJECT : subject;
 
+        var total = emailToSpec.size();
+        var plan = batchPlan(total);
         return Flux.fromIterable(emailToSpec.entrySet())
-            .concatMap(entry -> {
+            .index()
+            .concatMap(item -> {
+                var index = item.getT1();
+                var entry = item.getT2();
                 var email = entry.getKey();
                 var spec = entry.getValue();
                 var school = spec == null ? null : spec.getSchool();
@@ -146,6 +173,19 @@ public class GoodnightMailService {
                             })
                             // 带上邮箱，供上层逐人回写状态；false 表示该邮箱投递失败。
                             .map(ok -> Map.entry(email, Boolean.TRUE.equals(ok)));
+                    })
+                    .flatMap(outcome -> {
+                        if (index >= total - 1) return Mono.just(outcome);
+                        var batchEnd = (index + 1) % plan.perBatch() == 0;
+                        long gap;
+                        if (batchEnd) {
+                            var base = plan.gapMs();
+                            var jitter = ThreadLocalRandom.current().nextLong(-BATCH_GAP_JITTER_MS, BATCH_GAP_JITTER_MS + 1);
+                            gap = Math.max(0, base + jitter);
+                        } else {
+                            gap = ThreadLocalRandom.current().nextLong(SEND_GAP_MIN_MS, SEND_GAP_MAX_MS + 1);
+                        }
+                        return Mono.delay(Duration.ofMillis(gap)).thenReturn(outcome);
                     });
             })
             .collectMap(Map.Entry::getKey, Map.Entry::getValue)
@@ -162,7 +202,7 @@ public class GoodnightMailService {
                 return new SendResult(sent, failed, outcomes);
             })
             .subscribeOn(Schedulers.boundedElastic())
-            .timeout(Duration.ofMinutes(10))
+            .timeout(Duration.ofHours(2))
             // 整批异常：各邮箱都按失败回写，执行器可据此保留 FAILED 状态供补发。
             .onErrorReturn(new SendResult(0, emailToSpec.size(),
                 emailToSpec.keySet().stream()

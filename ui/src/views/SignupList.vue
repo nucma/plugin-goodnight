@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch, type Ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Ref } from "vue";
 import {
   Dialog,
   IconRefreshLine,
@@ -1080,6 +1080,12 @@ async function sendWaitlistNotice() {
 // ===== 设置面板 =====
 type SettingsTab = "basic" | "texts" | "mail";
 const settingsTab = ref<SettingsTab>("basic");
+watch(settingsTab, async (value) => {
+  if (value === "texts") {
+    await nextTick();
+    fitAllTextareas();
+  }
+});
 const settingsLoading = ref(false);
 const settingsSaving = ref(false);
 const settings = ref<GoodnightSettings | null>(null);
@@ -1162,6 +1168,8 @@ async function loadSettings() {
       listMembers(),
     ]);
     settings.value = s;
+    await nextTick();
+    fitAllTextareas();
     textLabels.value = labels;
     members.value = ms;
     if (!s.mailAccounts || s.mailAccounts.length === 0) {
@@ -1274,6 +1282,24 @@ const TEXT_GROUPS: { title: string; hint?: string; keys: string[] }[] = [
     keys: ["celebrate.title", "celebrate.desc", "err.email", "err.wishMin", "err.code", "err.network"],
   },
 ];
+/** 文案输入框按内容自适应高度，避免短文案也占一大块。 */
+function autoGrowTextarea(event: Event) {
+  const el = event.target as HTMLTextAreaElement | null;
+  if (!el || el.tagName !== "TEXTAREA") return;
+  el.style.height = "auto";
+  const next = Math.max(34, Math.min(el.scrollHeight, 520));
+  el.style.height = next + "px";
+  el.style.overflowY = el.scrollHeight > 520 ? "auto" : "hidden";
+}
+function fitAllTextareas() {
+  document.querySelectorAll<HTMLTextAreaElement>(".gn-text-input").forEach((el) => {
+    el.style.height = "auto";
+    const next = Math.max(34, Math.min(el.scrollHeight, 520));
+    el.style.height = next + "px";
+    el.style.overflowY = el.scrollHeight > 520 ? "auto" : "hidden";
+  });
+}
+
 const textGroups = computed(() => {
   const all = new Set(textKeys.value);
   const groups = TEXT_GROUPS
@@ -2006,6 +2032,7 @@ async function handleTestMail() {
                 :class="['gn-text-row', { 'gn-text-row--wide': key === 'privacy.html' }]">
                 <div class="gn-text-label"><span>{{ textLabels[key] || key }}</span></div>
                 <textarea v-model="settings.texts[key]" class="gn-text-input"
+                  @input="autoGrowTextarea"
                   :rows="key === 'privacy.html' ? 14 : 2"
                   :placeholder="textLabels[key] || key"></textarea>
                 <button class="gn-link" type="button" @click="resetText(key)">还原默认</button>
@@ -3185,13 +3212,13 @@ async function handleTestMail() {
 .gn-text-row { display: grid; grid-template-columns: 170px 1fr 62px; gap: 12px; padding: 10px 0;
   border-bottom: 1px solid #f4f0f8; align-items: start; }
 .gn-text-row:last-child { border-bottom: 0; }
-.gn-text-row--wide .gn-text-input { min-height: 240px; line-height: 1.7; font-size: 12.5px; }
+.gn-text-row--wide .gn-text-input { line-height: 1.7; font-size: 12.5px; }
 .gn-text-label { padding-top: 9px; }
 .gn-text-label span { font-size: 13px; font-weight: 600; color: #6b5a80; }
 .gn-link { align-self: flex-start; margin-top: 10px; padding: 0; border: none; background: none;
   color: #6d4f96; font-size: 11px; cursor: pointer; white-space: nowrap; }
 
-.gn-text-input { min-height: 300px; line-height: 1.7; font-size: 12.5px; }
+.gn-text-input { min-height: 34px; line-height: 1.7; font-size: 12.5px; overflow-y: hidden; }
 
 .gn-text-label { display: flex; flex-direction: column; gap: 3px; }
 
