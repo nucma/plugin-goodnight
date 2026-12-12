@@ -37,22 +37,31 @@ public class VerificationCodeService {
     private final NotificationReasonEmitter notificationReasonEmitter;
     private final SmtpMailService smtpMailService;
 
-    /** 系统默认文案（后台未配置时的兜底，避免正文出现空验证码）。 */
-    private static final String CODE_SUBJECT = "晚安计划 · 邮箱验证码";
-    private static final String CODE_HTML = """
-        <div style="max-width:600px;margin:0 auto;padding:32px 24px;color:#2b2340;
-             font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;
-             line-height:1.8;background:linear-gradient(180deg,#2b2a5e,#6b4a7a);border-radius:14px;">
-          <div style="background:rgba(255,255,255,.96);border-radius:10px;padding:28px;">
-            <div style="font-size:13px;color:#8a7fa8;">全国高校自媒体联盟 · 晚安计划</div>
-            <h2 style="margin:8px 0 18px;font-size:20px;color:#4a3a6a;">邮箱验证码</h2>
-            <p style="margin:0 0 16px;font-size:15px;">你的报名验证码是：</p>
-            <div style="display:inline-block;padding:12px 22px;background:#f5eef8;border-radius:8px;
-                        font-size:28px;letter-spacing:6px;font-weight:700;color:#d13e43;">%s</div>
-            <p style="margin:18px 0 0;font-size:13px;color:#8a7fa8;">验证码 10 分钟内有效，请勿转发给他人。若非本人操作，请忽略此邮件。</p>
-          </div>
-        </div>
-        """;
+    /** 验证码邮件主题前缀，编号直接拼在后面（锁屏/列表一眼可读）。 */
+    private static final String CODE_SUBJECT = "晚安计划·邮箱验证码";
+
+    /** 验证码邮件正文模板，放在资源里方便改版：{{CODE}} 为完整验证码，{{D1}}..{{D6}} 为逐位。 */
+    private static final String CODE_HTML = loadCodeTemplate();
+
+    private static String loadCodeTemplate() {
+        try (var in = VerificationCodeService.class.getResourceAsStream("/mail/verify-code.html")) {
+            if (in == null) {
+                throw new IllegalStateException("缺少验证码邮件模板资源: /mail/verify-code.html");
+            }
+            return new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("读取验证码邮件模板失败", e);
+        }
+    }
+
+    /** 把 6 位码灌进模板：完整码用于预文本与标题，逐位用于六个格子。 */
+    static String renderCodeHtml(String code) {
+        var html = CODE_HTML.replace("{{CODE}}", code);
+        for (var i = 0; i < 6 && i < code.length(); i++) {
+            html = html.replace("{{D" + (i + 1) + "}}", String.valueOf(code.charAt(i)));
+        }
+        return html;
+    }
 
     /** 发码结果：区分限流、已派发、投递失败，避免把真实故障误报成「太频繁」。 */
     public enum SendOutcome { SENT, THROTTLED, FAILED }
@@ -80,10 +89,10 @@ public class VerificationCodeService {
         codes.put(normalized, new CodeEntry(code, now.plus(CODE_TTL)));
         lastSent.put(normalized, now);
 
-        var html = CODE_HTML.formatted(code);
+        var html = renderCodeHtml(code);
         // 验证码同时放进标题：收件箱列表、锁屏推送里不用点开邮件就能看到。
         // 与通知中心模板 "晚安计划 · 邮箱验证码 [(${code})]" 保持同一口径。
-        return smtpMailService.sendOne(normalized, CODE_SUBJECT + " " + code, html, school)
+        return smtpMailService.sendOne(normalized, CODE_SUBJECT + code, html, school)
             .flatMap(sentBySmtp -> {
                 if (Boolean.TRUE.equals(sentBySmtp)) {
                     return Mono.just(SendOutcome.SENT);
