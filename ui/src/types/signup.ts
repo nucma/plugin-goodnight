@@ -157,6 +157,8 @@ export interface GoodnightSettings {
   smtpEnabled: boolean;
   mailAccounts: MailAccount[];
   defaultMailAccountId: string;
+  /** 五晚信件随机打乱：同一人五晚不重复，且不发送本人报名寄语 */
+  shuffleLetters: boolean;
   mailSubject: string;
   mailBody: string;
   unsubscribeSecret: string;

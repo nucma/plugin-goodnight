@@ -2,6 +2,7 @@ package run.halo.goodnight;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -71,18 +72,23 @@ public class GoodnightSendExecutor {
         }
         final String subject = effectiveSubject;
         final String body = effectiveBody;
-        return recipients().flatMap(signups -> {
+        return Mono.zip(recipients(), setting.get()).flatMap(tuple -> {
+            var signups = tuple.getT1();
+            var cfg = tuple.getT2();
             if (!"multi".equals(effectiveMode)) {
                 return send(signups, subject, body, spec.isHtml(), dedicated, null);
             }
-            return distributionService.build(signups, spec)
-                .flatMap(plan -> {
-                    if (plan.byEmail().isEmpty()) {
-                        // 没有有效信件时回落第一封/任务默认正文，避免这一晚一封都发不出去
-                        return send(signups, subject, body, spec.isHtml(), dedicated, null);
-                    }
-                    return sendWithPlan(signups, plan, spec.isHtml(), dedicated);
-                });
+            var planMono = cfg != null && cfg.isShuffleLetters()
+                ? orderedLetters().flatMap(tasks ->
+                    distributionService.buildShuffled(signups, tasks, letter, spec.getMailSubject()))
+                : distributionService.build(signups, spec);
+            return planMono.flatMap(plan -> {
+                if (plan.byEmail().isEmpty()) {
+                    // 没有有效信件时回落第一封/任务默认正文，避免这一晚一封都发不出去
+                    return send(signups, subject, body, spec.isHtml(), dedicated, null);
+                }
+                return sendWithPlan(signups, plan, spec.isHtml(), dedicated);
+            });
         });
     }
 
@@ -102,7 +108,10 @@ public class GoodnightSendExecutor {
         var enabled = spec.getLetters() == null ? List.<GoodnightLetter.Letter>of()
             : spec.getLetters().stream().filter(l -> l != null && l.isEnabled()).toList();
         var mode = enabled.size() > 1 ? "multi" : "all";
-        return recipients().flatMap(signups -> {
+        return Mono.zip(recipients(), setting.get()).flatMap(tuple -> {
+            var signups = tuple.getT1();
+            var cfg = tuple.getT2();
+            boolean shuffled = cfg != null && cfg.isShuffleLetters();
             var rows = new ArrayList<DistributionPreview.Assignment>();
             var warnings = checkPreview(signups.size(), enabled);
             if ("all".equals(mode)) {
@@ -112,14 +121,25 @@ public class GoodnightSendExecutor {
                 }
                 return Mono.just(new DistributionPreview(signups.size(), mode, rows, warnings));
             }
-            return distributionService.build(signups, spec).map(plan -> {
+            var planMono = shuffled
+                ? orderedLetters().flatMap(tasks ->
+                    distributionService.buildShuffled(signups, tasks, letter, spec.getMailSubject()))
+                : distributionService.build(signups, spec);
+            return planMono.map(plan -> {
                 for (var signup : signups) {
                     var snapshot = plan.byEmail().get(normalize(signup.getSpec().getEmail()));
+                    if (snapshot == null) {
+                        rows.add(assignment(signup, 0, "本晚无可用信件"));
+                        continue;
+                    }
+                    if (shuffled) {
+                        rows.add(assignment(signup, Math.max(snapshot.poolIndex(), 0), snapshot.subject()));
+                        continue;
+                    }
                     var index = 0;
                     for (var i = 0; i < enabled.size(); i++) {
                         var one = enabled.get(i);
-                        if (snapshot != null
-                            && sameText(letterTitle(one), snapshot.subject())
+                        if (sameText(letterTitle(one), snapshot.subject())
                             && sameText(one.getBody(), snapshot.body())) {
                             index = i;
                             break;
@@ -170,6 +190,16 @@ public class GoodnightSendExecutor {
 
     private static String nz(String value) {
         return value == null ? "" : value;
+    }
+
+    /** 随机打乱要跨五晚取同一排列：按发送时间固定任务顺序，避免每次列表顺序漂移。 */
+    private Mono<List<GoodnightLetter>> orderedLetters() {
+        return reactiveClient.listAll(GoodnightLetter.class, null, null)
+            .filter(letter -> letter.getSpec() != null && letter.getSpec().isEnabled())
+            .sort(Comparator
+                .comparing((GoodnightLetter letter) -> nz(letter.getSpec().getSendAt()))
+                .thenComparing(letter -> letter.getMetadata() == null ? "" : nz(letter.getMetadata().getName())))
+            .collectList();
     }
 
     /** 拉取有效报名并排除全部退订邮箱。 */

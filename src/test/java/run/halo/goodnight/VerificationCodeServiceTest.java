@@ -62,4 +62,13 @@ class VerificationCodeServiceTest {
         assertEquals(VerificationCodeService.SendOutcome.THROTTLED,
             service.sendCode("x@qq.com").block(), "60 秒内重发应返回 THROTTLED");
     }
+    @Test
+    void 模板按位灌入验证码且无残留占位符() {
+        var html = VerificationCodeService.renderCodeHtml("172664");
+        assertFalse(html.contains("{{"), "占位符应全部替换干净");
+        assertTrue(html.contains("172664"), "预文本应含完整验证码");
+        for (var d : "172664".toCharArray()) {
+            assertTrue(html.contains(">" + d + "</td>"), "六格应逐位渲染: " + d);
+        }
+    }
 }

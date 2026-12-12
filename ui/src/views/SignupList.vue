@@ -1178,6 +1178,9 @@ async function loadSettings() {
     if (!s.schoolQuotas) {
       s.schoolQuotas = {};
     }
+    if (s.shuffleLetters === undefined) {
+      s.shuffleLetters = false;
+    }
   } catch (error) {
     console.error("加载设置失败", error);
     Toast.error("加载设置失败，请检查插件是否正常启用");
@@ -1691,6 +1694,20 @@ async function handleTestMail() {
                 <input v-model="settings.deviceDedupe" type="checkbox" />
 
                 <span :class="{ on: settings.deviceDedupe }">{{ settings.deviceDedupe ? "已开启" : "已关闭" }}</span>
+
+              </label>
+
+            </div>
+
+            <div class="gn-switch-cell">
+
+              <div class="gn-switch-meta"><b>五晚信件随机打乱</b><span>同一人五晚不重复，不发送本人寄语</span></div>
+
+              <label class="gn-switch-line">
+
+                <input v-model="settings.shuffleLetters" type="checkbox" />
+
+                <span :class="{ on: settings.shuffleLetters }">{{ settings.shuffleLetters ? "已开启" : "已关闭" }}</span>
 
               </label>
 

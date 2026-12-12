@@ -72,6 +72,8 @@ public class GoodnightSetting {
         private String defaultMailAccountId = "";
 
         /* ---------- 邮件内容 ---------- */
+        /** 五晚信件随机打乱：同一人每晚一封、五晚不重复，且不会把本人报名寄语当作信件内容。 */
+        private boolean shuffleLetters = false;
         /** 群发邮件主题。 */
         private String mailSubject = "今晚，也祝你晚安 · 全国高校自媒体联盟";
         /** 群发邮件正文（支持 HTML）。 */

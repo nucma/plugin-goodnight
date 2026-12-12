@@ -105,6 +105,52 @@ class UnsubscribeAndDistributionTest {
             anyBoolean(), anyBoolean());
     }
 
+    @Test
+    void 五晚随机打乱不重复且不发送本人寄语() {
+        var wish = "这是我报名时写下的晚安寄语不要发回来";
+        var me = signup("mine", "mine@qq.com");
+        me.getSpec().setWish(wish);
+        var tasks = List.of(
+            letterTask("n1", "2026-12-27T20:00", "<p>甲</p>"),
+            letterTask("n2", "2026-12-28T20:00", "<p>乙</p>"),
+            letterTask("n3", "2026-12-29T20:00", "<p>丙</p>"),
+            letterTask("n4", "2026-12-30T20:00", "<p>丁</p>"),
+            letterTask("n5", "2026-12-31T20:00", "<p>戊</p>"),
+            letterTask("n6", "2027-01-01T20:00", "<p>{{WISH}}</p>"));
+        var service = new ExchangeDistributionService();
+        var bodies = new java.util.ArrayList<String>();
+        for (var night = 0; night < 5; night++) {
+            var plan = service.buildShuffled(List.of(me), tasks, tasks.get(night), "主题").block();
+            assertNotNull(plan);
+            var snapshot = plan.byEmail().get("mine@qq.com");
+            assertNotNull(snapshot, "第 " + (night + 1) + " 晚应有可用信件");
+            bodies.add(snapshot.body());
+        }
+        assertEquals(5, new java.util.LinkedHashSet<>(bodies).size(), "五晚不能重复同一封");
+        assertTrue(bodies.stream().noneMatch(body -> body.contains("WISH") || body.contains(wish)),
+            "不能把本人报名寄语或占位符当作信件发回");
+        var again = service.buildShuffled(List.of(me), tasks, tasks.get(0), "主题").block();
+        assertEquals(bodies.get(0), again.byEmail().get("mine@qq.com").body(), "同一邮箱的排列必须稳定");
+    }
+
+    private static GoodnightLetter letterTask(String name, String sendAt, String body) {
+        var letter = new GoodnightLetter();
+        var md = new Metadata();
+        md.setName(name);
+        letter.setMetadata(md);
+        var spec = new GoodnightLetter.Spec();
+        spec.setEnabled(true);
+        spec.setSendAt(sendAt);
+        spec.setMailSubject("主题");
+        var one = new GoodnightLetter.Letter();
+        one.setTitle(name);
+        one.setBody(body);
+        one.setEnabled(true);
+        spec.setLetters(List.of(one));
+        letter.setSpec(spec);
+        return letter;
+    }
+
     private static GoodnightLetter.Letter taskLetter(String title, String nickname) {
         var l = new GoodnightLetter.Letter();
         l.setTitle(title);
