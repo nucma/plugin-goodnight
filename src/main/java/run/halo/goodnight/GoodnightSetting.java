@@ -60,6 +60,9 @@ public class GoodnightSetting {
         /** 检测到重复设备时的提示文案。 */
         private String deviceDuplicateMessage = "该设备已报名，请勿重复提交！";
 
+        /** 晚安页参与成员跑马灯跑完一圈的秒数（8–120，缺省 24）。 */
+        private int marqueeDuration = 24;
+
         /** 前台可编辑文案（key → 文案），缺省项由 GoodnightTexts 补齐。 */
         private Map<String, String> texts = new java.util.LinkedHashMap<>();
 

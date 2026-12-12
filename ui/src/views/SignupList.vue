@@ -1732,6 +1732,17 @@ async function handleTestMail() {
 
 
 
+          <div class="gn-field-row gn-mt">
+
+            <label>成员跑马灯速度 <span class="gn-unit">秒 / 圈</span></label>
+
+            <input v-model.number="settings.marqueeDuration" class="gn-input gn-input--sm" type="number" min="8" max="120" />
+
+            <span class="gn-help">8–120 秒，数字越小越快；手机端自动按 0.75 倍计算。</span>
+
+          </div>
+
+
           <h3 class="gn-card-title gn-mt">报名时间</h3>
 
           <p class="gn-help">按北京时间生效。留空表示不限制；未到开放时间或已结束，前台不再显示报名表单，首屏改为显示倒计时或结束提示（文案可在「前台文案」里改）。</p>

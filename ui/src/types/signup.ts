@@ -153,6 +153,8 @@ export interface GoodnightSettings {
   consoleCode: string;
   deviceDedupe: boolean;
   deviceDuplicateMessage: string;
+  /** 参与成员跑马灯一圈秒数（8-120） */
+  marqueeDuration: number;
   texts: Record<string, string>;
   smtpEnabled: boolean;
   mailAccounts: MailAccount[];
