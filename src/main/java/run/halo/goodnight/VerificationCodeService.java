@@ -55,8 +55,9 @@ public class VerificationCodeService {
     }
 
     /** 把 6 位码灌进模板：完整码用于预文本与标题，逐位用于六个格子。 */
-    static String renderCodeHtml(String code) {
-        var html = CODE_HTML.replace("{{CODE}}", code);
+    static String renderCodeHtml(String code, String wall) {
+        var html = CODE_HTML.replace("{{CODE}}", code)
+            .replace("{{WALL}}", wall == null || wall.isBlank() ? "全国高校自媒体联盟" : wall);
         for (var i = 0; i < 6 && i < code.length(); i++) {
             html = html.replace("{{D" + (i + 1) + "}}", String.valueOf(code.charAt(i)));
         }
@@ -74,11 +75,11 @@ public class VerificationCodeService {
 
     /** 生成并发送验证码。 */
     public Mono<SendOutcome> sendCode(String email) {
-        return sendCode(email, null);
+        return sendCode(email, null, null);
     }
 
     /** 带学校参数的版本：独立 SMTP 时按学校选对应校墙的发信邮箱。 */
-    public Mono<SendOutcome> sendCode(String email, String school) {
+    public Mono<SendOutcome> sendCode(String email, String school, String wall) {
         var normalized = email.trim().toLowerCase(java.util.Locale.ROOT);
         var now = Instant.now();
         var prev = lastSent.get(normalized);
@@ -89,7 +90,7 @@ public class VerificationCodeService {
         codes.put(normalized, new CodeEntry(code, now.plus(CODE_TTL)));
         lastSent.put(normalized, now);
 
-        var html = renderCodeHtml(code);
+        var html = renderCodeHtml(code, wall);
         // 验证码同时放进标题：收件箱列表、锁屏推送里不用点开邮件就能看到。
         // 与通知中心模板 "晚安计划 · 邮箱验证码 [(${code})]" 保持同一口径。
         return smtpMailService.sendOne(normalized, CODE_SUBJECT + code, html, school)
@@ -97,7 +98,7 @@ public class VerificationCodeService {
                 if (Boolean.TRUE.equals(sentBySmtp)) {
                     return Mono.just(SendOutcome.SENT);
                 }
-                return emitCode(normalized, code)
+                return emitCode(normalized, code, wall)
                     .subscribeOn(Schedulers.boundedElastic())
                     .timeout(Duration.ofSeconds(10))
                     .thenReturn(SendOutcome.SENT);
@@ -141,7 +142,7 @@ public class VerificationCodeService {
     }
 
     /** 回退链路：Halo 通知中心。 */
-    private Mono<Void> emitCode(String email, String code) {
+    private Mono<Void> emitCode(String email, String code, String wall) {
         var interest = new Subscription.InterestReason();
         interest.setReasonType(CODE_REASON);
         interest.setExpression("props.%s == '%s'".formatted(
@@ -158,7 +159,8 @@ public class VerificationCodeService {
         Map<String, Object> attributes = Map.of(
             RECEIPT_EMAIL_ATTR, email,
             "code", code,
-            "email", email
+            "email", email,
+            "wall", wall == null ? "" : wall
         );
         return notificationCenter.subscribe(subscriber, interest)
             .then(notificationReasonEmitter.emit(CODE_REASON, builder -> builder

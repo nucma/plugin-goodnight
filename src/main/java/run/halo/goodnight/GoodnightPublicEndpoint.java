@@ -177,12 +177,13 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                     return Mono.error(new IllegalArgumentException("请填写正确的邮箱地址"));
                 }
                 var school = body.school() == null ? "" : body.school().trim();
+                var wall = body.wall() == null ? "" : body.wall().trim();
                 // 前置校验收制在发码之前：名额满/学校未参与时直接拦截，不发送验证码邮件，减轻邮件负担
                 var probe = new SignupRequest(email, null, null, school, null, null, null);
                 return ensureSignupOpen(probe)
                     .then(ensureSchoolAllowed(probe, request))
                     .then(ensureQuotaAvailable(probe))
-                    .then(Mono.defer(() -> codeService.sendCode(email, school)));
+                    .then(Mono.defer(() -> codeService.sendCode(email, school, wall)));
             })
             .flatMap(outcome -> switch (outcome) {
                 case SENT -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
@@ -844,7 +845,7 @@ h1{font-size:20px;color:#f4dfae}p{line-height:1.9;color:#ded6c6}
                              String quotaFullMessage, String schoolQuotaFullMessage,
                              String signupStartAt, String signupEndAt, String signupWindowMessage,
                              String signupState, int marqueeDuration) {}
-    public record EmailRequest(String email, String school) {}
+    public record EmailRequest(String email, String school, String wall) {}
     public record SignupRequest(String email, String code, String nickname,
                                 String school, String wall, String wish, String deviceId) {}
     public record OkView(boolean ok, String message, int rank, int total) {
