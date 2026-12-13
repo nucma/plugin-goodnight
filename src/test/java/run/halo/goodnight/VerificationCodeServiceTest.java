@@ -17,8 +17,7 @@ class VerificationCodeServiceTest {
         return new VerificationCodeService(
             mock(NotificationCenter.class),
             mock(NotificationReasonEmitter.class),
-            smtp,
-            mock(HaloMailService.class));
+            smtp);
     }
 
     @Test

@@ -1178,6 +1178,9 @@ async function loadSettings() {
     if (!s.schoolQuotas) {
       s.schoolQuotas = {};
     }
+    if (s.shuffleLetters === undefined) {
+      s.shuffleLetters = false;
+    }
   } catch (error) {
     console.error("加载设置失败", error);
     Toast.error("加载设置失败，请检查插件是否正常启用");
@@ -1696,6 +1699,20 @@ async function handleTestMail() {
 
             </div>
 
+            <div class="gn-switch-cell">
+
+              <div class="gn-switch-meta"><b>五晚信件随机打乱</b><span>同一人五晚不重复，不发送本人寄语</span></div>
+
+              <label class="gn-switch-line">
+
+                <input v-model="settings.shuffleLetters" type="checkbox" />
+
+                <span :class="{ on: settings.shuffleLetters }">{{ settings.shuffleLetters ? "已开启" : "已关闭" }}</span>
+
+              </label>
+
+            </div>
+
           </div>
 
           <div class="gn-field-row gn-mt">
@@ -1730,17 +1747,6 @@ async function handleTestMail() {
 
           </div>
 
-
-
-          <div class="gn-field-row gn-mt">
-
-            <label>成员跑马灯速度 <span class="gn-unit">秒 / 圈</span></label>
-
-            <input v-model.number="settings.marqueeDuration" class="gn-input gn-input--sm" type="number" min="8" max="120" />
-
-            <span class="gn-help">8–120 秒，数字越小越快；手机端自动按 0.75 倍计算。</span>
-
-          </div>
 
 
           <h3 class="gn-card-title gn-mt">报名时间</h3>
@@ -1984,6 +1990,16 @@ async function handleTestMail() {
               <label>重复设备提示</label>
 
               <input v-model="settings.deviceDuplicateMessage" class="gn-input" />
+
+            </div>
+
+            <div class="gn-field-row gn-mt">
+
+              <label>成员跑马灯速度 <span class="gn-unit">秒 / 圈</span></label>
+
+              <input v-model.number="settings.marqueeDuration" class="gn-input gn-input--sm" type="number" min="8" max="120" />
+
+              <span class="gn-help">8–120 秒，数字越小越快；手机端自动按 0.75 倍计算。</span>
 
             </div>
 

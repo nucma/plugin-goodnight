@@ -19,9 +19,8 @@ import run.halo.app.notification.UserIdentity;
 /**
  * 邮箱验证码：生成 6 位码，存内存（带过期），发到报名邮箱。
  *
- * <p>发信链路：插件后台独立 SMTP → 复用 Halo 系统邮箱配置由插件原样发 HTML →
- * 最后才回退 Halo 通知中心（模板会改写正文，只作兜底）。
- * 验证码只存在内存，插件重启即失效（报名是短时效操作，可接受），校验时一次性消费。</p>
+ * <p>发信链路优先走独立 SMTP（插件自己配置的发信邮箱，支持 HTML），未配置时回退 Halo
+ * 通知中心。验证码只存在内存，插件重启即失效（报名是短时效操作，可接受），校验时一次性消费。</p>
  */
 @Slf4j
 @Component
@@ -37,7 +36,6 @@ public class VerificationCodeService {
     private final NotificationCenter notificationCenter;
     private final NotificationReasonEmitter notificationReasonEmitter;
     private final SmtpMailService smtpMailService;
-    private final HaloMailService haloMailService;
 
     /** 验证码邮件主题前缀，编号直接拼在后面（锁屏/列表一眼可读）。 */
     private static final String CODE_SUBJECT = "晚安计划·邮箱验证码";
@@ -99,15 +97,10 @@ public class VerificationCodeService {
                 if (Boolean.TRUE.equals(sentBySmtp)) {
                     return Mono.just(SendOutcome.SENT);
                 }
-                // 后台没单独配 SMTP 时，复用 Halo 系统邮箱由插件原样发出 HTML 模板，
-                // 这样验证码不会被通知中心模板改写。只有两边都不可用才回退通知中心。
-                return haloMailService.send(normalized, CODE_SUBJECT + code, html)
-                    .flatMap(sentByHaloMail -> Boolean.TRUE.equals(sentByHaloMail)
-                        ? Mono.just(SendOutcome.SENT)
-                        : emitCode(normalized, code)
-                            .subscribeOn(Schedulers.boundedElastic())
-                            .timeout(Duration.ofSeconds(10))
-                            .thenReturn(SendOutcome.SENT));
+                return emitCode(normalized, code)
+                    .subscribeOn(Schedulers.boundedElastic())
+                    .timeout(Duration.ofSeconds(10))
+                    .thenReturn(SendOutcome.SENT);
             })
             .onErrorResume(error -> {
                 log.warn("晚安计划验证码邮件派发失败: {}", error.toString());

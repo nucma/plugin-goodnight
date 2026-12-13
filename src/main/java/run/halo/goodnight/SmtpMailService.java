@@ -6,9 +6,7 @@ import jakarta.mail.PasswordAuthentication;
 import jakarta.mail.Session;
 import jakarta.mail.Transport;
 import jakarta.mail.internet.InternetAddress;
-import jakarta.mail.internet.MimeBodyPart;
 import jakarta.mail.internet.MimeMessage;
-import jakarta.mail.internet.MimeMultipart;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
@@ -23,8 +21,8 @@ import reactor.core.scheduler.Schedulers;
  * 独立 SMTP 发信（不依赖 Halo 通知中心/邮件插件）。
  *
  * <p>支持配置多个发信邮箱（典型场景：每个校墙用各自的 QQ 邮箱）。发信时按报名的学校
- * 匹配对应账号，匹配不到用默认账号或第一个启用账号。邮件正文直接作为 HTML 发送，
- * 同时附带纯文本兜底。</p>
+ * 匹配对应账号，匹配不到用默认账号或第一个启用账号。邮件只发 HTML 单一版本，
+ * 不附 text/plain 的 alternative，避免客户端优先取纯文本而丢掉样式。</p>
  *
  * <p>当未启用独立 SMTP 或没有可用账号时，{@link #isAvailable()} 返回 false，
  * 调用方回退到 Halo 通知中心，保证链路可用。</p>
@@ -172,18 +170,10 @@ public class SmtpMailService {
         message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to.trim()));
         message.setSubject(subject == null ? "" : subject, StandardCharsets.UTF_8.name());
 
-        // 纯文本兜底：把 HTML 标签剥掉，避免不支持 HTML 的客户端看到一堆尖括号
-        var plain = htmlBody == null ? "" : htmlBody.replaceAll("<br\\s*/?>", "\n")
-            .replaceAll("</p>", "\n").replaceAll("<[^>]+>", "").trim();
-        var plainPart = new MimeBodyPart();
-        plainPart.setText(plain.isEmpty() ? "（请使用支持 HTML 的邮件客户端查看）" : plain,
-            StandardCharsets.UTF_8.name());
-        var htmlPart = new MimeBodyPart();
-        htmlPart.setContent(htmlBody == null ? "" : htmlBody, "text/html;charset=UTF-8");
-        var multipart = new MimeMultipart("alternative");
-        multipart.addBodyPart(plainPart);
-        multipart.addBodyPart(htmlPart);
-        message.setContent(multipart);
+        // 只发 HTML 单一版本：不再附 text/plain 的 alternative。
+        // 部分客户端（QQ / 微信内置预览）会优先取纯文本 part，导致用户只看到剥掉样式的裸内容；
+        // 去掉 alternative 后，收件端只能渲染 HTML，样式得以保留。
+        message.setContent(htmlBody == null ? "" : htmlBody, "text/html;charset=UTF-8");
         message.saveChanges();
 
         Transport.send(message);

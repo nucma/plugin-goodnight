@@ -154,7 +154,8 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                         "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。"),
                     nz(cfg.getSignupStartAt()), nz(cfg.getSignupEndAt()),
                     windowError == null ? "" : windowError,
-                    signupState(cfg), clampMarquee(cfg.getMarqueeDuration()));
+                    signupState(cfg),
+                    Math.max(8, Math.min(120, cfg.getMarqueeDuration())));
             })
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
@@ -618,11 +619,6 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
 
     private static String notBlank(String value, String fallback) {
         return value == null || value.isBlank() ? fallback : value;
-    }
-
-    /** 后台填错也不让跑马灯快到看不清或慢到像卡住。 */
-    private static int clampMarquee(int v) {
-        return v < 8 ? 8 : Math.min(v, 120);
     }
 
     private static String nz(String value) {

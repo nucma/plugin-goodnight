@@ -68,8 +68,7 @@ public final class GoodnightTexts {
         m.put("modal.sub.after", "，填好后自动提交报名。");
         m.put("modal.cancel", "取消");
         m.put("modal.verify", "确认提交");
-        m.put("modal.resend", "重新发送");
-        m.put("modal.hint", "没收到验证码？");
+        m.put("modal.resend", "重新发送验证码");
         m.put("modal.submitting", "提交中…");
         // 校墙下拉
         m.put("wall.other", "其他 / 未列出");
@@ -171,7 +170,6 @@ public final class GoodnightTexts {
         m.put("modal.cancel", "取消按钮");
         m.put("modal.verify", "确认按钮");
         m.put("modal.resend", "重发按钮");
-        m.put("modal.hint", "重发提示前缀");
         m.put("modal.submitting", "提交中文案");
         m.put("wall.other", "其他项");
         m.put("wall.empty", "无匹配提示");
@@ -218,10 +216,6 @@ public final class GoodnightTexts {
         // 6 位验证码填满即提交，旧提示「请在下方填写…完成报名」会误导用户继续点按钮。
         if ("，请在下方填写 6 位验证码完成报名。".equals(m.get("modal.sub.after"))) {
             m.put("modal.sub.after", "，填好后自动提交报名。");
-        }
-        // 底部提示改成「没收到验证码？重新发送」的短标签，旧长标签一并升级
-        if ("重新发送验证码".equals(m.get("modal.resend"))) {
-            m.put("modal.resend", "重新发送");
         }
         return m;
     }
