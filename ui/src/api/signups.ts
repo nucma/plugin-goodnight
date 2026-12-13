@@ -36,6 +36,8 @@ export interface PublicConfig {
   schoolQuotas: Record<string, number>;
   quotaFullMessage: string;
   schoolQuotaFullMessage: string;
+  /** 成员跑马灯一圈秒数 */
+  marqueeDuration: number;
 }
 
 /** 所有成员校墙（用于后台白名单勾选） */

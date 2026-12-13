@@ -154,7 +154,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                         "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。"),
                     nz(cfg.getSignupStartAt()), nz(cfg.getSignupEndAt()),
                     windowError == null ? "" : windowError,
-                    signupState(cfg));
+                    signupState(cfg), clampMarquee(cfg.getMarqueeDuration()));
             })
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
@@ -165,7 +165,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                     GoodnightTexts.defaults(), "total", Map.of(),
                     "本次晚安计划报名名额已满，感谢你的热情支持！",
                     "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。",
-                    "", "", "", "open")));
+                    "", "", "", "open", 24)));
     }
 
     private Mono<ServerResponse> sendCode(ServerRequest request) {
@@ -620,6 +620,11 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         return value == null || value.isBlank() ? fallback : value;
     }
 
+    /** 后台填错也不让跑马灯快到看不清或慢到像卡住。 */
+    private static int clampMarquee(int v) {
+        return v < 8 ? 8 : Math.min(v, 120);
+    }
+
     private static String nz(String value) {
         return value == null ? "" : value;
     }
@@ -842,7 +847,7 @@ h1{font-size:20px;color:#f4dfae}p{line-height:1.9;color:#ded6c6}
                              String quotaMode, Map<String, Integer> schoolQuotas,
                              String quotaFullMessage, String schoolQuotaFullMessage,
                              String signupStartAt, String signupEndAt, String signupWindowMessage,
-                             String signupState) {}
+                             String signupState, int marqueeDuration) {}
     public record EmailRequest(String email, String school) {}
     public record SignupRequest(String email, String code, String nickname,
                                 String school, String wall, String wish, String deviceId) {}
