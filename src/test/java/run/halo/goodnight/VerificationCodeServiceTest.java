@@ -13,11 +13,36 @@ import run.halo.app.notification.NotificationReasonEmitter;
 /** 发码三态与失败回滚单测。 */
 class VerificationCodeServiceTest {
 
-    private VerificationCodeService service(SmtpMailService smtp) {
+    private VerificationCodeService service(SmtpMailService smtp, HaloMailService haloMail) {
         return new VerificationCodeService(
             mock(NotificationCenter.class),
             mock(NotificationReasonEmitter.class),
-            smtp);
+            smtp,
+            haloMail);
+    }
+
+    private VerificationCodeService service(SmtpMailService smtp) {
+        var haloMail = mock(HaloMailService.class);
+        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(false));
+        return service(smtp, haloMail);
+    }
+
+    @Test
+    void SMTP未配置时复用Halo系统邮箱发码() {
+        var smtp = mock(SmtpMailService.class);
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
+            .thenReturn(Mono.just(false)); // 插件后台没单独配 SMTP
+        var haloMail = mock(HaloMailService.class);
+        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(true));
+        var service = service(smtp, haloMail);
+
+        assertEquals(VerificationCodeService.SendOutcome.SENT,
+            service.sendCode("halo-mail@qq.com", "某大学").block(),
+            "插件 SMTP 未配置时应复用 Halo 系统邮箱发出");
+        var subject = ArgumentCaptor.forClass(String.class);
+        verify(haloMail).send(eq("halo-mail@qq.com"), subject.capture(), anyString());
+        assertTrue(subject.getValue().matches(".*\\d{6}$"),
+            "Halo 邮箱发信的标题也要带 6 位验证码");
     }
 
     @Test
