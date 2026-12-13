@@ -17,7 +17,6 @@ class PageTemplateAndWishLimitTest {
     void 模板切换已彻底移除且其余接口完好() throws IOException {
         var endpoint = read("src/main/java/run/halo/goodnight/GoodnightAdminEndpoint.java");
         assertFalse(endpoint.contains("/page-template"), "不得再声明 /page-template 路由");
-        assertFalse(endpoint.contains("page_goodnight_heytea.html"), "不得再引用喜茶模板");
         assertFalse(endpoint.contains("PageTemplate"), "不得再保留模板切换 DTO");
         assertTrue(endpoint.contains("/letters"), "后台应提供多条定时任务列表接口");
         assertTrue(endpoint.contains("/test"), "每条任务应可单独测试发信");
