@@ -8,7 +8,9 @@ import jakarta.mail.PasswordAuthentication;
 import jakarta.mail.Session;
 import jakarta.mail.Transport;
 import jakarta.mail.internet.InternetAddress;
+import jakarta.mail.internet.MimeBodyPart;
 import jakarta.mail.internet.MimeMessage;
+import jakarta.mail.internet.MimeMultipart;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Properties;
@@ -29,9 +31,7 @@ import run.halo.app.extension.Secret;
  * 改为读取这份配置后由插件自己组装 MIME 发出去：后台不用再单独配置 SMTP，
  * 换邮箱也只需改 Halo 的系统邮件设置。</p>
  *
- * <p>只用于验证码这类「必须原样发送 HTML」的短邮件。群发邮件仍走原链路。
- * 发信只带 HTML 单一版本，不附 text/plain 的 alternative：QQ / 微信内置预览
- * 常优先取纯文本 part，只显示剥掉样式的裸内容。</p>
+ * <p>只用于验证码这类「必须原样发送 HTML」的短邮件。群发邮件仍走原链路。</p>
  */
 @Slf4j
 @Component
@@ -144,9 +144,18 @@ public class HaloMailService {
         message.setFrom(new InternetAddress(from, fromName, StandardCharsets.UTF_8.name()));
         message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to.trim()));
         message.setSubject(subject == null ? "" : subject, StandardCharsets.UTF_8.name());
-        /* 只发 HTML 单一版本：不附 text/plain 的 alternative，避免 QQ / 微信
-           内置预览优先取纯文本 part，只显示剥掉样式的裸内容。 */
-        message.setContent(htmlBody == null ? "" : htmlBody, "text/html;charset=UTF-8");
+
+        var plain = htmlBody == null ? "" : htmlBody.replaceAll("<br\\s*/?>", "\n")
+            .replaceAll("</p>", "\n").replaceAll("<[^>]+>", "").trim();
+        var plainPart = new MimeBodyPart();
+        plainPart.setText(plain.isEmpty() ? "（请使用支持 HTML 的邮件客户端查看）" : plain,
+            StandardCharsets.UTF_8.name());
+        var htmlPart = new MimeBodyPart();
+        htmlPart.setContent(htmlBody == null ? "" : htmlBody, "text/html;charset=UTF-8");
+        var multipart = new MimeMultipart("alternative");
+        multipart.addBodyPart(plainPart);
+        multipart.addBodyPart(htmlPart);
+        message.setContent(multipart);
         message.saveChanges();
 
         Transport.send(message);
