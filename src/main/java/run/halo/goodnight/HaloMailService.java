@@ -8,9 +8,7 @@ import jakarta.mail.PasswordAuthentication;
 import jakarta.mail.Session;
 import jakarta.mail.Transport;
 import jakarta.mail.internet.InternetAddress;
-import jakarta.mail.internet.MimeBodyPart;
 import jakarta.mail.internet.MimeMessage;
-import jakarta.mail.internet.MimeMultipart;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Properties;
@@ -145,17 +143,10 @@ public class HaloMailService {
         message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to.trim()));
         message.setSubject(subject == null ? "" : subject, StandardCharsets.UTF_8.name());
 
-        var plain = htmlBody == null ? "" : htmlBody.replaceAll("<br\\s*/?>", "\n")
-            .replaceAll("</p>", "\n").replaceAll("<[^>]+>", "").trim();
-        var plainPart = new MimeBodyPart();
-        plainPart.setText(plain.isEmpty() ? "（请使用支持 HTML 的邮件客户端查看）" : plain,
-            StandardCharsets.UTF_8.name());
-        var htmlPart = new MimeBodyPart();
-        htmlPart.setContent(htmlBody == null ? "" : htmlBody, "text/html;charset=UTF-8");
-        var multipart = new MimeMultipart("alternative");
-        multipart.addBodyPart(plainPart);
-        multipart.addBodyPart(htmlPart);
-        message.setContent(multipart);
+        // 只发 HTML 单一版本：不附 text/plain 的 alternative。
+        // QQ / 微信内置邮件预览会优先取 text/plain，一旦带上就显示剥掉样式的裸文本
+        // （管理员反馈的「小尾巴」），必须保样式的邮件只放 HTML part。
+        message.setContent(htmlBody == null ? "" : htmlBody, "text/html;charset=UTF-8");
         message.saveChanges();
 
         Transport.send(message);

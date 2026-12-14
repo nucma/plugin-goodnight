@@ -1,5 +1,34 @@
 # CHANGELOG
 
+## 0.0.37（2026-12-15）· 修复 0.0.35 带回的两处发信回退
+
+### 一、改了什么
+
+1. 修复线上验证码邮件掉回旧通知中心模板、且带纯文本「小尾巴」的问题——这是 0.0.35 合入 main 时把 0.0.29 的两项修复冲掉造成的回退。
+
+### 二、具体改了什么
+
+1. `VerificationCodeService.java`：恢复 `HaloMailService` 中间层（注入字段 + sendCode 里「独立 SMTP → Halo 系统邮箱原样发 HTML → 通知中心」三段链路），同时保留 0.0.35 新增的 wall 墙名署名。
+2. `HaloMailService.java`：去掉 `MimeMultipart("alternative")` 的 text/plain part，改回只发 HTML 单版本（`setContent(html, "text/html;charset=UTF-8")`）；QQ/微信会优先取 text/plain，带尾巴就显示剥掉样式的裸文本。
+3. `VerificationCodeServiceTest.java`：构造器补 HaloMailService mock；新增回归测试「SMTP 不可用时走 Halo 邮箱原样发 HTML 而非通知中心」，断言 HTML 带墙名。
+4. 验证：`./gradlew test` 全过。
+
+### 影响面
+
+- 仅晚安计划报名验证码邮件的投递路径与 MIME 结构；群发邮件不受影响。修复后：配了独立 SMTP 走插件账号；没配则复用 Halo 后台邮箱原样发 GN 配色 HTML（带墙名）；两者都不可用才回退通知中心。
+
+
+### 补充：提交提速（填完 6 位码后）
+
+- `GoodnightPublicEndpoint.java`：提交报名路径上原有 4 次全量拉取 Signup（重复检查、设备检查、名额检查、算名次），改为 `client.list(..., page=1, size=1)` 只取 1 条拿 total 计数；名次直接用创建后的 total（自己就是最后一位）。
+- 前置检查全程实测 0.02 秒（之前全量拉取随报名数增长而变慢）；`./gradlew test` 全过。
+
+### 回退
+
+- 撤销本批两处代码改动、版本回 0.0.36 即可回到回退状态（不推荐）。
+
+> **【给 main 维护者的合入提示】**：本次是修复 0.0.35 带回的回退，合入 main 时**必须取 cqxql 的 `VerificationCodeService.java` 与 `HaloMailService.java`**，不要用 main 0.0.35 的旧版本覆盖，否则回退会重现。校验：`git show origin/cqxql:src/main/java/run/halo/goodnight/VerificationCodeService.java | grep -c haloMailService` 应 > 0；`git show origin/cqxql:src/main/java/run/halo/goodnight/HaloMailService.java | grep -c MimeMultipart` 应为 0。
+
 ## 0.0.36（2026-12-13）· 清理喜茶字样
 
 - 【小】删除回归测试里对已废弃喜茶模板的断言字样；喜茶模板文件已在主题侧删除，相关源码不再保留任何喜茶/heytea 字样。

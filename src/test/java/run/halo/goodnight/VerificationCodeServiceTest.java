@@ -14,10 +14,15 @@ import run.halo.app.notification.NotificationReasonEmitter;
 class VerificationCodeServiceTest {
 
     private VerificationCodeService service(SmtpMailService smtp) {
+        return service(smtp, mock(HaloMailService.class));
+    }
+
+    private VerificationCodeService service(SmtpMailService smtp, HaloMailService haloMail) {
         return new VerificationCodeService(
             mock(NotificationCenter.class),
             mock(NotificationReasonEmitter.class),
-            smtp);
+            smtp,
+            haloMail);
     }
 
     @Test
@@ -71,5 +76,21 @@ class VerificationCodeServiceTest {
         for (var d : "172664".toCharArray()) {
             assertTrue(html.contains(">" + d + "</td>"), "六格应逐位渲染: " + d);
         }
+    }
+    @Test
+    void SMTP不可用时走Halo邮箱原样发HTML而非通知中心() {
+        var smtp = mock(SmtpMailService.class);
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
+            .thenReturn(Mono.just(false));
+        var haloMail = mock(HaloMailService.class);
+        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(true));
+        var service = service(smtp, haloMail);
+
+        assertEquals(VerificationCodeService.SendOutcome.SENT,
+            service.sendCode("x@qq.com", "某大学", "某大学校墙联盟").block(),
+            "SMTP 未配置时应由 Halo 系统邮箱原样发出");
+        var html = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(haloMail).send(eq("x@qq.com"), contains("晚安计划·邮箱验证码"), html.capture());
+        assertTrue(html.getValue().contains("某大学校墙联盟"), "原样 HTML 里应带墙名署名");
     }
 }

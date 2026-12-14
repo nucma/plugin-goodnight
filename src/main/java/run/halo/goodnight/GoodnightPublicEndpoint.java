@@ -223,9 +223,9 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 return ipLocationService.locate(ip)
                     .flatMap(loc -> client.create(toEntity(body, ip, loc.province(), loc.city())));
             })
-            .flatMap(signup -> client.listAll(Signup.class, null, null)
-                .collectList()
-                .map(all -> new OkView(true, "报名成功", rankOf(all, signup), all.size())))
+            .flatMap(signup -> client.list(Signup.class, null, null, 1, 1)
+                .map(page -> new OkView(true, "报名成功",
+                    (int) Math.max(1, page.getTotal()), (int) page.getTotal())))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
             .onErrorResume(SchoolNotAllowedException.class, e -> ServerResponse.status(403)
@@ -366,13 +366,15 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
     }
 
     /** 同一邮箱只允许报名一次（大小写归一，与验证码/落库口径一致）。 */
+    /** 计数：只取 1 条拿 total，避免为判断存在/名额把全量 Signup 拉到内存（提交提速）。 */
+    private Mono<Long> count(java.util.function.Predicate<Signup> filter) {
+        return client.list(Signup.class, filter, null, 1, 1).map(r -> r.getTotal());
+    }
+
     private Mono<Void> ensureNotDuplicate(SignupRequest body) {
-        var options = ListOptions.builder()
-            .andQuery(equal("spec.email", normalizeEmail(body.email())))
-            .build();
-        return client.listAll(Signup.class, options, null)
-            .collectList()
-            .flatMap(existing -> existing.isEmpty()
+        var email = normalizeEmail(body.email());
+        return count(s -> s.getSpec() != null && email.equals(s.getSpec().getEmail()))
+            .flatMap(n -> n == 0
                 ? Mono.empty()
                 : Mono.error(new IllegalArgumentException("该邮箱已报名，请勿重复提交")));
     }
@@ -383,12 +385,9 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             if (!cfg.isDeviceDedupe() || StringUtils.isBlank(body.deviceId())) {
                 return Mono.empty();
             }
-            var options = ListOptions.builder()
-                .andQuery(equal("spec.deviceId", body.deviceId()))
-                .build();
-            return client.listAll(Signup.class, options, null)
-                .collectList()
-                .flatMap(existing -> existing.isEmpty()
+            var deviceId = body.deviceId();
+            return count(s -> s.getSpec() != null && deviceId.equals(s.getSpec().getDeviceId()))
+                .flatMap(n -> n == 0
                     ? Mono.<Void>empty()
                     : Mono.error(new DeviceDuplicateException(notBlank(
                         cfg.getDeviceDuplicateMessage(), "该设备已报名，请勿重复提交！"))));
@@ -541,38 +540,31 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
      * </ul>
      */
     private Mono<Void> ensureQuotaAvailable(SignupRequest body) {
-        return setting.get().flatMap(cfg -> client
-            .listAll(Signup.class, null, null).collectList()
-            .flatMap(all -> {
-                if (!isPerSchool(cfg)) {
-                    int totalQuota = cfg.getTotalQuota();
-                    if (totalQuota > 0 && all.size() >= totalQuota) {
-                        return Mono.<Void>error(new QuotaFullException(notBlank(
-                            cfg.getQuotaFullMessage(), "本次晚安计划报名名额已满，感谢你的热情支持！")));
-                    }
-                    return Mono.empty();
-                }
-                if (body.school() != null) {
-                    int quota = cfg.getPerSchoolQuota();
-                    var overrides = cfg.getSchoolQuotas();
-                    if (overrides != null && overrides.containsKey(body.school())) {
-                        var specific = overrides.get(body.school());
-                        quota = specific == null ? 0 : specific;
-                    }
-                    if (quota > 0) {
-                        var school = body.school();
-                        long used = all.stream()
-                            .filter(s -> s.getSpec() != null && school.equals(s.getSpec().getSchool()))
-                            .count();
-                        if (used >= quota) {
-                            return Mono.<Void>error(new QuotaFullException(notBlank(
-                                cfg.getSchoolQuotaFullMessage(),
-                                "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。")));
-                        }
-                    }
-                }
-                return Mono.empty();
-            }));
+        return setting.get().flatMap(cfg -> {
+            if (!isPerSchool(cfg)) {
+                int totalQuota = cfg.getTotalQuota();
+                if (totalQuota <= 0) return Mono.empty();
+                return count(null).flatMap(n -> n >= totalQuota
+                    ? Mono.<Void>error(new QuotaFullException(notBlank(
+                        cfg.getQuotaFullMessage(), "本次晚安计划报名名额已满，感谢你的热情支持！")))
+                    : Mono.empty());
+            }
+            if (body.school() == null) return Mono.empty();
+            int quota = cfg.getPerSchoolQuota();
+            var overrides = cfg.getSchoolQuotas();
+            if (overrides != null && overrides.containsKey(body.school())) {
+                var specific = overrides.get(body.school());
+                quota = specific == null ? 0 : specific;
+            }
+            if (quota <= 0) return Mono.empty();
+            final int quotaLimit = quota;
+            final String school = body.school();
+            return count(s -> s.getSpec() != null && school.equals(s.getSpec().getSchool())).flatMap(n -> n >= quotaLimit
+                ? Mono.<Void>error(new QuotaFullException(notBlank(
+                    cfg.getSchoolQuotaFullMessage(),
+                    "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。")))
+                : Mono.empty());
+        });
     }
 
     private static Signup toEntity(SignupRequest body, String ip, String province, String city) {
