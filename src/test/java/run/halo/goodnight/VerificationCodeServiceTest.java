@@ -13,36 +13,11 @@ import run.halo.app.notification.NotificationReasonEmitter;
 /** 发码三态与失败回滚单测。 */
 class VerificationCodeServiceTest {
 
-    private VerificationCodeService service(SmtpMailService smtp, HaloMailService haloMail) {
+    private VerificationCodeService service(SmtpMailService smtp) {
         return new VerificationCodeService(
             mock(NotificationCenter.class),
             mock(NotificationReasonEmitter.class),
-            smtp,
-            haloMail);
-    }
-
-    private VerificationCodeService service(SmtpMailService smtp) {
-        var haloMail = mock(HaloMailService.class);
-        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(false));
-        return service(smtp, haloMail);
-    }
-
-    @Test
-    void SMTP未配置时复用Halo系统邮箱发码() {
-        var smtp = mock(SmtpMailService.class);
-        when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
-            .thenReturn(Mono.just(false)); // 插件后台没单独配 SMTP
-        var haloMail = mock(HaloMailService.class);
-        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(true));
-        var service = service(smtp, haloMail);
-
-        assertEquals(VerificationCodeService.SendOutcome.SENT,
-            service.sendCode("halo-mail@qq.com", "某大学").block(),
-            "插件 SMTP 未配置时应复用 Halo 系统邮箱发出");
-        var subject = ArgumentCaptor.forClass(String.class);
-        verify(haloMail).send(eq("halo-mail@qq.com"), subject.capture(), anyString());
-        assertTrue(subject.getValue().matches(".*\\d{6}$"),
-            "Halo 邮箱发信的标题也要带 6 位验证码");
+            smtp);
     }
 
     @Test
@@ -55,10 +30,10 @@ class VerificationCodeServiceTest {
         var service = service(smtp);
 
         assertEquals(VerificationCodeService.SendOutcome.FAILED,
-            service.sendCode("AA@QQ.com", "某大学").block(), "投递失败应返回 FAILED，不是「太频繁」");
+            service.sendCode("AA@QQ.com", "某大学", "某大学校墙联盟").block(), "投递失败应返回 FAILED，不是「太频繁」");
         // 失败回滚后再次发码不应被 60 秒限流挡住
         assertEquals(VerificationCodeService.SendOutcome.SENT,
-            service.sendCode("aa@qq.com", "某大学").block(), "大小写不同的同邮箱应立即可重试");
+            service.sendCode("aa@qq.com", "某大学", "某大学校墙联盟").block(), "大小写不同的同邮箱应立即可重试");
     }
 
     @Test
@@ -69,7 +44,7 @@ class VerificationCodeServiceTest {
         var service = service(smtp);
 
         assertEquals(VerificationCodeService.SendOutcome.SENT,
-            service.sendCode("subject-code@qq.com", "某大学").block());
+            service.sendCode("subject-code@qq.com", "某大学", "某大学校墙联盟").block());
 
         var subject = ArgumentCaptor.forClass(String.class);
         verify(smtp).sendOne(eq("subject-code@qq.com"), subject.capture(), anyString(), any());
@@ -89,8 +64,9 @@ class VerificationCodeServiceTest {
     }
     @Test
     void 模板按位灌入验证码且无残留占位符() {
-        var html = VerificationCodeService.renderCodeHtml("172664");
+        var html = VerificationCodeService.renderCodeHtml("172664", "重庆市第八中学校");
         assertFalse(html.contains("{{"), "占位符应全部替换干净");
+        assertTrue(html.contains("重庆市第八中学校"), "署名应带上所属校墙");
         assertTrue(html.contains("172664"), "预文本应含完整验证码");
         for (var d : "172664".toCharArray()) {
             assertTrue(html.contains(">" + d + "</td>"), "六格应逐位渲染: " + d);

@@ -154,7 +154,8 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                         "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。"),
                     nz(cfg.getSignupStartAt()), nz(cfg.getSignupEndAt()),
                     windowError == null ? "" : windowError,
-                    signupState(cfg), clampMarquee(cfg.getMarqueeDuration()));
+                    signupState(cfg),
+                    Math.max(8, Math.min(120, cfg.getMarqueeDuration())));
             })
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
@@ -176,12 +177,13 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                     return Mono.error(new IllegalArgumentException("请填写正确的邮箱地址"));
                 }
                 var school = body.school() == null ? "" : body.school().trim();
+                var wall = body.wall() == null ? "" : body.wall().trim();
                 // 前置校验收制在发码之前：名额满/学校未参与时直接拦截，不发送验证码邮件，减轻邮件负担
                 var probe = new SignupRequest(email, null, null, school, null, null, null);
                 return ensureSignupOpen(probe)
                     .then(ensureSchoolAllowed(probe, request))
                     .then(ensureQuotaAvailable(probe))
-                    .then(Mono.defer(() -> codeService.sendCode(email, school)));
+                    .then(Mono.defer(() -> codeService.sendCode(email, school, wall)));
             })
             .flatMap(outcome -> switch (outcome) {
                 case SENT -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
@@ -620,11 +622,6 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         return value == null || value.isBlank() ? fallback : value;
     }
 
-    /** 后台填错也不让跑马灯快到看不清或慢到像卡住。 */
-    private static int clampMarquee(int v) {
-        return v < 8 ? 8 : Math.min(v, 120);
-    }
-
     private static String nz(String value) {
         return value == null ? "" : value;
     }
@@ -848,7 +845,7 @@ h1{font-size:20px;color:#f4dfae}p{line-height:1.9;color:#ded6c6}
                              String quotaFullMessage, String schoolQuotaFullMessage,
                              String signupStartAt, String signupEndAt, String signupWindowMessage,
                              String signupState, int marqueeDuration) {}
-    public record EmailRequest(String email, String school) {}
+    public record EmailRequest(String email, String school, String wall) {}
     public record SignupRequest(String email, String code, String nickname,
                                 String school, String wall, String wish, String deviceId) {}
     public record OkView(boolean ok, String message, int rank, int total) {
