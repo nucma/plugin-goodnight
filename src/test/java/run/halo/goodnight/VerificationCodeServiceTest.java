@@ -13,21 +13,28 @@ import run.halo.app.notification.NotificationReasonEmitter;
 /** 发码三态与失败回滚单测。 */
 class VerificationCodeServiceTest {
 
-    private VerificationCodeService service(SmtpMailService smtp) {
+    private VerificationCodeService service(SmtpMailService smtp, HaloMailService haloMail) {
         return new VerificationCodeService(
             mock(NotificationCenter.class),
             mock(NotificationReasonEmitter.class),
-            smtp);
+            smtp,
+            haloMail);
+    }
+
+    private VerificationCodeService service(SmtpMailService smtp) {
+        return service(smtp, mock(HaloMailService.class));
     }
 
     @Test
     void 投递失败返回FAILED且可立即重试() {
         var smtp = mock(SmtpMailService.class);
-        // 第一次投递抛错，第二次成功
+        var haloMail = mock(HaloMailService.class);
+        // 独立 SMTP 第一次抛错、第二次成功；Halo 邮箱配置层不可用
         when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
             .thenReturn(Mono.error(new RuntimeException("SMTP down")))
             .thenReturn(Mono.just(true));
-        var service = service(smtp);
+        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(false));
+        var service = service(smtp, haloMail);
 
         assertEquals(VerificationCodeService.SendOutcome.FAILED,
             service.sendCode("AA@QQ.com", "某大学", "某大学校墙联盟").block(), "投递失败应返回 FAILED，不是「太频繁」");
@@ -50,6 +57,28 @@ class VerificationCodeServiceTest {
         verify(smtp).sendOne(eq("subject-code@qq.com"), subject.capture(), anyString(), any());
         assertTrue(subject.getValue().matches(".*\\d{6}$"),
             "独立 SMTP 的标题也要带 6 位验证码，收件通知里直接可见");
+    }
+
+    @Test
+    void SMTP未配置时复用Halo邮箱发原样HTML不走通知中心() {
+        // 回归防护：0.0.35 曾误删 HaloMailService 中间层，导致未配独立 SMTP 时
+        // 直接掉到通知中心模板，邮件带模板尾巴、正文被改写。
+        var smtp = mock(SmtpMailService.class);
+        var haloMail = mock(HaloMailService.class);
+        var center = mock(NotificationCenter.class);
+        var emitter = mock(NotificationReasonEmitter.class);
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(false));
+        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(true));
+        var service = new VerificationCodeService(center, emitter, smtp, haloMail);
+
+        assertEquals(VerificationCodeService.SendOutcome.SENT,
+            service.sendCode("halo@qq.com", "某大学", "某校墙联盟").block());
+        // 走到了 Halo 邮箱配置层
+        var html = ArgumentCaptor.forClass(String.class);
+        verify(haloMail).send(eq("halo@qq.com"), anyString(), html.capture());
+        assertTrue(html.getValue().contains("某校墙联盟"), "原样 HTML 应带校墙名署名");
+        // 没有惊动通知中心（通知中心模板会改写正文、带尾巴）
+        verifyNoInteractions(center, emitter);
     }
 
     @Test
