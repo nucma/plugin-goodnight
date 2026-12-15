@@ -20,6 +20,7 @@ import {
   listMembers,
   listLetters,
   listSignups,
+  mailToSignup,
   saveLetter,
   saveSettings,
   sendLetterNow,
@@ -1342,6 +1343,44 @@ async function handleTestMail() {
     testing.value = false;
   }
 }
+
+// ---- 给指定已报名者单独发邮件 ----
+const mailTarget = ref<Signup | undefined>(undefined);
+const mailSubject = ref("");
+const mailHtml = ref("");
+const mailSending = ref(false);
+
+function openMailDialog(signup: Signup) {
+  mailTarget.value = signup;
+  mailSubject.value = "晚安计划 · 一封给你的信";
+  mailHtml.value = "";
+}
+
+function closeMailDialog() {
+  mailTarget.value = undefined;
+}
+
+async function handleSendSignupMail() {
+  const target = mailTarget.value;
+  if (!target) return;
+  if (!mailSubject.value.trim()) { Toast.warning("请填写邮件主题"); return; }
+  if (!mailHtml.value.trim()) { Toast.warning("请填写邮件正文（支持 HTML）"); return; }
+  mailSending.value = true;
+  try {
+    const ok = await mailToSignup(target.metadata.name, mailSubject.value.trim(), mailHtml.value);
+    if (ok) {
+      Toast.success(`邮件已发给 ${target.spec.email}`);
+      closeMailDialog();
+    } else {
+      Toast.error("派发失败，请检查发信配置");
+    }
+  } catch (error) {
+    console.error("单独发信失败", error);
+    Toast.error("单独发信失败，请检查发信配置");
+  } finally {
+    mailSending.value = false;
+  }
+}
 </script>
 
 <template>
@@ -1499,7 +1538,14 @@ async function handleTestMail() {
               </td>
               <td class="gn-time">{{ formatDatetime(signup.metadata.creationTimestamp) }}</td>
               <td>
-                <VButton size="sm" type="danger" @click="removeSignup(signup)">删除</VButton>
+                <div class="gn-row-actions gn-row-actions--icon">
+                  <button type="button" class="gn-icon-btn" title="单独发邮件" aria-label="单独发邮件" @click="openMailDialog(signup)">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>
+                  </button>
+                  <button type="button" class="gn-icon-btn gn-icon-btn--danger" title="删除报名" aria-label="删除报名" @click="removeSignup(signup)">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 10v6M14 10v6"/></svg>
+                  </button>
+                </div>
               </td>
             </tr>
           </tbody>
@@ -1510,6 +1556,27 @@ async function handleTestMail() {
         <VPagination v-model:page="page" v-model:size="size" :total="total" />
       </div>
     </section>
+
+    <!-- 给指定已报名者单独发邮件 -->
+    <div v-if="mailTarget" class="gn-mail-mask" @click.self="closeMailDialog">
+      <div class="gn-mail-dialog" role="dialog" aria-modal="true" aria-label="单独发邮件">
+        <div class="gn-mail-head">
+          <strong>给「{{ mailTarget.spec.nickname || mailTarget.spec.email }}」发邮件</strong>
+          <button type="button" class="gn-mail-x" aria-label="关闭" @click="closeMailDialog">×</button>
+        </div>
+        <div class="gn-mail-to">收件：{{ mailTarget.spec.email }}</div>
+        <label class="gn-mail-label">主题
+          <input v-model="mailSubject" type="text" class="gn-mail-input" />
+        </label>
+        <label class="gn-mail-label">正文（支持 HTML）
+          <textarea v-model="mailHtml" rows="10" class="gn-mail-textarea" placeholder="<p>你好，……</p>"></textarea>
+        </label>
+        <div class="gn-mail-actions">
+          <VButton @click="closeMailDialog">取消</VButton>
+          <VButton type="primary" :loading="mailSending" @click="handleSendSignupMail">发送</VButton>
+        </div>
+      </div>
+    </div>
 
     <!-- 候补名单 -->
     <section v-show="tab === 'waitlist'" class="gn-panel">
@@ -1550,7 +1617,11 @@ async function handleTestMail() {
               <td class="gn-email">{{ item.email }}</td>
               <td class="gn-time">{{ item.createdAt }}</td>
               <td>{{ item.source === 'quota-full' ? '名额已满' : item.source }}</td>
-              <td><VButton size="sm" type="danger" @click="removeWaitlist(item)">删除</VButton></td>
+              <td>
+                <button type="button" class="gn-icon-btn gn-icon-btn--danger" title="删除候补登记" aria-label="删除候补登记" @click="removeWaitlist(item)">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 10v6M14 10v6"/></svg>
+                </button>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -3375,6 +3446,34 @@ async function handleTestMail() {
 .gn-first-letter-tag { margin-left: auto; padding: 2px 9px; border-radius: 999px; background: #f0eaf7; color: #6d4f96; font-size: 11px; }
 
 .gn-row-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+/* 操作列很窄：文字按钮会被挤成竖排，改用图标按钮（title 提示用途） */
+.gn-row-actions--icon { gap: 4px; flex-wrap: nowrap; }
+.gn-icon-btn { display: inline-flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px; padding: 0; border: 1px solid #e6e0ee; border-radius: 8px;
+  background: #fff; color: #6e5f8c; cursor: pointer; flex: none; }
+.gn-icon-btn svg { width: 16px; height: 16px; }
+.gn-icon-btn:hover { background: #f7f4fb; border-color: #cfc0e0; }
+.gn-icon-btn--danger { color: #c23b3b; }
+.gn-icon-btn--danger:hover { background: #fdf1f1; border-color: #e8b8b8; }
+.gn-icon-btn:focus-visible { outline: 2px solid #6e5f8c; outline-offset: 2px; }
+
+/* 单独发邮件弹窗 */
+.gn-mail-mask { position: fixed; inset: 0; z-index: 200; display: flex; align-items: center;
+  justify-content: center; padding: 24px; background: rgba(12, 9, 28, .52); }
+.gn-mail-dialog { width: min(560px, 100%); max-height: 90vh; overflow-y: auto; padding: 24px;
+  border-radius: 14px; background: #fff; box-shadow: 0 24px 64px rgba(0,0,0,.28); }
+.gn-mail-head { display: flex; align-items: center; justify-content: space-between;
+  font-size: 16px; color: #1a1230; }
+.gn-mail-x { border: 0; background: transparent; font-size: 22px; line-height: 1;
+  color: #8e7fa0; cursor: pointer; }
+.gn-mail-to { margin-top: 8px; padding: 8px 12px; border-radius: 8px;
+  background: #f7f4fb; font-size: 12px; color: #6e5f8c; word-break: break-all; }
+.gn-mail-label { display: block; margin-top: 16px; font-size: 12px; color: #8e7fa0; }
+.gn-mail-input, .gn-mail-textarea { display: block; width: 100%; margin-top: 8px; padding: 10px 12px;
+  border: 1px solid #e6e0ee; border-radius: 8px; font: inherit; font-size: 13px; color: #1a1230;
+  box-sizing: border-box; }
+.gn-mail-textarea { resize: vertical; line-height: 1.6; }
+.gn-mail-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
 
 code { padding: 1px 5px; border-radius: 4px; background: #f2ebfa; color: #6d4f96; font-size: 11px; }
 
