@@ -161,6 +161,20 @@ export async function testMail(email: string, school?: string): Promise<boolean>
   return data?.ok === true;
 }
 
+/** 后台：给指定已报名者单独发一封邮件 */
+export async function mailToSignup(
+  signupName: string,
+  subject: string,
+  html: string
+): Promise<boolean> {
+  const { data } = await axiosInstance.post(
+    `${ADMIN_URL}/signups/-/mail`,
+    { signupName, subject, html },
+    { headers: { "Content-Type": "application/json" } }
+  );
+  return data?.ok === true;
+}
+
 export async function getSchedule(): Promise<GoodnightSchedule | undefined> {
   try {
     const { data } = await axiosInstance.get(SCHEDULE_URL);

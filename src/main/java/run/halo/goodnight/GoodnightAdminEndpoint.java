@@ -46,6 +46,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     private final GoodnightSendExecutor executor;
     private final GoodnightMailService mailService;
     private final GoodnightSettingStore settingStore;
+    private final SignupReceiptMailService receiptMailService;
     private final ReactiveExtensionClient extensionClient;
     private final ExtensionClient client;
 
@@ -60,6 +61,10 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             .POST("/mail/test", this::testMail,
                 builder -> builder.operationId("TestGoodnightMail")
                     .description("发送测试邮件验证通知链路")
+                    .tag(tag))
+            .POST("/signups/-/mail", this::mailToSignup,
+                builder -> builder.operationId("MailGoodnightSignup")
+                    .description("给指定已报名者单独发一封邮件")
                     .tag(tag))
             .GET("/settings", this::getSettings,
                 builder -> builder.operationId("GetGoodnightSettings")
@@ -648,6 +653,23 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 .bodyValue(new OkView(Boolean.TRUE.equals(ok))));
     }
 
+    /** 后台：给指定已报名者单独发一封邮件（主题与正文由操作者填写）。 */
+    private Mono<ServerResponse> mailToSignup(ServerRequest request) {
+        return request.bodyToMono(SignupMailRequest.class)
+            .flatMap(body -> extensionClient.fetch(Signup.class, body.signupName())
+                .flatMap(signup -> receiptMailService.sendRaw(
+                    signup.getSpec() == null ? null : signup.getSpec().getEmail(),
+                    signup.getSpec() == null ? null : signup.getSpec().getSchool(),
+                    body.subject(), body.html()))
+                .flatMap(ok -> ok
+                    ? ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(new OkView(true))
+                    : ServerResponse.status(503).contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(new OkView(false))))
+            .switchIfEmpty(ServerResponse.status(404).contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new OkView(false)));
+    }
+
     /** 授权码回显掩码：非明文，避免 GET /settings 把发信台口令泄露给有读权限的角色。 */
     private static final String CONSOLE_CODE_MASK = "******";
 
@@ -877,6 +899,8 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
 
     public record SendResultView(int sent, int failed, int total) {}
     public record TestMailRequest(String email, String school) {}
+    /** 后台单独发信：按 signupName 取报名记录的邮箱与学校，主题与 html 由操作者填写。 */
+    public record SignupMailRequest(String signupName, String subject, String html) {}
     public record LetterView(String name, String title, boolean enabled, String sendAt,
                              String subject, String body, boolean html, String bodySource,
                              String uploadedFileName, boolean dedicatedSender, boolean sent,
