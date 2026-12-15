@@ -143,44 +143,52 @@ public class GoodnightSetting {
                 .warn("读取晚安计划设置失败，按默认配置处理: {}", error.toString()))
             .defaultIfEmpty(defaults())
             .onErrorReturn(defaults())
-            .map(cfg -> {
-                // 缺省字段兜底，避免旧配置缺 key 导致 NPE
-                if (cfg.getTexts() == null) {
-                    cfg.setTexts(new java.util.LinkedHashMap<>());
-                }
-                if (cfg.getMailAccounts() == null) {
-                    cfg.setMailAccounts(new ArrayList<>());
-                }
-                if (cfg.getAllowedSchools() == null) {
-                    cfg.setAllowedSchools(List.of());
-                }
-                if (cfg.getSchoolQuotas() == null) {
-                    cfg.setSchoolQuotas(new java.util.LinkedHashMap<>());
-                }
-                if (cfg.getQuotaMode() == null || cfg.getQuotaMode().isBlank()) {
-                    cfg.setQuotaMode("total");
-                }
-                if (cfg.getConsoleCode() == null) {
-                    cfg.setConsoleCode("");
-                }
-                if (cfg.getSignupStartAt() == null) {
-                    cfg.setSignupStartAt("");
-                }
-                if (cfg.getSignupEndAt() == null) {
-                    cfg.setSignupEndAt("");
-                }
-                if (cfg.getUnsubscribeSecret() == null) {
-                    cfg.setUnsubscribeSecret("");
-                }
-                if (cfg.getSiteBaseUrl() == null) {
-                    cfg.setSiteBaseUrl("");
-                }
-                return cfg;
-            });
+            .map(GoodnightSetting::normalize);
     }
 
     public Mono<BasicConfig> get() {
         return config();
+    }
+
+    /**
+     * 缺省字段兜底，避免旧配置缺 key 导致 NPE。
+     * 读取（config）与写入（SettingStore）两条路径共用这一份，防止加字段时漏补一处。
+     */
+    public static BasicConfig normalize(BasicConfig cfg) {
+        if (cfg == null) {
+            cfg = new BasicConfig();
+        }
+        if (cfg.getTexts() == null) {
+            cfg.setTexts(new java.util.LinkedHashMap<>());
+        }
+        if (cfg.getMailAccounts() == null) {
+            cfg.setMailAccounts(new ArrayList<>());
+        }
+        if (cfg.getAllowedSchools() == null) {
+            cfg.setAllowedSchools(List.of());
+        }
+        if (cfg.getSchoolQuotas() == null) {
+            cfg.setSchoolQuotas(new java.util.LinkedHashMap<>());
+        }
+        if (cfg.getQuotaMode() == null || cfg.getQuotaMode().isBlank()) {
+            cfg.setQuotaMode("total");
+        }
+        if (cfg.getConsoleCode() == null) {
+            cfg.setConsoleCode("");
+        }
+        if (cfg.getSignupStartAt() == null) {
+            cfg.setSignupStartAt("");
+        }
+        if (cfg.getSignupEndAt() == null) {
+            cfg.setSignupEndAt("");
+        }
+        if (cfg.getUnsubscribeSecret() == null) {
+            cfg.setUnsubscribeSecret("");
+        }
+        if (cfg.getSiteBaseUrl() == null) {
+            cfg.setSiteBaseUrl("");
+        }
+        return cfg;
     }
 
     public static BasicConfig defaults() {

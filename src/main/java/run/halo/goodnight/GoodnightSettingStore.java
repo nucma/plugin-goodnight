@@ -43,7 +43,7 @@ public class GoodnightSettingStore {
                 }
                 try {
                     var cfg = MAPPER.readValue(raw, GoodnightSetting.BasicConfig.class);
-                    return cfg == null ? GoodnightSetting.defaults() : normalize(cfg);
+                    return cfg == null ? GoodnightSetting.defaults() : GoodnightSetting.normalize(cfg);
                 } catch (Exception e) {
                     log.warn("解析晚安计划配置失败，按默认配置处理: {}", e.toString());
                     return GoodnightSetting.defaults();
@@ -55,7 +55,7 @@ public class GoodnightSettingStore {
 
     /** 保存配置：合并默认值后写入 basic 键。 */
     public Mono<GoodnightSetting.BasicConfig> save(GoodnightSetting.BasicConfig input) {
-        var cfg = normalize(input == null ? new GoodnightSetting.BasicConfig() : input);
+        var cfg = GoodnightSetting.normalize(input);
         final String json;
         try {
             json = MAPPER.writeValueAsString(cfg);
@@ -79,40 +79,5 @@ public class GoodnightSettingStore {
                 cm.setData(data);
                 return client.create(cm).thenReturn(cfg);
             }));
-    }
-
-    /** 兜底缺省字段，避免旧数据缺 key 导致 NPE。 */
-    private static GoodnightSetting.BasicConfig normalize(GoodnightSetting.BasicConfig cfg) {
-        if (cfg.getTexts() == null) {
-            cfg.setTexts(new java.util.LinkedHashMap<>());
-        }
-        if (cfg.getMailAccounts() == null) {
-            cfg.setMailAccounts(new java.util.ArrayList<>());
-        }
-        if (cfg.getAllowedSchools() == null) {
-            cfg.setAllowedSchools(java.util.List.of());
-        }
-        if (cfg.getSchoolQuotas() == null) {
-            cfg.setSchoolQuotas(new java.util.HashMap<>());
-        }
-        if (cfg.getQuotaMode() == null || cfg.getQuotaMode().isBlank()) {
-            cfg.setQuotaMode("total");
-        }
-        if (cfg.getConsoleCode() == null) {
-            cfg.setConsoleCode("");
-        }
-        if (cfg.getSignupStartAt() == null) {
-            cfg.setSignupStartAt("");
-        }
-        if (cfg.getSignupEndAt() == null) {
-            cfg.setSignupEndAt("");
-        }
-        if (cfg.getUnsubscribeSecret() == null) {
-            cfg.setUnsubscribeSecret("");
-        }
-        if (cfg.getSiteBaseUrl() == null) {
-            cfg.setSiteBaseUrl("");
-        }
-        return cfg;
     }
 }
