@@ -101,4 +101,26 @@ class VerificationCodeServiceTest {
             assertTrue(html.contains(">" + d + "</td>"), "六格应逐位渲染: " + d);
         }
     }
+
+    @Test
+    void 只读查询不消费验证码而修改会消费() {
+        var smtp = mock(SmtpMailService.class);
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(true));
+        var service = service(smtp);
+        var email = "check-then-update@qq.com";
+        assertEquals(VerificationCodeService.SendOutcome.SENT, service.sendCode(email).block());
+
+        var subject = ArgumentCaptor.forClass(String.class);
+        verify(smtp).sendOne(eq(email), subject.capture(), anyString(), any());
+        var m = java.util.regex.Pattern.compile("(\\d{6})").matcher(subject.getValue());
+        assertTrue(m.find(), "邮件标题应含 6 位验证码");
+        var code = m.group(1);
+
+        // 查询不消费：连续两次 check 都应通过（先查后改的同码场景）
+        assertTrue(service.check(email, code), "第一次查询应通过");
+        assertTrue(service.check(email, code), "第二次查询仍应通过（不消费）");
+        // 修改消费：verify 通过后码失效
+        assertTrue(service.verify(email, code), "修改校验应通过");
+        assertFalse(service.check(email, code), "修改后验证码应失效");
+    }
 }

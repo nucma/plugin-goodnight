@@ -121,20 +121,29 @@ public class VerificationCodeService {
 
     /** 校验验证码，成功即消费（一次性）。 */
     public boolean verify(String email, String code) {
+        var ok = check(email, code);
+        if (ok) {
+            codes.remove(email.trim().toLowerCase(java.util.Locale.ROOT));
+        }
+        return ok;
+    }
+
+    /**
+     * 校验但不消费：供「查本人寄语」这类只读操作使用。
+     * 用户在同一个弹层里先查后改，查询若消费掉验证码，紧跟着的保存就会因码已失效而失败。
+     * 验证码仍有 10 分钟有效期，且只有本人邮箱能收到，只读场景允许复用。
+     */
+    public boolean check(String email, String code) {
         if (email == null || code == null) {
             return false;
         }
-        var normalized = email.trim().toLowerCase();
+        var normalized = email.trim().toLowerCase(java.util.Locale.ROOT);
         var entry = codes.get(normalized);
         if (entry == null || entry.expiresAt().isBefore(Instant.now())) {
             codes.remove(normalized);
             return false;
         }
-        var ok = constantTimeEquals(entry.code(), code.trim());
-        if (ok) {
-            codes.remove(normalized);
-        }
-        return ok;
+        return constantTimeEquals(entry.code(), code.trim());
     }
 
     private static boolean constantTimeEquals(String a, String b) {
