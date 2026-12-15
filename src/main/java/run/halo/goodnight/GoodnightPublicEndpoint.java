@@ -102,6 +102,10 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 builder -> builder.operationId("CreateGoodnightSignup")
                     .description("提交晚安计划报名（公开）")
                     .tag(tag))
+            .POST("/plugins/PluginGoodnight/signups/mine/send-code", this::sendMyWishCode,
+                builder -> builder.operationId("SendMyGoodnightWishCode")
+                    .description("查改本人寄语专用发码：只确认邮箱已报名，不走报名名额与学校校验")
+                    .tag(tag))
             .GET("/plugins/PluginGoodnight/signups/mine", this::getMyWish,
                 builder -> builder.operationId("GetMyGoodnightWish")
                     .description("凭邮箱验证码查询本人报名寄语（公开）")
@@ -268,8 +272,40 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
     }
 
     /**
+     * 查改本人寄语专用发码。
+     * 不能复用报名用的 send-code：那条链路会先做学校/名额/窗口校验，
+     * 而查改场景用户只填邮箱、且报名可能已结束，会被误判为 403。
+     * 这里只确认邮箱确实有报名记录，再按记录里的学校选发信账号发码。
+     */
+    private Mono<ServerResponse> sendMyWishCode(ServerRequest request) {
+        return withRateLimit(request, request.bodyToMono(EmailRequest.class)
+            .flatMap(body -> {
+                var email = normalizeEmail(body.email() == null ? "" : body.email());
+                if (!EMAIL_PATTERN.matcher(email).matches()) {
+                    throw new IllegalArgumentException("邮箱格式不正确");
+                }
+                return findMySignup(email)
+                    .switchIfEmpty(Mono.error(new IllegalArgumentException("该邮箱没有报名记录")))
+                    .flatMap(signup -> codeService.sendCode(
+                        email, nz(signup.getSpec().getSchool()), nz(signup.getSpec().getWall())));
+            })
+            .flatMap(outcome -> switch (outcome) {
+                case SENT -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new OkView(true, "验证码已发送，请查收邮件"));
+                case THROTTLED -> ServerResponse.status(429).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorResponse("发送过于频繁，请 60 秒后再试"));
+                case FAILED -> ServerResponse.status(503).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorResponse("验证码邮件发送失败，请稍后重试或联系管理员"));
+            })
+            .onErrorResume(IllegalArgumentException.class, e -> badRequest(e.getMessage()))
+            .onErrorResume(TooManyRequestsException.class, e -> ServerResponse.status(429)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage()))));
+    }
+
+    /**
      * 查询本人寄语：邮箱 + 一次性验证码确认归属，只回本人 wish，不回昵称/学校/IP 等字段。
-     * GET 参数：email、code（复用现有 send-code 端点发送）。
+     * GET 参数：email、code（走专用的 signups/mine/send-code 发送）。
      */
     private Mono<ServerResponse> getMyWish(ServerRequest request) {
         var email = normalizeEmail(request.queryParam("email").orElse(""));
