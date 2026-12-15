@@ -26,6 +26,21 @@ class GoodnightSettingStoreTest {
     }
 
     @Test
+    void normalize补齐全部引用类型字段防止读写两条路径漂移() throws Exception {
+        // 回归防护：读(config)与写(Store)曾各写一份缺省兜底，字段范围漂移(Store 有 unsubscribeSecret、
+        // Setting 没有)，将来加字段必漏一处。现在共用 GoodnightSetting.normalize。
+        // 用反射枚举 BasicConfig 所有引用类型字段，normalize(null) 后不得仍有 null。
+        var cfg = GoodnightSetting.normalize(null);
+        assertNotNull(cfg);
+        for (var field : GoodnightSetting.BasicConfig.class.getDeclaredFields()) {
+            if (field.getType().isPrimitive()) continue;
+            field.setAccessible(true);
+            Object value = field.get(cfg);
+            assertNotNull(value, "normalize 未补齐字段: " + field.getName());
+        }
+    }
+
+    @Test
     void 未知字段不影响SMTP账号读取() throws Exception {
         var account = new LinkedHashMap<String, Object>();
         account.put("id", "a1");
