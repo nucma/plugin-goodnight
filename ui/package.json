@@ -1,6 +1,6 @@
 {
   "name": "@halo-dev/plugin-goodnight-console",
-  "version": "0.0.40",
+  "version": "0.0.41",
   "type": "module",
   "scripts": {
     "dev": "rsbuild build --env-mode development --watch",
