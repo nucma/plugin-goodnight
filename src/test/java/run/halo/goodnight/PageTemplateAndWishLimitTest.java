@@ -51,7 +51,8 @@ class PageTemplateAndWishLimitTest {
         var endpoint = new GoodnightPublicEndpoint(
             mock(ReactiveExtensionClient.class), mock(GoodnightSetting.class),
             mock(VerificationCodeService.class), mock(io.github.resilience4j.ratelimiter.RateLimiterRegistry.class),
-            mock(UnsubscribeService.class), mock(IpLocationService.class));
+            mock(UnsubscribeService.class), mock(IpLocationService.class),
+            mock(SignupReceiptMailService.class));
         Method validate = GoodnightPublicEndpoint.class.getDeclaredMethod(
             "validateFields", GoodnightPublicEndpoint.SignupRequest.class);
         validate.setAccessible(true);

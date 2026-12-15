@@ -84,6 +84,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
     private final RateLimiterRegistry rateLimiterRegistry;
     private final UnsubscribeService unsubscribeService;
     private final IpLocationService ipLocationService;
+    private final SignupReceiptMailService receiptMailService;
 
     @Override
     public RouterFunction<ServerResponse> endpoint() {
@@ -100,6 +101,14 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             .POST("/plugins/PluginGoodnight/signups", this::createSignup,
                 builder -> builder.operationId("CreateGoodnightSignup")
                     .description("提交晚安计划报名（公开）")
+                    .tag(tag))
+            .GET("/plugins/PluginGoodnight/signups/mine", this::getMyWish,
+                builder -> builder.operationId("GetMyGoodnightWish")
+                    .description("凭邮箱验证码查询本人报名寄语（公开）")
+                    .tag(tag))
+            .PUT("/plugins/PluginGoodnight/signups/mine", this::updateMyWish,
+                builder -> builder.operationId("UpdateMyGoodnightWish")
+                    .description("凭邮箱验证码在报名窗口内修改本人寄语（公开）")
                     .tag(tag))
             .GET("/plugins/PluginGoodnight/waitlist/captcha", this::waitlistCaptcha,
                 builder -> builder.operationId("GetGoodnightWaitlistCaptcha")
@@ -223,6 +232,8 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 return ipLocationService.locate(ip)
                     .flatMap(loc -> client.create(toEntity(body, ip, loc.province(), loc.city())));
             })
+            // 报名成功回执邮件：异步发出、失败不影响报名（服务内已吞掉发信异常）。
+            .doOnNext(signup -> receiptMailService.send(signup).subscribe())
             // 提交提速：只走服务端 countBy 拿总数，不再把全量 Signup 拉到内存算名次。
             .flatMap(signup -> client.countBy(Signup.class, null)
                 .map(n -> {
@@ -254,6 +265,92 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             .onErrorResume(TooManyRequestsException.class, e -> ServerResponse.status(429)
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorResponse(e.getMessage())));
+    }
+
+    /**
+     * 查询本人寄语：邮箱 + 一次性验证码确认归属，只回本人 wish，不回昵称/学校/IP 等字段。
+     * GET 参数：email、code（复用现有 send-code 端点发送）。
+     */
+    private Mono<ServerResponse> getMyWish(ServerRequest request) {
+        var email = normalizeEmail(request.queryParam("email").orElse(""));
+        var code = request.queryParam("code").orElse("");
+        if (!EMAIL_PATTERN.matcher(email).matches()) {
+            return badRequest("邮箱格式不正确");
+        }
+        return withRateLimit(request, Mono.fromCallable(() -> {
+            if (!codeService.verify(email, code)) {
+                throw new IllegalArgumentException("验证码错误或已过期，请重新获取");
+            }
+            return true;
+        }).flatMap(ok -> findMySignup(email))
+            .flatMap(signup -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new WishView(nz(signup.getSpec().getWish()), beforeWishWindowClose())))
+            .switchIfEmpty(ServerResponse.status(404).contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse("该邮箱没有报名记录")))
+            .onErrorResume(IllegalArgumentException.class, e -> badRequest(e.getMessage()))
+            .onErrorResume(TooManyRequestsException.class, e -> ServerResponse.status(429)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage()))));
+    }
+
+    /**
+     * 修改本人寄语：邮箱 + 一次性验证码确认归属，且必须在报名窗口内（发信开始前）。
+     * 窗口关闭后只读不写，避免寄语进入已生成/在发的信堆后造成内容不一致。
+     */
+    private Mono<ServerResponse> updateMyWish(ServerRequest request) {
+        return withRateLimit(request, request.bodyToMono(WishUpdateRequest.class)
+            .flatMap(body -> {
+                var email = normalizeEmail(body.email());
+                if (!EMAIL_PATTERN.matcher(email).matches()) throw new IllegalArgumentException("邮箱格式不正确");
+                var wish = body.wish() == null ? "" : body.wish().trim();
+                if (wish.length() < WISH_MIN || wish.length() > WISH_MAX) {
+                    throw new IllegalArgumentException("寄语需 " + WISH_MIN + "–" + WISH_MAX + " 个字");
+                }
+                if (!codeService.verify(email, body.code() == null ? "" : body.code())) {
+                    throw new IllegalArgumentException("验证码错误或已过期，请重新获取");
+                }
+                return setting.get()
+                    .flatMap(cfg -> {
+                        var error = cfg.isSignupOpen() ? signupWindowError(cfg) : "报名暂未开放，请稍后再来";
+                        return error == null
+                            ? Mono.just(new Object[]{email, wish})
+                            : Mono.error(new SignupClosedException(error));
+                    })
+                    .switchIfEmpty(Mono.just(new Object[]{email, wish}));
+            })
+            .flatMap(pair -> findMySignup((String) pair[0])
+                .flatMap(signup -> {
+                    signup.getSpec().setWish((String) pair[1]);
+                    return client.update(signup);
+                })
+                .map(signup -> new WishView(nz(signup.getSpec().getWish()), true)))
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view))
+            .switchIfEmpty(ServerResponse.status(404).contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse("该邮箱没有报名记录")))
+            .onErrorResume(SignupClosedException.class, e -> ServerResponse.status(403)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())))
+            .onErrorResume(IllegalArgumentException.class, e -> badRequest(e.getMessage()))
+            .onErrorResume(TooManyRequestsException.class, e -> ServerResponse.status(429)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage()))));
+    }
+
+    /** 按邮箱定位本人报名记录（邮箱已归一）。找不到返回 empty。 */
+    private Mono<Signup> findMySignup(String email) {
+        var options = ListOptions.builder().andQuery(equal("spec.email", email)).build();
+        return client.listAll(Signup.class, options, null).next();
+    }
+
+    /** 报名窗口是否仍开放（用于前端决定是否展示"修改"入口）。 */
+    private boolean beforeWishWindowClose() {
+        var cfg = setting.get().block();
+        return cfg == null || cfg.isSignupOpen() && signupWindowError(cfg) == null;
+    }
+
+    private static Mono<ServerResponse> badRequest(String message) {
+        return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
+            .bodyValue(new ErrorResponse(message));
     }
 
     /** 校墙白名单准入：名单为空表示不限制；非空时学校全称必须精确命中。 */
@@ -808,7 +905,6 @@ h1{font-size:20px;color:#f4dfae}p{line-height:1.9;color:#ded6c6}
         return sb.append('"').toString();
     }
 
-    /** 报名名次：按创建时间升序数出「自己是第几个」。时间为空时退化为总数。 */
     private static String escapeHtml(String value) {
         var v = value == null ? "" : value;
         return v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -825,6 +921,10 @@ h1{font-size:20px;color:#f4dfae}p{line-height:1.9;color:#ded6c6}
                              String signupStartAt, String signupEndAt, String signupWindowMessage,
                              String signupState, int marqueeDuration) {}
     public record EmailRequest(String email, String school, String wall) {}
+    /** 查询本人寄语返回：wish=本人寄语，editable=报名窗口是否仍开放（决定能否改）。 */
+    public record WishView(String wish, boolean editable) {}
+    /** 修改本人寄语请求：凭一次性验证码确认归属。 */
+    public record WishUpdateRequest(String email, String code, String wish) {}
     public record SignupRequest(String email, String code, String nickname,
                                 String school, String wall, String wish, String deviceId) {}
     public record OkView(boolean ok, String message, int rank, int total) {
