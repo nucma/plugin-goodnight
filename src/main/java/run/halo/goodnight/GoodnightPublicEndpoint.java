@@ -278,7 +278,8 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             return badRequest("邮箱格式不正确");
         }
         return withRateLimit(request, Mono.fromCallable(() -> {
-            if (!codeService.verify(email, code)) {
+            // 只读查询不消费验证码：同一个弹层里查完紧接着改，码仍需有效
+            if (!codeService.check(email, code)) {
                 throw new IllegalArgumentException("验证码错误或已过期，请重新获取");
             }
             return true;
