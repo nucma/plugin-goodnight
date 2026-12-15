@@ -94,6 +94,14 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 builder -> builder.operationId("GetGoodnightConfig")
                     .description("报名开关、参与校墙白名单与提示文案（公开）")
                     .tag(tag))
+            .GET("/plugins/PluginGoodnight/signups/email-domains", this::getRegisteredDomains,
+                builder -> builder.operationId("GetGoodnightRegisteredDomains")
+                    .description("已报名邮箱的域名去重列表（只读，供查改弹层联想后缀）")
+                    .tag(tag))
+            .GET("/plugins/PluginGoodnight/signups/check", this::checkEmailRegistered,
+                builder -> builder.operationId("CheckGoodnightEmailRegistered")
+                    .description("邮箱是否已报名（只读，限流防枚举，只回布尔不泄露详情）")
+                    .tag(tag))
             .POST("/plugins/PluginGoodnight/send-code", this::sendCode,
                 builder -> builder.operationId("SendGoodnightCode")
                     .description("发送报名邮箱验证码（公开）")
@@ -269,6 +277,44 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             .onErrorResume(TooManyRequestsException.class, e -> ServerResponse.status(429)
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorResponse(e.getMessage())));
+    }
+
+    /**
+     * 已报名邮箱的域名去重列表：查改弹层的后缀联想只提示已报名过的域名，
+     * 不提示通用邮箱后缀，减少输入负担。只回域名、不回具体邮箱，且限流。
+     */
+    private Mono<ServerResponse> getRegisteredDomains(ServerRequest request) {
+        return withRateLimit(request, client.listAll(Signup.class, null, null)
+            .mapNotNull(signup -> {
+                var email = normalizeEmail(signup.getSpec() == null ? "" : signup.getSpec().getEmail());
+                var at = email.lastIndexOf('@');
+                if (at <= 0 || at >= email.length() - 1) return null;
+                return email.substring(at + 1);
+            })
+            .collect(java.util.stream.Collectors.toCollection(java.util.TreeSet::new))
+            .map(domains -> new EmailDomainsView(new java.util.ArrayList<>(domains)))
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view))
+            .onErrorResume(TooManyRequestsException.class, e -> ServerResponse.status(429)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage()))));
+    }
+
+    /**
+     * 邮箱是否已报名：供报名表单与查改弹层在填完邮箱后立即核验，避免用户写完长文案才知道重复。
+     * 只读、限流；只回布尔，不回昵称/学校/寄语等任何详情，防止公开接口被用来枚举报名者信息。
+     */
+    private Mono<ServerResponse> checkEmailRegistered(ServerRequest request) {
+        var email = normalizeEmail(request.queryParam("email").orElse(""));
+        if (!EMAIL_PATTERN.matcher(email).matches()) {
+            return badRequest("邮箱格式不正确");
+        }
+        return withRateLimit(request, findMySignup(email)
+            .map(signup -> new EmailCheckView(true))
+            .defaultIfEmpty(new EmailCheckView(false))
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view))
+            .onErrorResume(TooManyRequestsException.class, e -> ServerResponse.status(429)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage()))));
     }
 
     /**
@@ -960,6 +1006,12 @@ h1{font-size:20px;color:#f4dfae}p{line-height:1.9;color:#ded6c6}
     public record EmailRequest(String email, String school, String wall) {}
     /** 查询本人寄语返回：wish=本人寄语，editable=报名窗口是否仍开放（决定能否改）。 */
     public record WishView(String wish, boolean editable) {}
+
+    /** 邮箱报名状态：刻意只回布尔，避免公开接口泄露报名者信息。 */
+    public record EmailCheckView(boolean registered) {}
+
+    /** 已报名邮箱域名：只有域名，不含任何具体邮箱。 */
+    public record EmailDomainsView(java.util.List<String> domains) {}
     /** 修改本人寄语请求：凭一次性验证码确认归属。 */
     public record WishUpdateRequest(String email, String code, String wish) {}
     public record SignupRequest(String email, String code, String nickname,
