@@ -151,6 +151,8 @@ public class HaloMailService {
         message.saveChanges();
 
         Transport.send(message);
-        log.info("验证码邮件已由插件通过 Halo 邮箱配置发出（{} → {}）", from, to);
+        // 这个方法被验证码、群发、测试发信、报名回执共用，日志不能写死「验证码邮件」；
+        // 带上主题即可准确区分是哪种邮件。
+        log.info("邮件已由插件通过 Halo 邮箱配置发出（{} → {}，主题：{}）", from, to, subject);
     }
 }
