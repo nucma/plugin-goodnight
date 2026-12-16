@@ -6,7 +6,7 @@ plugins {
 }
 
 group 'run.halo.goodnight'
-version '0.0.43'
+version '0.0.44'
 
 repositories {
     maven { url 'https://maven.aliyun.com/repository/public' }
@@ -17,12 +17,18 @@ dependencies {
     implementation platform('run.halo.tools.platform:plugin:2.27.1')
     compileOnly 'run.halo.app:api'
 
+    // MCP 工具 Provider：只编译期依赖 API，不把 API 或 MCP SDK 打进插件 jar。
+    // 运行时由官方 MCP Server 插件提供；没装 MCP Server 时本插件照常启动。
+    compileOnly 'run.halo.mcpserver:api:1.4.1'
+
     // 独立 SMTP 发信：不依赖 Halo 通知中心/邮件插件，支持多账号（各校墙自己的 QQ 邮箱）
     implementation 'org.eclipse.angus:angus-mail:2.0.5'
 
     testImplementation 'run.halo.app:api'
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    testCompileOnly 'run.halo.mcpserver:api:1.4.1'
+    testRuntimeOnly 'run.halo.mcpserver:api:1.4.1'
 }
 
 java {
