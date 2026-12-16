@@ -770,12 +770,18 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         return signup;
     }
 
-    private <T> Mono<T> withRateLimit(ServerRequest request, Mono<T> source) {
+    /**
+     * IP 限流包裹。限流拒绝必须在这里就直接产出 429 响应：
+     * 若转成异常往外抛，它会落在各端点 onErrorResume 的外层而无法被捕获，最终冒泡成 500，
+     * 前端只能显示兜底的「发送失败」，用户误以为邮件系统坏了（实际只是点太快）。
+     */
+    private Mono<ServerResponse> withRateLimit(ServerRequest request, Mono<ServerResponse> source) {
         var name = "goodnight-ip-" + clientIp(request);
         RateLimiter limiter = rateLimiterRegistry.rateLimiter(name, RATE_CONFIG);
         return source.transformDeferred(RateLimiterOperator.of(limiter))
             .onErrorResume(io.github.resilience4j.ratelimiter.RequestNotPermitted.class,
-                e -> Mono.error(new TooManyRequestsException("操作过于频繁，请稍后再试")));
+                e -> ServerResponse.status(429).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorResponse("操作过于频繁，请稍后再试")));
     }
 
     /** 取客户端 IP（直连 socket 地址；可信代理读 XFF 右值）。 */
