@@ -21,9 +21,46 @@ class GoodnightMailServiceTest {
         var setting = mock(GoodnightSetting.class);
         var cfg = GoodnightSetting.defaults();
         when(setting.get()).thenReturn(Mono.just(cfg));
+        return serviceWith(smtp, mock(HaloMailService.class));
+    }
+
+    /** 可指定 Halo 邮箱配置发信结果，验证独立 SMTP 不可用时的回落链路。 */
+    private static GoodnightMailService serviceWith(SmtpMailService smtp, HaloMailService haloMail) {
+        var unsubscribe = mock(UnsubscribeService.class);
+        when(unsubscribe.unsubscribeUrl(anyString(), any()))
+            .thenReturn(Mono.just("https://nucma.cn/unsubscribe?token=x"));
+        var setting = mock(GoodnightSetting.class);
+        when(setting.get()).thenReturn(Mono.just(GoodnightSetting.defaults()));
         return new GoodnightMailService(
             mock(NotificationCenter.class), mock(NotificationReasonEmitter.class),
-            smtp, unsubscribe, setting);
+            smtp, haloMail, unsubscribe, setting);
+    }
+
+    @Test
+    void 专用发信任务在独立SMTP不可用时改走Halo邮箱配置() {
+        // dedicated=true 的上传正文任务：独立 SMTP 未配置（返回 false），
+        // 但后台配了 Halo 系统邮件时应由插件原样发出，不应再判失败。
+        var smtp = mock(SmtpMailService.class);
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
+            .thenReturn(Mono.just(false));
+        var haloMail = mock(HaloMailService.class);
+        when(haloMail.send(anyString(), anyString(), anyString()))
+            .thenReturn(Mono.just(true));
+        var service = serviceWith(smtp, haloMail);
+
+        var signup = new Signup();
+        var spec = new Signup.SignupSpec();
+        spec.setEmail("dedicated@qq.com");
+        spec.setSchool("某大学");
+        signup.setSpec(spec);
+
+        var raw = "<!doctype html><html><body>完整邮件原文</body></html>";
+        var result = service.sendBatch(List.of(signup), "主题", raw, true, true).block();
+
+        assertNotNull(result);
+        assertEquals(1, result.sent(), "独立 SMTP 不可用时必须改走 Halo 邮箱配置成功");
+        assertEquals(0, result.failed());
+        verify(haloMail).send(eq("dedicated@qq.com"), eq("主题"), eq(raw));
     }
 
     @Test

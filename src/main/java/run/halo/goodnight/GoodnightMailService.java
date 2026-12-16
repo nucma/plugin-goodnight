@@ -69,6 +69,7 @@ public class GoodnightMailService {
     private final NotificationCenter notificationCenter;
     private final NotificationReasonEmitter notificationReasonEmitter;
     private final SmtpMailService smtpMailService;
+    private final HaloMailService haloMailService;
     private final UnsubscribeService unsubscribeService;
     private final GoodnightSetting setting;
 
@@ -155,16 +156,25 @@ public class GoodnightMailService {
                                 if (Boolean.TRUE.equals(sentBySmtp)) {
                                     return Mono.just(true);
                                 }
-                                // 上传正文的任务禁止回落：独立 SMTP 失败就按失败计，避免样式/正文被换掉或重复发信
-                                if (dedicated) {
-                                    return Mono.just(false);
-                                }
-                                // 回退：Halo 通知中心（模板按 mailSubject / mailBody 渲染）
-                                return emitOne(email, title, personalized, rawHtml)
-                                    .thenReturn(true)
-                                    .onErrorResume(error -> {
-                                        log.warn("晚安邮件派发失败（{}）: {}", email, error.toString());
-                                        return Mono.just(false);
+                                // 独立 SMTP 没配/失败时，改用 Halo「系统 → 邮件」里的 SMTP 由插件原样发 HTML。
+                                // 它不经过通知中心模板、正文与样式不被改写，因此 dedicated（上传正文）任务也可用；
+                                // 这样群发与验证码共用同一条已验证可靠的投递通道，后台不必单独配 SMTP 账号。
+                                return haloMailService.send(email, title, html)
+                                    .flatMap(sentByHalo -> {
+                                        if (Boolean.TRUE.equals(sentByHalo)) {
+                                            return Mono.just(true);
+                                        }
+                                        // 两条原样通道都不可用时：dedicated 任务按失败计，避免正文被通知中心换掉；
+                                        // 其余任务最后回退通知中心模板（按 mailSubject / mailBody 渲染）。
+                                        if (dedicated) {
+                                            return Mono.just(false);
+                                        }
+                                        return emitOne(email, title, personalized, rawHtml)
+                                            .thenReturn(true)
+                                            .onErrorResume(error -> {
+                                                log.warn("晚安邮件派发失败（{}）: {}", email, error.toString());
+                                                return Mono.just(false);
+                                            });
                                     });
                             })
                             .onErrorResume(error -> {
@@ -385,13 +395,21 @@ public class GoodnightMailService {
                 if (Boolean.TRUE.equals(sentBySmtp)) {
                     return Mono.just(true);
                 }
-                return emitOne(to, "晚安计划 · 测试邮件", "这是一封来自「晚安计划」插件的测试邮件，收到即表示邮件配置正常。", false)
-                    .subscribeOn(Schedulers.boundedElastic())
-                    .timeout(SEND_TIMEOUT)
-                    .thenReturn(true)
-                    .onErrorResume(error -> {
-                        log.warn("晚安测试邮件派发失败: {}", error.toString());
-                        return Mono.just(false);
+                // 与群发一致：独立 SMTP 不可用时改走 Halo 系统邮件配置原样发 HTML
+                var html = wrapHtml("测试邮件", "<p>这是一封测试邮件，收到即表示发信配置正常。</p>");
+                return haloMailService.send(to, "晚安计划 · 测试邮件", html)
+                    .flatMap(sentByHalo -> {
+                        if (Boolean.TRUE.equals(sentByHalo)) {
+                            return Mono.just(true);
+                        }
+                        return emitOne(to, "晚安计划 · 测试邮件", "这是一封来自「晚安计划」插件的测试邮件，收到即表示邮件配置正常。", false)
+                            .subscribeOn(Schedulers.boundedElastic())
+                            .timeout(SEND_TIMEOUT)
+                            .thenReturn(true)
+                            .onErrorResume(error -> {
+                                log.warn("晚安测试邮件派发失败: {}", error.toString());
+                                return Mono.just(false);
+                            });
                     });
             })
             .onErrorResume(error -> {
