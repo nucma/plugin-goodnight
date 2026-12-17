@@ -46,6 +46,7 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
 
     private Result reconcileOne(GoodnightLetter letter) {
         if (ExtensionUtil.isDeleted(letter)) {
+            executor.invalidatePreviewCache();
             return Result.doNotRetry();
         }
         var spec = letter.getSpec();
@@ -110,6 +111,7 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
         status.setMessage("发送成功 " + sent + " 封，失败 " + failed + " 封（已自动停用）");
         spec.setEnabled(false);
         client.update(letter);
+        executor.invalidatePreviewCache();
         log.info("定时晚安信[{}]发送完成：{}", spec.getTitle(), status.getMessage());
         return Result.doNotRetry();
     }

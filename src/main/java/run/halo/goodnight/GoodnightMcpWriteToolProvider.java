@@ -170,9 +170,12 @@ final class GoodnightMcpWriteToolProvider implements McpToolProvider {
                         return client.create(letter);
                     }
                     return client.update(letter);
-                }).map(saved -> McpToolSupport.okResult(
-                    "name", saved.getMetadata() == null ? "" : saved.getMetadata().getName(),
-                    "saved", true));
+                }).map(saved -> {
+                    sendExecutor.invalidatePreviewCache();
+                    return McpToolSupport.okResult(
+                        "name", saved.getMetadata() == null ? "" : saved.getMetadata().getName(),
+                        "saved", true);
+                });
             })
             .build();
     }

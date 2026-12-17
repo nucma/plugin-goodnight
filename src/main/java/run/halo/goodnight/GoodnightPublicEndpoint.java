@@ -389,24 +389,34 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 if (wish.length() < WISH_MIN || wish.length() > WISH_MAX) {
                     throw new IllegalArgumentException("寄语需 " + WISH_MIN + "–" + WISH_MAX + " 个字");
                 }
-                if (!codeService.verify(email, body.code() == null ? "" : body.code())) {
-                    throw new IllegalArgumentException("验证码错误或已过期，请重新获取");
-                }
+                var code = body.code() == null ? "" : body.code();
+                // 校验顺序固定为：报名窗口 → 报名记录存在 → 消费验证码 → 更新记录。
+                // 1) 窗口关闭等失败不应把用户手里的验证码烧掉，否则稍后重试会误报「验证码错误或已过期」；
+                // 2) 先查报名记录再消费验证码：记录已被后台删除时直接 404，不得烧码
+                //    （旧顺序先 verify 再 findMySignup，返回 404 的同时用户验证码已被消费掉）；
+                // 3) 存在性确认后才 verify 消费验证码，校验失败不触碰记录。
                 return setting.get()
-                    .flatMap(cfg -> {
+                    .map(cfg -> {
                         var error = cfg.isSignupOpen() ? signupWindowError(cfg) : "报名暂未开放，请稍后再来";
-                        return error == null
-                            ? Mono.just(new Object[]{email, wish})
-                            : Mono.error(new SignupClosedException(error));
+                        if (error != null) {
+                            throw new SignupClosedException(error);
+                        }
+                        return true;
                     })
-                    .switchIfEmpty(Mono.just(new Object[]{email, wish}));
+                    .defaultIfEmpty(true)
+                    // defer：窗口校验失败时不得触发查库，只有通过窗口校验才去查报名记录
+                    .then(Mono.defer(() -> findMySignup(email)))
+                    .flatMap(signup -> {
+                        if (!codeService.verify(email, code)) {
+                            throw new IllegalArgumentException("验证码错误或已过期，请重新获取");
+                        }
+                        signup.getSpec().setWish(wish);
+                        // 更新失败（如并发写入冲突）时验证码已被消费：码是一次性的，
+                        // 用户重新获取即可；此处不回溯验证码，避免已判定失败的码被复用。
+                        return client.update(signup);
+                    })
+                    .map(signup -> new WishView(nz(signup.getSpec().getWish()), true));
             })
-            .flatMap(pair -> findMySignup((String) pair[0])
-                .flatMap(signup -> {
-                    signup.getSpec().setWish((String) pair[1]);
-                    return client.update(signup);
-                })
-                .map(signup -> new WishView(nz(signup.getSpec().getWish()), true)))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view))
             .switchIfEmpty(ServerResponse.status(404).contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorResponse("该邮箱没有报名记录")))
@@ -421,8 +431,13 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
 
     /** 按邮箱定位本人报名记录（邮箱已归一）。找不到返回 empty。 */
     private Mono<Signup> findMySignup(String email) {
-        var options = ListOptions.builder().andQuery(equal("spec.email", email)).build();
+        var options = ListOptions.builder().andQuery(equal("spec.email", normalizeEmail(email))).build();
         return client.listAll(Signup.class, options, null).next();
+    }
+
+    /** 退订前确认该邮箱仍在报名名单里：后台删除报名后，旧邮件里的退订按钮不应再可操作。 */
+    private Mono<Boolean> signupExists(String email) {
+        return findMySignup(email).hasElement();
     }
 
     /** 报名窗口是否仍开放（用于前端决定是否展示"修改"入口）。 */
@@ -828,9 +843,17 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                     return ServerResponse.ok().contentType(MediaType.TEXT_HTML)
                         .bodyValue(errorPage("退订链接无效", "链接已失效，请从最新一封邮件的底部重新打开。"));
                 }
-                var payload = "{\"k\":" + jsonString(key) + "}";
-                return setting.get().map(cfg -> unsubscribeHtml(cfg, resolved, payload))
-                    .flatMap(html -> ServerResponse.ok().contentType(MediaType.TEXT_HTML).bodyValue(html));
+                return signupExists(resolved).flatMap(exists -> {
+                    if (!exists) {
+                        // 后台已删除该邮箱的报名：旧邮件里的退订入口不再可用，且不写退订记录
+                        return ServerResponse.ok().contentType(MediaType.TEXT_HTML)
+                            .bodyValue(errorPage("退订链接已失效",
+                                "该邮箱的报名记录已被删除，无需再退订。"));
+                    }
+                    var payload = "{\"k\":" + jsonString(key) + "}";
+                    return setting.get().map(cfg -> unsubscribeHtml(cfg, resolved, payload))
+                        .flatMap(html -> ServerResponse.ok().contentType(MediaType.TEXT_HTML).bodyValue(html));
+                });
             });
         }
         return unsubscribeService.verify(email, token)
@@ -839,9 +862,16 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                     return ServerResponse.ok().contentType(MediaType.TEXT_HTML)
                         .bodyValue(errorPage("退订链接无效", "链接已失效或邮箱不匹配，请从邮件底部的退订入口重新打开。"));
                 }
-                var payload = "{\"email\":" + jsonString(email) + ",\"token\":" + jsonString(token) + "}";
-                return setting.get().map(cfg -> unsubscribeHtml(cfg, email, payload))
-                    .flatMap(html -> ServerResponse.ok().contentType(MediaType.TEXT_HTML).bodyValue(html));
+                return signupExists(email).flatMap(exists -> {
+                    if (!exists) {
+                        return ServerResponse.ok().contentType(MediaType.TEXT_HTML)
+                            .bodyValue(errorPage("退订链接已失效",
+                                "该邮箱的报名记录已被删除，无需再退订。"));
+                    }
+                    var payload = "{\"email\":" + jsonString(email) + ",\"token\":" + jsonString(token) + "}";
+                    return setting.get().map(cfg -> unsubscribeHtml(cfg, email, payload))
+                        .flatMap(html -> ServerResponse.ok().contentType(MediaType.TEXT_HTML).bodyValue(html));
+                });
             });
     }
 
@@ -861,12 +891,19 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                         return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                             .bodyValue(new ErrorResponse("退订链接无效，请重新打开邮件底部的退订入口"));
                     }
-                    return unsubscribeService.unsubscribe(target, "mail")
-                        .flatMap(done -> Boolean.TRUE.equals(done)
-                            ? ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                                .bodyValue(new OkView(true, "退订成功"))
-                            : ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
-                                .bodyValue(new ErrorResponse("退订失败，请稍后重试")));
+                    return signupExists(target).flatMap(exists -> {
+                        if (!exists) {
+                            // 报名已被后台删除：旧邮件里的退订按钮不再允许操作，也不落退订记录
+                            return ServerResponse.status(400).contentType(MediaType.APPLICATION_JSON)
+                                .bodyValue(new ErrorResponse("该邮箱的报名记录已被删除，无需退订"));
+                        }
+                        return unsubscribeService.unsubscribe(target, "mail")
+                            .flatMap(done -> Boolean.TRUE.equals(done)
+                                ? ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                                    .bodyValue(new OkView(true, "退订成功"))
+                                : ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
+                                    .bodyValue(new ErrorResponse("退订失败，请稍后重试")));
+                    });
                 });
             })
             .onErrorResume(error -> ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
