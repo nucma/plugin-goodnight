@@ -123,4 +123,187 @@ class VerificationCodeServiceTest {
         assertTrue(service.verify(email, code), "修改校验应通过");
         assertFalse(service.check(email, code), "修改后验证码应失效");
     }
+
+    @Test
+    void verify失败不消费且成功清空该邮箱全部码() {
+        var service = service(mock(SmtpMailService.class));
+        var email = "atomic@qq.com";
+        var expiresAt = java.time.Instant.now().plusSeconds(600);
+        service.putCode(email, "111111", expiresAt);
+        service.putCode(email, "222222", expiresAt);
+
+        assertFalse(service.verify(email, "000000"), "码不匹配不得消费任何码");
+        assertTrue(service.check(email, "111111"), "失败的 verify 不得清掉已有码");
+        assertTrue(service.verify(email, "222222"), "同邮箱任一有效码均可通过");
+        assertFalse(service.check(email, "111111"), "验证成功后应一次性清空该邮箱全部码");
+    }
+
+    @Test
+    void 发送失败只回滚本次新码且保留旧码() {
+        var smtp = mock(SmtpMailService.class);
+        var haloMail = mock(HaloMailService.class);
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
+            .thenReturn(Mono.error(new RuntimeException("SMTP down")));
+        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(false));
+        var service = service(smtp, haloMail);
+        var email = "keep-old@qq.com";
+        // 之前已发出、仍在有效期内的旧码
+        service.putCode(email, "135790", java.time.Instant.now().plusSeconds(600));
+
+        assertEquals(VerificationCodeService.SendOutcome.FAILED, service.sendCode(email).block());
+
+        var subject = ArgumentCaptor.forClass(String.class);
+        verify(smtp).sendOne(eq(email), subject.capture(), anyString(), any());
+        var m = java.util.regex.Pattern.compile("(\\d{6})$").matcher(subject.getValue());
+        assertTrue(m.find(), "标题应含本次尝试发出的 6 位码");
+        assertFalse(service.check(email, m.group(1)), "发送失败的新码应被回滚");
+        assertTrue(service.check(email, "135790"), "此前已发出的旧码不得被回滚");
+    }
+
+    @Test
+    void 多码并存时旧码同样可以校验通过() {
+        var service = service(mock(SmtpMailService.class));
+        var email = "multi-code@qq.com";
+        var expires = java.time.Instant.now().plusSeconds(600);
+        service.putCode("Multi-Code@QQ.com", "111111", expires);
+        service.putCode(email, "222222", expires);
+
+        assertTrue(service.check(email, "111111"), "旧码在有效期内仍可用");
+        assertTrue(service.check(email, "222222"), "新码也可用");
+        assertTrue(service.verify(email, "111111"), "本次用旧码校验也应通过（邮箱大小写归一）");
+        assertFalse(service.check(email, "222222"), "验证成功后同邮箱全部码一次性清空");
+        assertFalse(service.check(email, "111111"));
+    }
+
+    @Test
+    void 同一邮箱最多保留最近五个有效码() {
+        var service = service(mock(SmtpMailService.class));
+        var email = "cap-code@qq.com";
+        var expires = java.time.Instant.now().plusSeconds(600);
+        for (var i = 1; i <= 6; i++) {
+            service.putCode(email, String.format("%06d", i), expires);
+        }
+
+        assertFalse(service.check(email, "000001"), "写入第 6 个码时应淘汰最旧的");
+        for (var i = 2; i <= 6; i++) {
+            assertTrue(service.check(email, String.format("%06d", i)), "最近 5 个码都应保留: " + i);
+        }
+        assertTrue(service.verify(email, "000006"));
+        for (var i = 2; i <= 5; i++) {
+            assertFalse(service.check(email, String.format("%06d", i)), "verify 成功后旧码应清空");
+        }
+    }
+
+    @Test
+    void 过期码不可用且在校验时被清理() throws Exception {
+        var service = service(mock(SmtpMailService.class));
+        var email = "expired-code@qq.com";
+        var now = java.time.Instant.now();
+        // 先写有效码再写已过期码：putCode 只过滤既有过期项，新写入的过期条目会先留在列表中
+        service.putCode(email, "000002", now.plusSeconds(600));
+        service.putCode(email, "000001", now.minusSeconds(1));
+
+        assertFalse(service.verify(email, "000001"), "过期码校验不得通过");
+        assertTrue(service.check(email, "000002"), "过期码不得影响有效码");
+        var entries = entries(service, email);
+        assertEquals(1, entries.size(), "过期条目应在校验时被清理");
+        assertEquals("000002", entries.get(0).code());
+    }
+
+    @Test
+    void 同一邮箱并发发码只有一个请求抢到占位() throws Exception {
+        var smtp = mock(SmtpMailService.class);
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(true));
+        var service = service(smtp);
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(8);
+        try {
+            for (var round = 0; round < 20; round++) {
+                var email = "race-send-" + round + "@qq.com";
+                var start = new java.util.concurrent.CountDownLatch(1);
+                java.util.concurrent.Callable<VerificationCodeService.SendOutcome> attempt = () -> {
+                    start.await();
+                    return service.sendCode(email).block();
+                };
+                var futures = new java.util.ArrayList<
+                    java.util.concurrent.Future<VerificationCodeService.SendOutcome>>();
+                for (var i = 0; i < 4; i++) {
+                    futures.add(pool.submit(attempt));
+                }
+                start.countDown();
+                int sent = 0;
+                int throttled = 0;
+                for (var f : futures) {
+                    var outcome = f.get();
+                    if (outcome == VerificationCodeService.SendOutcome.SENT) {
+                        sent++;
+                    } else if (outcome == VerificationCodeService.SendOutcome.THROTTLED) {
+                        throttled++;
+                    }
+                }
+                assertEquals(1, sent, "同一邮箱并发发码只允许一个请求通过 60 秒限流: round " + round);
+                assertEquals(3, throttled, "其余并发请求应返回 THROTTLED: round " + round);
+            }
+            verify(smtp, times(20)).sendOne(anyString(), anyString(), anyString(), any());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void 被限流的请求不顺延冷却时间戳() throws Exception {
+        var smtp = mock(SmtpMailService.class);
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(true));
+        var service = service(smtp);
+        var email = "keep-slot@qq.com";
+
+        assertEquals(VerificationCodeService.SendOutcome.SENT, service.sendCode(email).block());
+        var first = lastSent(service, email);
+        assertNotNull(first, "发码成功应写入限流时间戳");
+
+        assertEquals(VerificationCodeService.SendOutcome.THROTTLED, service.sendCode(email).block());
+        assertEquals(first, lastSent(service, email), "THROTTLED 的请求应保留原时间戳，不顺延冷却期");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.time.Instant lastSent(VerificationCodeService service, String email)
+        throws Exception {
+        var field = VerificationCodeService.class.getDeclaredField("lastSent");
+        field.setAccessible(true);
+        var map = (java.util.Map<String, java.time.Instant>) field.get(service);
+        return map.get(email);
+    }
+
+    @Test
+    void 并发校验同一验证码只有一次成功() throws Exception {
+        var service = service(mock(SmtpMailService.class));
+        var email = "race-code@qq.com";
+        service.putCode(email, "123456", java.time.Instant.now().plusSeconds(600));
+        var start = new java.util.concurrent.CountDownLatch(1);
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            java.util.concurrent.Callable<Boolean> attempt = () -> {
+                start.await();
+                return service.verify(email, "123456");
+            };
+            var first = pool.submit(attempt);
+            var second = pool.submit(attempt);
+            start.countDown();
+            int success = (Boolean.TRUE.equals(first.get()) ? 1 : 0)
+                + (Boolean.TRUE.equals(second.get()) ? 1 : 0);
+
+            assertEquals(1, success, "同一验证码只能被消费一次，并发下不得双双通过");
+            assertFalse(service.check(email, "123456"), "消费后验证码应失效");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.List<VerificationCodeService.CodeEntry> entries(
+        VerificationCodeService service, String email) throws Exception {
+        var field = VerificationCodeService.class.getDeclaredField("codes");
+        field.setAccessible(true);
+        var map = (java.util.Map<String, java.util.List<VerificationCodeService.CodeEntry>>) field.get(service);
+        return map.getOrDefault(email, java.util.List.of());
+    }
 }

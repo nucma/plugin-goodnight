@@ -29,6 +29,17 @@ public class GoodnightSendExecutor {
     private final ExchangeDistributionService distributionService;
     private final GoodnightSetting setting;
 
+    /** 预览用信件池短缓存：发信始终实时读库，只有后台「预览/刷新方案」复用 30 秒内的结果。 */
+    private static final long PREVIEW_POOL_TTL_MS = 30_000;
+    private record CachedPool(List<GoodnightLetter> letters, long expiresAt) {}
+    private final java.util.concurrent.atomic.AtomicReference<CachedPool> previewPool =
+        new java.util.concurrent.atomic.AtomicReference<>();
+
+    /** 任务保存/删除/上传正文后主动失效，避免预览读到旧内容。 */
+    public void invalidatePreviewCache() {
+        previewPool.set(null);
+    }
+
     public record Result(int sent, int failed, int total) {}
 
     /** 给全部报名者发同一封信。subject/body 为空时回退默认内容（普通模式，套信封外壳）。 */
@@ -79,7 +90,7 @@ public class GoodnightSendExecutor {
                 return send(signups, subject, body, spec.isHtml(), dedicated, null);
             }
             var planMono = cfg != null && cfg.isShuffleLetters()
-                ? orderedLetters().flatMap(tasks ->
+                ? orderedLetters(false).flatMap(tasks ->
                     distributionService.buildShuffled(signups, tasks, letter, spec.getMailSubject()))
                 : distributionService.build(signups, spec);
             return planMono.flatMap(plan -> {
@@ -122,7 +133,7 @@ public class GoodnightSendExecutor {
                 return Mono.just(new DistributionPreview(signups.size(), mode, rows, warnings));
             }
             var planMono = shuffled
-                ? orderedLetters().flatMap(tasks ->
+                ? orderedLetters(true).flatMap(tasks ->
                     distributionService.buildShuffled(signups, tasks, letter, spec.getMailSubject()))
                 : distributionService.build(signups, spec);
             return planMono.map(plan -> {
@@ -193,13 +204,24 @@ public class GoodnightSendExecutor {
     }
 
     /** 随机打乱要跨五晚取同一排列：按发送时间固定任务顺序，避免每次列表顺序漂移。 */
-    private Mono<List<GoodnightLetter>> orderedLetters() {
+    private Mono<List<GoodnightLetter>> orderedLetters(boolean allowCache) {
+        if (allowCache) {
+            var cached = previewPool.get();
+            if (cached != null && cached.expiresAt() > System.currentTimeMillis()) {
+                return Mono.just(cached.letters());
+            }
+        }
         return reactiveClient.listAll(GoodnightLetter.class, null, null)
             .filter(letter -> letter.getSpec() != null && letter.getSpec().isEnabled())
             .sort(Comparator
                 .comparing((GoodnightLetter letter) -> nz(letter.getSpec().getSendAt()))
                 .thenComparing(letter -> letter.getMetadata() == null ? "" : nz(letter.getMetadata().getName())))
-            .collectList();
+            .collectList()
+            .doOnNext(list -> {
+                if (allowCache) {
+                    previewPool.set(new CachedPool(list, System.currentTimeMillis() + PREVIEW_POOL_TTL_MS));
+                }
+            });
     }
 
     /** 拉取有效报名并排除全部退订邮箱。 */
@@ -257,19 +279,28 @@ public class GoodnightSendExecutor {
         }
         var byEmail = plan.byEmail();
         var outcomes = new LinkedHashMap<String, Boolean>();
+        // 预先按邮箱建索引：旧实现在循环里对每位收件人线性扫一遍全部报名，人数多时 O(N²)。
+        var signupByEmail = new LinkedHashMap<String, Signup>();
+        for (var s : signups) {
+            if (s.getSpec() != null && s.getSpec().getEmail() != null) {
+                signupByEmail.putIfAbsent(normalize(s.getSpec().getEmail()), s);
+            }
+        }
         return Mono.defer(() -> Mono.fromCallable(() -> {
                 for (var entry : byEmail.entrySet()) {
                     var email = entry.getKey();
                     var snapshot = entry.getValue();
-                    var spec = signups.stream()
-                        .filter(s -> s.getSpec() != null && email.equals(normalize(s.getSpec().getEmail())))
-                        .map(Signup::getSpec).findFirst().orElse(null);
+                    var signup = signupByEmail.get(email);
+                    if (signup == null) {
+                        signup = new Signup();
+                    }
                     var subject = snapshot.subject().isBlank()
                         ? "今晚，也祝你晚安 · 全国高校自媒体联盟" : snapshot.subject();
                     var body = snapshot.body();
                     try {
+                        var target = signup;
                         var ok = Boolean.TRUE.equals(
-                            mailService.sendBatch(List.of(specOf(email, signups)), subject, body,
+                            mailService.sendBatch(List.of(target), subject, body,
                                     rawHtml, dedicated)
                                 .map(r -> r.sent() > 0).block());
                         outcomes.put(email, ok);
@@ -284,12 +315,6 @@ public class GoodnightSendExecutor {
                 (int) all.values().stream().filter(v -> Boolean.TRUE.equals(v)).count(),
                 (int) all.values().stream().filter(v -> !Boolean.TRUE.equals(v)).count(),
                 "", "", ""));
-    }
-
-    private static Signup specOf(String email, List<Signup> signups) {
-        return signups.stream()
-            .filter(s -> s.getSpec() != null && email.equals(normalize(s.getSpec().getEmail())))
-            .findFirst().orElse(new Signup());
     }
 
     /** 回写报名者状态与时间；只把真正投递成功的标 SENT，失败者保留 FAILED 供补发。 */

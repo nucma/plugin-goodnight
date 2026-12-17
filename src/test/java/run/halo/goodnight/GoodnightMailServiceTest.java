@@ -154,6 +154,36 @@ class GoodnightMailServiceTest {
             eq("某大学"));
     }
     @Test
+    void 标题净化后为空时回退默认主题且正文标题原样保留() {
+        var smtp = mock(SmtpMailService.class);
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
+            .thenReturn(Mono.just(true));
+        var service = serviceWith(smtp);
+
+        var signup = new Signup();
+        var spec = new Signup.SignupSpec();
+        spec.setEmail("deco@qq.com");
+        spec.setSchool("某大学");
+        signup.setSpec(spec);
+
+        // 只含 emoji/装饰符的标题：净化后为空串，邮件主题必须回退默认而不是发空主题
+        var result = service.sendBatch(List.of(signup), "✨", "<p>晚安</p>").block();
+
+        assertNotNull(result);
+        assertEquals(1, result.sent());
+        verify(smtp).sendOne(eq("deco@qq.com"), eq(GoodnightMailService.DEFAULT_SUBJECT),
+            argThat(html -> html.contains("✨") && html.contains("<p>晚安</p>")), eq("某大学"));
+    }
+
+    @Test
+    void MailSubject净化后为空回退默认主题() {
+        assertEquals(GoodnightMailService.DEFAULT_SUBJECT, MailSubject.sanitizeOrDefault("✨"));
+        assertEquals(GoodnightMailService.DEFAULT_SUBJECT, MailSubject.sanitizeOrDefault(null));
+        assertEquals(GoodnightMailService.DEFAULT_SUBJECT, MailSubject.sanitizeOrDefault("   "));
+        assertEquals("晚安", MailSubject.sanitizeOrDefault("晚安"), "正常标题不被改动");
+    }
+
+    @Test
     void 动态分批按实际人数计算() {
         var p120 = GoodnightMailService.batchPlan(120);
         assertEquals(2, p120.batches());

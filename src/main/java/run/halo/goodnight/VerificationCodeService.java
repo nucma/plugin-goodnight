@@ -69,11 +69,64 @@ public class VerificationCodeService {
     /** 发码结果：区分限流、已派发、投递失败，避免把真实故障误报成「太频繁」。 */
     public enum SendOutcome { SENT, THROTTLED, FAILED }
 
-    private record CodeEntry(String code, Instant expiresAt) {}
+    /** 一条验证码记录；包级可见，便于 {@link #putCode} 把新建的实例返回给回滚逻辑。 */
+    record CodeEntry(String code, Instant expiresAt) {}
 
-    private final Map<String, CodeEntry> codes = new ConcurrentHashMap<>();
+    /**
+     * 同一邮箱可保留最近几次发出的有效验证码：重发会换新码（旧邮件可能还在路上/置顶），
+     * 若只认最后一个码，用户照着上一封邮件填就会提示「验证码不对」。这里保留 10 分钟内
+     * 最近 5 个码，任一个通过都算验证成功；修改成功时一次性清空该邮箱全部码。
+     */
+    private final Map<String, java.util.List<CodeEntry>> codes = new ConcurrentHashMap<>();
+    private static final int MAX_CODES_PER_EMAIL = 5;
     private final Map<String, Instant> lastSent = new ConcurrentHashMap<>();
     private final SecureRandom random = new SecureRandom();
+
+    private static String normalize(String email) {
+        return email == null ? "" : email.trim().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /**
+     * 记下一个有效验证码（包级可见，供单测直接验证多码并存语义）。
+     *
+     * @return 本次新建的条目实例；发送失败回滚时按实例移除，不按码值删除，
+     *         避免误删此前已发出的同值旧码
+     */
+    CodeEntry putCode(String email, String code, Instant expiresAt) {
+        var normalized = normalize(email);
+        var entry = new CodeEntry(code, expiresAt);
+        codes.compute(normalized, (key, list) -> {
+            var now = Instant.now();
+            var next = new java.util.ArrayList<CodeEntry>();
+            if (list != null) {
+                for (var e : list) {
+                    if (!e.expiresAt().isBefore(now)) {
+                        next.add(e);
+                    }
+                }
+            }
+            next.add(entry);
+            // entry 总在末尾，超限时只会淘汰最旧的条目，不会把本次新建的挤掉
+            while (next.size() > MAX_CODES_PER_EMAIL) {
+                next.remove(0);
+            }
+            return next;
+        });
+        return entry;
+    }
+
+    /** 发送失败回滚：只移除本次 putCode 新建的那一条（按实例比较），不影响此前已发出的旧码。 */
+    private void removeEntry(String normalized, CodeEntry entry) {
+        codes.computeIfPresent(normalized, (key, list) -> {
+            var next = new java.util.ArrayList<CodeEntry>();
+            for (var e : list) {
+                if (e != entry) {
+                    next.add(e);
+                }
+            }
+            return next.isEmpty() ? null : next;
+        });
+    }
 
     /** 生成并发送验证码。 */
     public Mono<SendOutcome> sendCode(String email) {
@@ -82,15 +135,26 @@ public class VerificationCodeService {
 
     /** 带学校参数的版本：独立 SMTP 时按学校选对应校墙的发信邮箱。 */
     public Mono<SendOutcome> sendCode(String email, String school, String wall) {
-        var normalized = email.trim().toLowerCase(java.util.Locale.ROOT);
+        var normalized = normalize(email);
         var now = Instant.now();
-        var prev = lastSent.get(normalized);
-        if (prev != null && prev.plus(SEND_INTERVAL).isAfter(now)) {
+        // 限流检查与时间戳占位合并为同一次 compute（ConcurrentHashMap 对同 key 原子执行）：
+        // 旧写法「先 lastSent.get 判断、再 lastSent.put」在并发下存在中间窗口，同邮箱两个并发请求
+        // 会同时通过 60 秒校验、各发一封验证码。现在只有抢到占位的请求才继续生成并投递验证码；
+        // 未抢到的请求保留原时间戳（不顺延冷却期）并直接返回 THROTTLED。
+        boolean[] acquired = {false};
+        lastSent.compute(normalized, (key, prev) -> {
+            if (prev != null && prev.plus(SEND_INTERVAL).isAfter(now)) {
+                acquired[0] = false; // 仍在 60 秒冷却内：保留原时间戳，不占位
+                return prev;
+            }
+            acquired[0] = true; // 已过冷却期：写入本次时间戳占位
+            return now;
+        });
+        if (!acquired[0]) {
             return Mono.just(SendOutcome.THROTTLED); // 60 秒内不允许重发
         }
         var code = String.format("%06d", random.nextInt(1000000));
-        codes.put(normalized, new CodeEntry(code, now.plus(CODE_TTL)));
-        lastSent.put(normalized, now);
+        var entry = putCode(normalized, code, now.plus(CODE_TTL));
 
         var html = renderCodeHtml(code, wall);
         // 验证码同时放进标题：收件箱列表、锁屏推送里不用点开邮件就能看到。
@@ -112,38 +176,81 @@ public class VerificationCodeService {
             })
             .onErrorResume(error -> {
                 log.warn("晚安计划验证码邮件派发失败: {}", error.toString());
-                // 投递失败：回滚码与限流时间戳，让用户可立即重试，不被误锁 60 秒。
-                codes.remove(normalized);
-                lastSent.remove(normalized);
+                // 投递失败：只回滚本次生成的码与限流时间戳，让用户可立即重试，不被误锁 60 秒；
+                // 之前已经发到用户邮箱里的旧码仍保持有效（按实例回滚，不按码值删）。
+                // 两参 remove(key, value) 只在当前值仍是本次占位的 now 时才删除：
+                // 若本次投递耗时超过 60 秒、后续请求已写入更新的时间戳，则不会误删后来者的占位。
+                removeEntry(normalized, entry);
+                lastSent.remove(normalized, now);
                 return Mono.just(SendOutcome.FAILED);
             });
     }
 
-    /** 校验验证码，成功即消费（一次性）。 */
+    /** 校验验证码，成功即消费（一次性）：匹配到就清空该邮箱全部码，未匹配不得消费任何码。 */
     public boolean verify(String email, String code) {
-        var ok = check(email, code);
-        if (ok) {
-            codes.remove(email.trim().toLowerCase(java.util.Locale.ROOT));
+        if (email == null || code == null) {
+            return false;
         }
-        return ok;
+        var normalized = normalize(email);
+        var trimmed = code.trim();
+        var now = Instant.now();
+        boolean[] matched = {false};
+        // 校验与消费合并为同一次 compute（ConcurrentHashMap 对同 key 原子执行）：
+        // 旧写法「先 check 再 codes.remove」在并发下存在中间窗口，会误删校验期间刚重发的新码。
+        codes.compute(normalized, (key, list) -> {
+            if (list == null) {
+                return null;
+            }
+            boolean hit = false;
+            var alive = new java.util.ArrayList<CodeEntry>();
+            for (var e : list) {
+                if (e.expiresAt().isBefore(now)) {
+                    continue; // 顺带清掉过期项
+                }
+                if (constantTimeEquals(e.code(), trimmed)) {
+                    hit = true;
+                }
+                alive.add(e);
+            }
+            if (hit) {
+                matched[0] = true;
+                // 一次性消费：清空该邮箱全部有效码（不只是匹配到的那一条）
+                return null;
+            }
+            // 未匹配：保留仍存活的条目，仅清理过期项
+            return alive.isEmpty() ? null : alive;
+        });
+        return matched[0];
     }
 
     /**
      * 校验但不消费：供「查本人寄语」这类只读操作使用。
      * 用户在同一个弹层里先查后改，查询若消费掉验证码，紧跟着的保存就会因码已失效而失败。
      * 验证码仍有 10 分钟有效期，且只有本人邮箱能收到，只读场景允许复用。
+     * 同一邮箱在有效期内重发过多次时，任一未过期且匹配的验证码都有效。
      */
     public boolean check(String email, String code) {
         if (email == null || code == null) {
             return false;
         }
-        var normalized = email.trim().toLowerCase(java.util.Locale.ROOT);
-        var entry = codes.get(normalized);
-        if (entry == null || entry.expiresAt().isBefore(Instant.now())) {
-            codes.remove(normalized);
-            return false;
-        }
-        return constantTimeEquals(entry.code(), code.trim());
+        var normalized = normalize(email);
+        var trimmed = code.trim();
+        var now = Instant.now();
+        boolean[] matched = {false};
+        codes.computeIfPresent(normalized, (key, list) -> {
+            var alive = new java.util.ArrayList<CodeEntry>();
+            for (var e : list) {
+                if (e.expiresAt().isBefore(now)) {
+                    continue;
+                }
+                alive.add(e);
+                if (constantTimeEquals(e.code(), trimmed)) {
+                    matched[0] = true;
+                }
+            }
+            return alive.isEmpty() ? null : alive;
+        });
+        return matched[0];
     }
 
     private static boolean constantTimeEquals(String a, String b) {
