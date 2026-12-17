@@ -3,7 +3,7 @@ kind: Plugin
 metadata:
   name: PluginGoodnight
 spec:
-  version: 0.0.45
+  version: 0.0.46
   requires: ">=2.27.0"
   pluginDependencies:
     # 可选：官方 MCP Server 存在时本插件贡献晚安计划工具；没装也不影响本插件独立运行。

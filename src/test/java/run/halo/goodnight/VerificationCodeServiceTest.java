@@ -91,6 +91,38 @@ class VerificationCodeServiceTest {
         assertEquals(VerificationCodeService.SendOutcome.THROTTLED,
             service.sendCode("x@qq.com").block(), "60 秒内重发应返回 THROTTLED");
     }
+
+    @Test
+    void 快速发码在邮件投递未结束时先返回SENT() {
+        var smtp = mock(SmtpMailService.class);
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
+            .thenReturn(Mono.never());
+        var service = service(smtp, mock(HaloMailService.class));
+        var started = System.nanoTime();
+        var outcome = assertTimeoutPreemptively(java.time.Duration.ofSeconds(6),
+            () -> service.sendCodeFast("slow@qq.com", "某大学", "某校墙").block());
+        assertEquals(VerificationCodeService.SendOutcome.SENT, outcome);
+        var elapsedMs = (System.nanoTime() - started) / 1_000_000;
+        assertTrue(elapsedMs < 4000, "弹窗发码最多等待约 2 秒，实际 " + elapsedMs + "ms");
+    }
+
+    @Test
+    void 快速发码立即返回限流与明确失败() {
+        var smtp = mock(SmtpMailService.class);
+        var halo = mock(HaloMailService.class);
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(true));
+        var service = service(smtp, halo);
+        assertEquals(VerificationCodeService.SendOutcome.SENT,
+            service.sendCodeFast("fast@qq.com", null, null).block());
+        assertEquals(VerificationCodeService.SendOutcome.THROTTLED,
+            service.sendCodeFast("fast@qq.com", null, null).block(), "60 秒内冷却应立即返回限流");
+
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
+            .thenReturn(Mono.error(new RuntimeException("smtp down")));
+        when(halo.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(false));
+        assertEquals(VerificationCodeService.SendOutcome.FAILED,
+            service.sendCodeFast("bad@qq.com", null, null).block(), "投递明确失败应快速返回 FAILED");
+    }
     @Test
     void 模板按位灌入验证码且无残留占位符() {
         var html = VerificationCodeService.renderCodeHtml("172664", "重庆市第八中学校");

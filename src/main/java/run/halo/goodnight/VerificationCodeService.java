@@ -9,6 +9,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
 import run.halo.app.core.extension.notification.Reason;
 import run.halo.app.core.extension.notification.Subscription;
@@ -132,6 +133,34 @@ public class VerificationCodeService {
     public Mono<SendOutcome> sendCode(String email) {
         return sendCode(email, null, null);
     }
+
+    /**
+     * 公开接口用的快速发码：限流 / 前置校验类结果立即返回；真正投递邮件最多等待
+     * {@link #FAST_DISPATCH_WAIT}，超过就先按 SENT 返回，让前端马上结束等待，邮件继续在后台发。
+     * 后台投递失败仍按原逻辑回滚验证码与限流占位，用户 60 秒后即可重试。
+     */
+    public Mono<SendOutcome> sendCodeFast(String email, String school, String wall) {
+        return Mono.defer(() -> {
+            var sink = Sinks.<SendOutcome>one();
+            sendCode(email, school, wall).subscribe(
+                outcome -> sink.tryEmitValue(outcome),
+                error -> {
+                    if (sink.tryEmitError(error).isFailure()) {
+                        log.warn("验证码邮件后台派发失败（{}）: {}", normalize(email), error.toString());
+                    }
+                });
+            return sink.asMono()
+                .timeout(FAST_DISPATCH_WAIT, Mono.just(SendOutcome.SENT))
+                // 已收到明确结果（含 THROTTLED / FAILED）时直接透传；后台超时后仍异常则兜底 SENT
+                .onErrorResume(error -> {
+                    log.warn("验证码邮件状态等待异常（{}）: {}", normalize(email), error.toString());
+                    return Mono.just(SendOutcome.SENT);
+                });
+        });
+    }
+
+    /** 前端快速返回上限：超过该时长不再等 SMTP / Halo 邮箱链路完成。 */
+    static final Duration FAST_DISPATCH_WAIT = Duration.ofSeconds(2);
 
     /** 带学校参数的版本：独立 SMTP 时按学校选对应校墙的发信邮箱。 */
     public Mono<SendOutcome> sendCode(String email, String school, String wall) {

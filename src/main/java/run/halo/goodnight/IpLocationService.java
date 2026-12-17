@@ -54,7 +54,15 @@ public class IpLocationService {
             .timeout(Duration.ofSeconds(3))
             .GET()
             .build();
-        var response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        HttpResponse<String> response;
+        try {
+            response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        } catch (InterruptedException e) {
+            // 超时取消订阅时会打断阻塞中的 http.send；这里就地吞掉并清掉中断标记，
+            // 避免异常落到已取消的订阅上触发 Reactor onErrorDropped，也避免污染线程池后续任务。
+            Thread.interrupted();
+            return EMPTY;
+        }
         if (response.statusCode() != 200) {
             return EMPTY;
         }

@@ -79,6 +79,22 @@ class UnsubscribeAndDistributionTest {
     }
 
     @Test
+    void 退订状态查询按归一邮箱判断() {
+        var client = mock(ReactiveExtensionClient.class);
+        var setting = mock(GoodnightSetting.class);
+        when(setting.get()).thenReturn(Mono.just(GoodnightSetting.defaults()));
+        var record = new Unsubscribe();
+        var spec = new Unsubscribe.UnsubscribeSpec();
+        spec.setEmail(" Gone@QQ.com ");
+        record.setSpec(spec);
+        when(client.listAll(eq(Unsubscribe.class), isNull(), isNull())).thenReturn(Flux.just(record));
+        var service = new UnsubscribeService(client, setting);
+        assertTrue(Boolean.TRUE.equals(service.isUnsubscribed("gone@qq.com").block()));
+        assertFalse(Boolean.TRUE.equals(service.isUnsubscribed("other@qq.com").block()));
+        assertFalse(Boolean.TRUE.equals(service.isUnsubscribed(" ").block()));
+    }
+
+    @Test
     void 发信前排除退订邮箱且回写状态() {
         var ok = signup("s1", "keep@qq.com");
         var gone = signup("s2", "gone@qq.com");

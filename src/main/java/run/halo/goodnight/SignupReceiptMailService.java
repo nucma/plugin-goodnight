@@ -40,10 +40,25 @@ public class SignupReceiptMailService {
             return Mono.empty();
         }
         var spec = signup.getSpec();
-        var html = render(spec.getNickname(), spec.getEmail(), spec.getSchool(), spec.getWall(), spec.getWish());
+        String html;
+        try {
+            html = render(spec.getNickname(), spec.getEmail(), spec.getSchool(), spec.getWall(), spec.getWish());
+        } catch (Exception error) {
+            // 渲染失败同样不能影响报名结果
+            log.warn("报名回执邮件渲染失败（不影响报名）: {}", error.toString());
+            return Mono.empty();
+        }
         return sendRaw(spec.getEmail(), spec.getSchool(), SUBJECT, html)
-            .doOnError(error -> log.warn("报名回执邮件派发失败（不影响报名）: {}", error.toString()))
-            .onErrorReturn(false)
+            .doOnNext(sent -> {
+                if (!Boolean.TRUE.equals(sent)) {
+                    log.warn("报名回执邮件未发出（独立 SMTP 与 Halo 系统邮箱均失败或不可用）: {}",
+                        spec.getEmail());
+                }
+            })
+            .onErrorResume(error -> {
+                log.warn("报名回执邮件派发失败（不影响报名）: {}", error.toString());
+                return Mono.just(false);
+            })
             .then();
     }
 

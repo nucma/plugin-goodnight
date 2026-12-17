@@ -141,6 +141,17 @@ public class UnsubscribeService {
             });
     }
 
+    /** 某个邮箱是否已在退订名单（小写归一后精确比较）。 */
+    public Mono<Boolean> isUnsubscribed(String email) {
+        var normalized = normalize(email);
+        if (normalized.isEmpty()) {
+            return Mono.just(false);
+        }
+        return client.listAll(Unsubscribe.class, null, null)
+            .any(u -> u.getSpec() != null && normalized.equals(normalize(u.getSpec().getEmail())))
+            .onErrorReturn(false);
+    }
+
     /** 全部退订邮箱（小写）集合，发信前排除。 */
     public Mono<Set<String>> unsubscribedEmails() {
         return client.listAll(Unsubscribe.class, null, null)

@@ -26,12 +26,18 @@ class PageTemplateAndWishLimitTest {
     }
 
     @Test
-    void 报名创建必须订阅内层Mono否则假成功() throws IOException {
+    void 报名创建不等待IP归属地且回执异步派发() throws IOException {
         var endpoint = read("src/main/java/run/halo/goodnight/GoodnightPublicEndpoint.java");
-        assertTrue(endpoint.contains(".flatMap(loc -> client.create("),
-            "报名落库必须在 locate 后用 flatMap 订阅内层 create");
+        assertTrue(endpoint.contains("client.create(toEntity(body, ip, \"\", \"\"))"),
+            "报名应先以空省市落库，不再等待外部 IP 归属地查询");
         assertFalse(endpoint.contains(".map(loc -> client.create("),
             "map 会让 create 永不执行，却仍返回报名成功");
+        assertFalse(endpoint.contains("ipLocationService.locate(ip)\n                    .flatMap(loc -> client.create("),
+            "IP 归属地查询不得阻塞报名落库");
+        assertTrue(endpoint.contains("Mono.defer(() -> receiptMailService.send(signup))"),
+            "回执邮件渲染应延迟到订阅时执行，避免异常影响报名");
+        assertTrue(endpoint.contains(".subscribeOn(Schedulers.boundedElastic())"),
+            "回执邮件应在独立线程异步派发");
     }
 
     @Test

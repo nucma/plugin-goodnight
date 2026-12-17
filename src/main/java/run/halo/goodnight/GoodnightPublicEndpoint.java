@@ -32,6 +32,7 @@ import org.springframework.web.reactive.function.server.ServerResponse;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 import run.halo.app.core.extension.endpoint.CustomEndpoint;
 import run.halo.app.extension.GroupVersion;
 import run.halo.app.extension.ListOptions;
@@ -204,7 +205,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 return ensureSignupOpen(probe)
                     .then(ensureSchoolAllowed(probe, request))
                     .then(ensureQuotaAvailable(probe))
-                    .then(Mono.defer(() -> codeService.sendCode(email, school, wall)));
+                    .then(Mono.defer(() -> codeService.sendCodeFast(email, school, wall)));
             })
             .flatMap(outcome -> switch (outcome) {
                 case SENT -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
@@ -239,13 +240,18 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             .flatMap(this::verifyCode)
             .flatMap(body -> {
                 var ip = clientIp(request);
-                // locate 返回 Mono<Location>，必须用 flatMap 订阅内层 create；
-                // 用 map 只会把 Mono<Signup> 当成值返回，外层提前成功但报名从未落库。
-                return ipLocationService.locate(ip)
-                    .flatMap(loc -> client.create(toEntity(body, ip, loc.province(), loc.city())));
+                // 报名落库不等待外部 IP 归属地查询：先以空省市落库，查询成功后异步补全，
+                // 避免 ip-api.com 超时（3 秒）把「填完验证码自动提交」拖成长时间验证中。
+                return client.create(toEntity(body, ip, "", ""))
+                    .doOnNext(signup -> {
+                        enrichLocation(signup, ip);
+                        // 报名成功回执邮件：在独立线程异步派发、失败不影响报名（服务内也会吞掉异常）。
+                        Mono.defer(() -> receiptMailService.send(signup))
+                            .subscribeOn(Schedulers.boundedElastic())
+                            .subscribe(ignored -> { }, error ->
+                                log.warn("报名回执邮件派发失败（不影响报名）: {}", error.toString()));
+                    });
             })
-            // 报名成功回执邮件：异步发出、失败不影响报名（服务内已吞掉发信异常）。
-            .doOnNext(signup -> receiptMailService.send(signup).subscribe())
             // 提交提速：只走服务端 countBy 拿总数，不再把全量 Signup 拉到内存算名次。
             .flatMap(signup -> client.countBy(Signup.class, null)
                 .map(n -> {
@@ -277,6 +283,35 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             .onErrorResume(TooManyRequestsException.class, e -> ServerResponse.status(429)
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorResponse(e.getMessage())));
+    }
+
+    /**
+     * 异步补全报名的 IP 归属地：报名已落库并响应，查询失败或记录已被删除都只记日志。
+     * 只在省市仍为空时写入，避免覆盖运营后来手工修正的内容，也避免并发写冲突重试。
+     */
+    private void enrichLocation(Signup created, String ip) {
+        if (created == null || created.getMetadata() == null || created.getSpec() == null) {
+            return;
+        }
+        var name = created.getMetadata().getName();
+        if (name == null || name.isBlank()) {
+            return;
+        }
+        ipLocationService.locate(ip)
+            .filter(loc -> !(nz(loc.province()).isBlank() && nz(loc.city()).isBlank()))
+            .flatMap(loc -> client.fetch(Signup.class, name)
+                .flatMap(fresh -> {
+                    var spec = fresh.getSpec();
+                    if (spec == null || !(nz(spec.getProvince()).isBlank() && nz(spec.getCity()).isBlank())) {
+                        return Mono.empty();
+                    }
+                    spec.setProvince(loc.province());
+                    spec.setCity(loc.city());
+                    return client.update(fresh);
+                }))
+            .subscribeOn(Schedulers.boundedElastic())
+            .subscribe(updated -> { }, error ->
+                log.warn("报名 IP 归属地补全失败（不影响报名）: {}", error.toString()));
     }
 
     /**
@@ -332,7 +367,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 }
                 return findMySignup(email)
                     .switchIfEmpty(Mono.error(new IllegalArgumentException("该邮箱没有报名记录")))
-                    .flatMap(signup -> codeService.sendCode(
+                    .flatMap(signup -> codeService.sendCodeFast(
                         email, nz(signup.getSpec().getSchool()), nz(signup.getSpec().getWall())));
             })
             .flatMap(outcome -> switch (outcome) {
@@ -851,7 +886,12 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                                 "该邮箱的报名记录已被删除，无需再退订。"));
                     }
                     var payload = "{\"k\":" + jsonString(key) + "}";
-                    return setting.get().map(cfg -> unsubscribeHtml(cfg, resolved, payload))
+                    return setting.get()
+                        .flatMap(cfg -> unsubscribeService.isUnsubscribed(resolved)
+                            .map(already -> already
+                                ? unsubscribeDoneHtml(cfg, resolved)
+                                : unsubscribeHtml(cfg, resolved, payload)))
+                        .defaultIfEmpty(errorPage("退订页面暂不可用", "请稍后重试。"))
                         .flatMap(html -> ServerResponse.ok().contentType(MediaType.TEXT_HTML).bodyValue(html));
                 });
             });
@@ -869,7 +909,12 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                                 "该邮箱的报名记录已被删除，无需再退订。"));
                     }
                     var payload = "{\"email\":" + jsonString(email) + ",\"token\":" + jsonString(token) + "}";
-                    return setting.get().map(cfg -> unsubscribeHtml(cfg, email, payload))
+                    return setting.get()
+                        .flatMap(cfg -> unsubscribeService.isUnsubscribed(email)
+                            .map(already -> already
+                                ? unsubscribeDoneHtml(cfg, email)
+                                : unsubscribeHtml(cfg, email, payload)))
+                        .defaultIfEmpty(errorPage("退订页面暂不可用", "请稍后重试。"))
                         .flatMap(html -> ServerResponse.ok().contentType(MediaType.TEXT_HTML).bodyValue(html));
                 });
             });
@@ -994,6 +1039,42 @@ function doUnsubscribe(){
             jsonString(warnTitle), jsonString(warnBody), jsonString(doneTitle),
             jsonString(doneBody), payload, jsonString(api),
             jsonString(confirmText), jsonString(finalText));
+    }
+
+    /**
+     * 已退订状态页：同一邮箱重复打开旧邮件里的退订链接（或刚确认退订后刷新）时，
+     * 直接显示「已退订」，不再反复要求二次确认，避免误以为退订没有生效。
+     */
+    private String unsubscribeDoneHtml(GoodnightSetting.BasicConfig cfg, String email) {
+        var doneTitle = notBlank(cfg.getUnsubscribeDoneTitle(), "已退订");
+        var doneBody = notBlank(cfg.getUnsubscribeDoneBody(), "<p>愿你今晚依然好眠。</p>")
+            .replace("{email}", escapeHtml(maskEmail(email)));
+        return """
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light only">
+<title>%s</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+ background:#1b1c30;color:#f0e8d8;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;padding:20px}
+.card{width:100%%;max-width:420px;background:#2a2b44;border:1px solid rgba(245,240,230,.16);
+ border-radius:16px;padding:32px 26px;text-align:center;box-shadow:0 20px 50px -30px rgba(0,0,0,.7)}
+h1{font-size:21px;margin:0 0 18px;color:#f4dfae;font-weight:600}
+.desc{font-size:14px;line-height:1.9;color:#ded6c6;text-align:left;margin:0 0 24px}
+.back{display:inline-block;font-size:14px;padding:10px 20px;border-radius:8px;text-decoration:none;
+ background:#f4dfae;color:#2a2b44;font-weight:600}
+.tip{font-size:12px;color:#a89f8f;margin-top:20px}
+</style></head><body>
+<div class="card">
+  <h1>%s</h1>
+  <div class="desc">%s</div>
+  <a class="back" href="https://nucma.cn">返回晚安计划首页</a>
+  <div class="tip">全国高校自媒体联盟 · 晚安计划</div>
+</div>
+</body></html>
+""".formatted(escapeHtml(doneTitle), escapeHtml(doneTitle), doneBody);
     }
 
     private static String errorPage(String title, String message) {
