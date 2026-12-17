@@ -131,7 +131,11 @@ public class GoodnightMailService {
             return Mono.just(new SendResult(0, 0));
         }
         var bodyText = body == null ? "" : body;
+        // 正文标题：只有留空才回退默认，装饰符原样进 HTML（不改动正文）。
         var title = subject == null || subject.isBlank() ? DEFAULT_SUBJECT : subject;
+        // 邮件主题：先净化再判空回退。只含 ✦/emoji 的标题净化后会是空串，不能把空主题发出去；
+        // 三条发信链路（独立 SMTP / Halo 系统邮箱 / 通知中心）统一用这个已兜底的主题。
+        var mailSubject = MailSubject.sanitizeOrDefault(title);
 
         var total = emailToSpec.size();
         var plan = batchPlan(total);
@@ -151,7 +155,7 @@ public class GoodnightMailService {
                     .flatMap(pair -> {
                         var personalized = personalize(bodyText, spec, pair[0], pair[1], pair.length > 2 ? pair[2] : "");
                         var html = rawHtml ? personalized : wrapHtml(title, personalized);
-                        return smtpMailService.sendOne(email, title, html, school)
+                        return smtpMailService.sendOne(email, mailSubject, html, school)
                             .flatMap(sentBySmtp -> {
                                 if (Boolean.TRUE.equals(sentBySmtp)) {
                                     return Mono.just(true);
@@ -159,7 +163,7 @@ public class GoodnightMailService {
                                 // 独立 SMTP 没配/失败时，改用 Halo「系统 → 邮件」里的 SMTP 由插件原样发 HTML。
                                 // 它不经过通知中心模板、正文与样式不被改写，因此 dedicated（上传正文）任务也可用；
                                 // 这样群发与验证码共用同一条已验证可靠的投递通道，后台不必单独配 SMTP 账号。
-                                return haloMailService.send(email, title, html)
+                                return haloMailService.send(email, mailSubject, html)
                                     .flatMap(sentByHalo -> {
                                         if (Boolean.TRUE.equals(sentByHalo)) {
                                             return Mono.just(true);
@@ -169,7 +173,7 @@ public class GoodnightMailService {
                                         if (dedicated) {
                                             return Mono.just(false);
                                         }
-                                        return emitOne(email, title, personalized, rawHtml)
+                                        return emitOne(email, mailSubject, personalized, rawHtml)
                                             .thenReturn(true)
                                             .onErrorResume(error -> {
                                                 log.warn("晚安邮件派发失败（{}）: {}", email, error.toString());
@@ -291,6 +295,8 @@ public class GoodnightMailService {
 
     /** 回退链路：Halo 通知中心。rawHtml=true 走原样模板（不套信封、不转义），否则走普通信封模板。 */
     private Mono<Void> emitOne(String email, String title, String body, boolean rawHtml) {
+        // 最后一道保护：调用方通常已净化并兜底，这里再兜一次，保证 title 与 mailSubject 同值且非空
+        var safeTitle = MailSubject.sanitizeOrDefault(title);
         var reasonType = rawHtml ? MAIL_RAW_REASON : MAIL_REASON;
         var interest = new Subscription.InterestReason();
         interest.setReasonType(reasonType);
@@ -303,12 +309,12 @@ public class GoodnightMailService {
             .apiVersion("goodnight.plugin.halo.run/v1alpha1")
             .kind("Signup")
             .name("goodnight-mail-" + email)
-            .title(title)
+            .title(safeTitle)
             .build();
         Map<String, Object> attributes = new java.util.HashMap<>();
         attributes.put(RECEIPT_EMAIL_ATTR, email);
         attributes.put("email", email);
-        attributes.put("mailSubject", title);
+        attributes.put("mailSubject", safeTitle);
         attributes.put("mailBody", body);
 
         return notificationCenter.subscribe(subscriber, interest)
@@ -344,7 +350,9 @@ public class GoodnightMailService {
             return Mono.just(false);
         }
         var to = email.trim().toLowerCase();
+        // 正文标题留原样进 HTML；邮件主题先净化再判空回退（同 sendBatch，避免空主题发出）
         var title = subject == null || subject.isBlank() ? DEFAULT_SUBJECT : subject;
+        var mailSubject = MailSubject.sanitizeOrDefault(title);
         var spec = new Signup.SignupSpec();
         spec.setEmail(to);
         spec.setSchool(school);
@@ -359,21 +367,29 @@ public class GoodnightMailService {
                 var content = personalize(body == null ? "" : body, spec,
                     unsub[0], unsub[1], unsub[2]);
                 var html = rawHtml ? content : wrapHtml(title, content);
-                return smtpMailService.sendOne(to, title, html, school)
+                return smtpMailService.sendOne(to, mailSubject, html, school)
                     .flatMap(sentBySmtp -> {
                         if (Boolean.TRUE.equals(sentBySmtp)) {
                             return Mono.just(true);
                         }
-                        if (dedicated) {
-                            return Mono.just(false);
-                        }
-                        return emitOne(to, title, content, rawHtml)
-                            .subscribeOn(Schedulers.boundedElastic())
-                            .timeout(SEND_TIMEOUT)
-                            .thenReturn(true)
-                            .onErrorResume(error -> {
-                                log.warn("定时信测试邮件派发失败: {}", error.toString());
-                                return Mono.just(false);
+                        // 与正式群发保持同一条链路：独立 SMTP 不可用时，先复用 Halo「系统 → 邮件」
+                        // 配置由插件原样发 HTML；不能像旧版那样直接落到通知中心（模板会改写正文）。
+                        return haloMailService.send(to, mailSubject, html)
+                            .flatMap(sentByHalo -> {
+                                if (Boolean.TRUE.equals(sentByHalo)) {
+                                    return Mono.just(true);
+                                }
+                                if (dedicated) {
+                                    return Mono.just(false);
+                                }
+                                return emitOne(to, mailSubject, content, rawHtml)
+                                    .subscribeOn(Schedulers.boundedElastic())
+                                    .timeout(SEND_TIMEOUT)
+                                    .thenReturn(true)
+                                    .onErrorResume(error -> {
+                                        log.warn("定时信测试邮件派发失败: {}", error.toString());
+                                        return Mono.just(false);
+                                    });
                             });
                     });
             })

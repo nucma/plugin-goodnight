@@ -133,6 +133,75 @@ class UnsubscribeAndDistributionTest {
         assertEquals(bodies.get(0), again.byEmail().get("mine@qq.com").body(), "同一邮箱的排列必须稳定");
     }
 
+    @Test
+    void 当前任务不在列表时打乱分发返回空计划() {
+        var me = signup("me", "me@qq.com");
+        var tasks = List.of(letterTask("n1", "2026-12-27T20:00", "<p>甲</p>"));
+        var notInList = letterTask("not-in-list", "2026-12-28T20:00", "<p>乙</p>");
+
+        var plan = new ExchangeDistributionService()
+            .buildShuffled(List.of(me), tasks, notInList, "主题").block();
+
+        assertNotNull(plan);
+        assertTrue(plan.byEmail().isEmpty(), "nightIndex<0（当前任务不在当晚列表）不应分配任何信");
+    }
+
+    @Test
+    void 可用信件不足当晚序号时跳过该邮箱() {
+        var me = signup("me", "skip@qq.com");
+        var blocked = letterTask("n0", "2026-12-27T20:00", "<p>含占位符 {{Wish}}</p>");
+        var only = letterTask("n1", "2026-12-28T20:00", "<p>乙</p>");
+        var tasks = List.of(blocked, only);
+        var service = new ExchangeDistributionService();
+
+        var night0 = service.buildShuffled(List.of(me), tasks, tasks.get(0), "主题").block();
+        assertNotNull(night0);
+        var snapshot = night0.byEmail().get("skip@qq.com");
+        assertNotNull(snapshot, "第 0 晚有 1 封可用，应正常分配");
+        assertEquals("<p>乙</p>", snapshot.body(), "{{Wish}} 占位符应大小写不敏感被屏蔽");
+
+        var night1 = service.buildShuffled(List.of(me), tasks, tasks.get(1), "主题").block();
+        assertNotNull(night1);
+        assertTrue(night1.byEmail().isEmpty(), "第 1 晚可用信数不足序号，应跳过该邮箱而不是重复凑数");
+    }
+
+    @Test
+    void 空寄语收件人正常分配() {
+        for (var wish : new String[]{null, "", "   "}) {
+            var me = signup("me", "empty-wish@qq.com");
+            me.getSpec().setWish(wish);
+            var tasks = List.of(letterTask("n1", "2026-12-27T20:00", "<p>晚安正文</p>"));
+
+            var plan = new ExchangeDistributionService()
+                .buildShuffled(List.of(me), tasks, tasks.get(0), "主题").block();
+
+            assertNotNull(plan);
+            var snapshot = plan.byEmail().get("empty-wish@qq.com");
+            assertNotNull(snapshot, "空寄语（" + wish + "）不应被当成屏蔽条件");
+            assertEquals("<p>晚安正文</p>", snapshot.body());
+        }
+    }
+
+    @Test
+    void 含本人寄语的信念被屏蔽且不影响其他收件人() {
+        var wishA = "这是我写给自己的专属晚安寄语";
+        var a = signup("a", "a@qq.com");
+        a.getSpec().setWish(wishA);
+        var b = signup("b", "b@qq.com");
+        b.getSpec().setWish("另一个人完全不同的报名寄语内容");
+        var tasks = List.of(letterTask("n1", "2026-12-27T20:00",
+            "<p>开头 " + wishA + " 结尾</p>"));
+
+        var plan = new ExchangeDistributionService()
+            .buildShuffled(List.of(a, b), tasks, tasks.get(0), "主题").block();
+
+        assertNotNull(plan);
+        assertFalse(plan.byEmail().containsKey("a@qq.com"), "正文含本人寄语的信念应被屏蔽");
+        var snapshotB = plan.byEmail().get("b@qq.com");
+        assertNotNull(snapshotB, "A 的寄语不应屏蔽掉 B 可以收的信");
+        assertTrue(snapshotB.body().contains(wishA), "B 的屏蔽条件只认 B 自己的寄语");
+    }
+
     private static GoodnightLetter letterTask(String name, String sendAt, String body) {
         var letter = new GoodnightLetter();
         var md = new Metadata();

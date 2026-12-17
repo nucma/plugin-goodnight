@@ -7,6 +7,7 @@ import static org.mockito.Mockito.*;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -83,5 +84,100 @@ class GoodnightSendExecutorTest {
         executor.sendToAll(null, null).block();
 
         assertEquals("FAILED", one.getSpec().getStatus(), "整批失败也不能标 SENT");
+    }
+
+    @Test
+    void 预览池缓存命中后失效不再命中() {
+        var current = multiLetterTask("night-1", "2026-12-27T20:00", "<p>甲</p>");
+        var other = letterTask("night-2", "2026-12-28T20:00", "<p>丙</p>");
+        var reactive = mock(ReactiveExtensionClient.class);
+        when(reactive.listAll(eq(GoodnightLetter.class), isNull(), isNull()))
+            .thenReturn(Flux.just(current, other));
+        when(reactive.listAll(eq(Signup.class), isNull(), isNull()))
+            .thenReturn(Flux.just(signup("s1", "a@qq.com")));
+        var unsubscribe = mock(UnsubscribeService.class);
+        when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(Set.of()));
+        var setting = shuffleSetting();
+        var executor = new GoodnightSendExecutor(reactive, mock(ExtensionClient.class),
+            mock(GoodnightMailService.class), unsubscribe, new ExchangeDistributionService(), setting);
+
+        assertNotNull(executor.preview(current).block());
+        verify(reactive, times(1)).listAll(eq(GoodnightLetter.class), isNull(), isNull());
+        assertNotNull(executor.preview(current).block());
+        verify(reactive, times(1)).listAll(eq(GoodnightLetter.class), isNull(), isNull());
+
+        executor.invalidatePreviewCache();
+        assertNotNull(executor.preview(current).block());
+        verify(reactive, times(2)).listAll(eq(GoodnightLetter.class), isNull(), isNull());
+    }
+
+    @Test
+    void 实际发送不使用预览缓存() {
+        var current = multiLetterTask("night-1", "2026-12-27T20:00", "<p>甲</p>");
+        var other = letterTask("night-2", "2026-12-28T20:00", "<p>丙</p>");
+        var s1 = signup("s1", "a@qq.com");
+        var reactive = mock(ReactiveExtensionClient.class);
+        when(reactive.listAll(eq(GoodnightLetter.class), isNull(), isNull()))
+            .thenReturn(Flux.just(current, other));
+        when(reactive.listAll(eq(Signup.class), isNull(), isNull())).thenReturn(Flux.just(s1));
+        var client = mock(ExtensionClient.class);
+        when(client.fetch(Signup.class, "s1")).thenReturn(Optional.of(s1));
+        var mail = mock(GoodnightMailService.class);
+        when(mail.sendBatch(anyList(), any(), any(), anyBoolean(), anyBoolean())).thenReturn(Mono.just(
+            new GoodnightMailService.SendResult(1, 0, Map.of("a@qq.com", true))));
+        var unsubscribe = mock(UnsubscribeService.class);
+        when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(Set.of()));
+        var executor = new GoodnightSendExecutor(reactive, client, mail, unsubscribe,
+            new ExchangeDistributionService(), shuffleSetting());
+
+        // 先走预览把池子放进 30 秒缓存
+        assertNotNull(executor.preview(current).block());
+        verify(reactive, times(1)).listAll(eq(GoodnightLetter.class), isNull(), isNull());
+
+        // 实际发送必须实时读库，不能复用预览缓存
+        var result = executor.sendLetter(current).block();
+        assertNotNull(result);
+        assertEquals(1, result.sent());
+        verify(reactive, times(2)).listAll(eq(GoodnightLetter.class), isNull(), isNull());
+        verify(mail, times(1)).sendBatch(anyList(), any(), any(), anyBoolean(), anyBoolean());
+    }
+
+    private static GoodnightSetting shuffleSetting() {
+        var setting = mock(GoodnightSetting.class);
+        var cfg = GoodnightSetting.defaults();
+        cfg.setShuffleLetters(true);
+        when(setting.get()).thenReturn(Mono.just(cfg));
+        return setting;
+    }
+
+    private static GoodnightLetter.Letter enabledLetter(String title, String body) {
+        var l = new GoodnightLetter.Letter();
+        l.setTitle(title);
+        l.setBody(body);
+        l.setEnabled(true);
+        return l;
+    }
+
+    private static GoodnightLetter letterTask(String name, String sendAt, String body) {
+        var letter = new GoodnightLetter();
+        var md = new Metadata();
+        md.setName(name);
+        letter.setMetadata(md);
+        var spec = new GoodnightLetter.Spec();
+        spec.setEnabled(true);
+        spec.setSendAt(sendAt);
+        spec.setTitle(name);
+        spec.setMailSubject("主题");
+        spec.setLetters(List.of(enabledLetter(name, body)));
+        letter.setSpec(spec);
+        return letter;
+    }
+
+    private static GoodnightLetter multiLetterTask(String name, String sendAt, String firstBody) {
+        var letter = letterTask(name, sendAt, firstBody);
+        letter.getSpec().setLetters(List.of(
+            enabledLetter("第一封", firstBody),
+            enabledLetter("第二封", "<p>乙</p>")));
+        return letter;
     }
 }

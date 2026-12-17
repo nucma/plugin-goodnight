@@ -168,7 +168,10 @@ public class SmtpMailService {
         var fromName = notBlank(account.getFromName()) ? account.getFromName() : "全国高校自媒体联盟";
         message.setFrom(new InternetAddress(username, fromName, StandardCharsets.UTF_8.name()));
         message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to.trim()));
-        message.setSubject(subject == null ? "" : subject, StandardCharsets.UTF_8.name());
+        // 主题先净化装饰符号：✦ 等非 GBK 符号在部分手机状态栏会乱码（详见 MailSubject）。
+        // 这里同时是最后一道非空保护：调用方已净化兜底时结果不变，若净化后为空则回退默认主题，
+        // 保证不会发出空主题邮件。
+        message.setSubject(MailSubject.sanitizeOrDefault(subject), StandardCharsets.UTF_8.name());
 
         // 只发 HTML 单一版本：不再附 text/plain 的 alternative。
         // 部分客户端（QQ / 微信内置预览）会优先取纯文本 part，导致用户只看到剥掉样式的裸内容；

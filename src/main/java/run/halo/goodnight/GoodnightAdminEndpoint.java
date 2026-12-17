@@ -164,35 +164,39 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     /** 列出全部定时晚安信任务，按创建时间返回，供后台设置页渲染列表。 */
     private Mono<ServerResponse> listLetters(ServerRequest request) {
         return extensionClient.listAll(GoodnightLetter.class, null, null)
-            .map(letter -> {
-                var spec = letter.getSpec();
-                var status = letter.getStatus();
-                return new LetterView(
-                    letter.getMetadata().getName(),
-                    spec == null ? "" : nz(spec.getTitle()),
-                    spec != null && spec.isEnabled(),
-                    spec == null ? "" : nz(spec.getSendAt()),
-                    spec == null ? "" : nz(spec.getMailSubject()),
-                    spec == null ? "" : nz(spec.getMailBody()),
-                    spec != null && spec.isHtml(),
-                    spec == null ? "manual" : nz(spec.getBodySource()),
-                    spec == null ? "" : nz(spec.getUploadedFileName()),
-                    spec != null && spec.isDedicatedSender(),
-                    status != null && status.isSent(),
-                    status == null ? "" : nz(status.getMessage()),
-                    status == null || status.getNextRunAt() == null ? "" : status.getNextRunAt(),
-                    status == null || status.getLastRunAt() == null ? "" : status.getLastRunAt(),
-                    effectiveDistributionMode(spec),
-                    spec == null || spec.getLetters() == null
-                        ? java.util.List.of() : spec.getLetters(),
-                    spec == null || spec.getAssignByEmail() == null
-                        ? java.util.Map.of() : spec.getAssignByEmail(),
-                    spec == null || spec.getAssignBySchool() == null
-                        ? java.util.Map.of() : spec.getAssignBySchool());
-            })
+            .map(this::toLetterView)
             .collectList()
             .flatMap(list -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(list));
+    }
+
+    /** 后台视图：有 letters 时正文只随 letters 返回一次，避免同一份 2MB 正文重复传输。 */
+    private LetterView toLetterView(GoodnightLetter letter) {
+        var spec = letter.getSpec();
+        var status = letter.getStatus();
+        var letters = spec == null || spec.getLetters() == null
+            ? java.util.List.<GoodnightLetter.Letter>of() : spec.getLetters();
+        return new LetterView(
+            letter.getMetadata() == null ? "" : letter.getMetadata().getName(),
+            spec == null ? "" : nz(spec.getTitle()),
+            spec != null && spec.isEnabled(),
+            spec == null ? "" : nz(spec.getSendAt()),
+            spec == null ? "" : nz(spec.getMailSubject()),
+            spec == null || !letters.isEmpty() ? "" : nz(spec.getMailBody()),
+            spec != null && spec.isHtml(),
+            spec == null ? "manual" : nz(spec.getBodySource()),
+            spec == null ? "" : nz(spec.getUploadedFileName()),
+            spec != null && spec.isDedicatedSender(),
+            status != null && status.isSent(),
+            status == null ? "" : nz(status.getMessage()),
+            status == null || status.getNextRunAt() == null ? "" : status.getNextRunAt(),
+            status == null || status.getLastRunAt() == null ? "" : status.getLastRunAt(),
+            effectiveDistributionMode(spec),
+            letters,
+            spec == null || spec.getAssignByEmail() == null
+                ? java.util.Map.of() : spec.getAssignByEmail(),
+            spec == null || spec.getAssignBySchool() == null
+                ? java.util.Map.of() : spec.getAssignBySchool());
     }
 
     /** 新增或更新一条任务：带 name 且已存在则更新，否则新建。 */
@@ -225,6 +229,20 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     ? new java.util.LinkedHashMap<>() : body.assignByEmail());
                 spec.setAssignBySchool(body.assignBySchool() == null
                     ? new java.util.LinkedHashMap<>() : body.assignBySchool());
+                // 有启用信时以第一封启用信为准同步任务级主题/正文：
+                // 发信实际用第一封启用信的内容，旧字段必须跟着走，清空第一封正文才算真正清空。
+                // 没有启用信时不回退禁用信，保留请求里的任务级主题/正文。
+                var first = firstEnabledLetter(spec);
+                if (first != null) {
+                    var firstTitle = first.getTitle() != null && !first.getTitle().isBlank()
+                        ? first.getTitle() : nz(first.getSubject());
+                    if (!firstTitle.isBlank()) {
+                        spec.setMailSubject(firstTitle);
+                    } else if (body.subject() == null || body.subject().isBlank()) {
+                        spec.setMailSubject("");
+                    }
+                    spec.setMailBody(nz(first.getBody()));
+                }
                 Mono<GoodnightLetter> saved = extensionClient
                     .fetch(GoodnightLetter.class, finalName)
                     .flatMap(existing -> {
@@ -240,10 +258,48 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                         letter.setStatus(new GoodnightLetter.Status());
                         return extensionClient.create(letter);
                     }));
-                return saved.thenReturn(finalName);
-            })
-            .flatMap(name -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(new LetterCreatedView(name)));
+                return saved.flatMap(letter -> {
+                    executor.invalidatePreviewCache();
+                    // 直接回传保存后的任务视图：前端就地更新列表，不必再拉全量列表（~19MB）。
+                    return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(new LetterSavedView(finalName, toLetterView(letter)));
+                });
+            });
+    }
+
+    /** 取第一封启用信；没有启用信返回 null（不回退到禁用信）。 */
+    private static GoodnightLetter.Letter firstEnabledLetter(GoodnightLetter.Spec spec) {
+        var letters = spec.getLetters();
+        if (letters == null || letters.isEmpty()) {
+            return null;
+        }
+        for (var l : letters) {
+            if (l != null && l.isEnabled()) {
+                return l;
+            }
+        }
+        return null;
+    }
+
+    /** 取第一封启用信；没有启用信时取第一封非空信；都没有返回 null。 */
+    private static GoodnightLetter.Letter firstLetter(GoodnightLetter.Spec spec) {
+        var letters = spec.getLetters();
+        if (letters == null || letters.isEmpty()) {
+            return null;
+        }
+        GoodnightLetter.Letter firstNonNull = null;
+        for (var l : letters) {
+            if (l == null) {
+                continue;
+            }
+            if (l.isEnabled()) {
+                return l;
+            }
+            if (firstNonNull == null) {
+                firstNonNull = l;
+            }
+        }
+        return firstNonNull;
     }
 
     /** 按任务当前内容发一封测试邮件到运营指定的邮箱（不落库、不改任务状态）。 */
@@ -276,7 +332,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     final String testSubject = previewSubject;
                     final String testBody = previewBody;
                     return mailService.sendLetterTest(body.email(), body.school(), body.name(),
-                        testSubject, testBody, spec.isHtml());
+                        testSubject, testBody, spec.isHtml(), spec.isDedicatedSender());
                 }))
             .flatMap(ok -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new OkView(Boolean.TRUE.equals(ok))))
@@ -315,8 +371,34 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     spec.setBodySource("upload");
                     spec.setUploadedFileName(fileName);
                     spec.setDedicatedSender(true);
+                    // 同步写进第一封启用信：发信实际读第一封信的正文，不能只改任务级旧字段
+                    var letters = spec.getLetters();
+                    if (letters == null) {
+                        letters = new java.util.ArrayList<>();
+                        spec.setLetters(letters);
+                    }
+                    GoodnightLetter.Letter target = null;
+                    for (var l : letters) {
+                        if (l != null && l.isEnabled()) {
+                            target = l;
+                            break;
+                        }
+                    }
+                    if (target == null) {
+                        target = firstLetter(spec);
+                    }
+                    if (target == null) {
+                        target = new GoodnightLetter.Letter();
+                        target.setEnabled(true);
+                        letters.add(0, target);
+                    }
+                    target.setBody(parsed);
+                    target.setUploadedFileName(fileName);
                     return extensionClient.update(letter)
-                        .thenReturn(new BodyUploadView(fileName, parsed.length(), true));
+                        .flatMap(updated -> {
+                            executor.invalidatePreviewCache();
+                            return Mono.just(new BodyUploadView(fileName, parsed.length(), true));
+                        });
                 }))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
@@ -369,7 +451,9 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     } else {
                         return Mono.error(new IllegalArgumentException("未知通道模式：" + mode));
                     }
-                    return extensionClient.update(letter).thenReturn(true);
+                    return extensionClient.update(letter)
+                        .doOnSuccess(updated -> executor.invalidatePreviewCache())
+                        .thenReturn(true);
                 }))
             .flatMap(ok -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new OkView(true)))
@@ -457,6 +541,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             }
             try {
                 client.update(letter);
+                executor.invalidatePreviewCache();
                 return result;
             } catch (RuntimeException conflict) {
                 if (attempt == 4) {
@@ -525,7 +610,8 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     private Mono<ServerResponse> deleteLetter(ServerRequest request) {
         var name = request.pathVariable("name");
         return extensionClient.fetch(GoodnightLetter.class, name)
-            .flatMap(extensionClient::delete)
+            .flatMap(letter -> extensionClient.delete(letter)
+                .doOnSuccess(v -> executor.invalidatePreviewCache()))
             .then(ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new OkView(true)))
             .switchIfEmpty(ServerResponse.status(404).contentType(MediaType.APPLICATION_JSON)
@@ -915,6 +1001,8 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                                     java.util.Map<String, Integer> assignByEmail,
                                     java.util.Map<String, Integer> assignBySchool) {}
     public record LetterCreatedView(String name) {}
+    /** 保存任务后直接回传最新视图，后台可省去再拉一次全量列表。 */
+    public record LetterSavedView(String name, LetterView letter) {}
     public record LetterTestRequest(String email, String school, String name) {}
     public record BodyUploadRequest(String fileName, String content) {}
     public record BodyUploadView(String fileName, int length, boolean dedicatedSender) {}

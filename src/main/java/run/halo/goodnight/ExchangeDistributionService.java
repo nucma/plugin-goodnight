@@ -84,23 +84,45 @@ public class ExchangeDistributionService {
             return Mono.just(new Plan(byEmail));
         }
         int nightIndex = nightIndex(tasks, current);
+        if (nightIndex < 0) {
+            return Mono.just(new Plan(byEmail));
+        }
+        // 预先把每封信的正文压成无空白串、并标记是否含 {{WISH}} 占位符：
+        // 旧实现对每个收件人 × 每封信都重新 compact 一遍 2MB 正文，人数一多保存/预览极慢。
+        var size = entries.size();
+        var compactBodies = new String[size];
+        var hasWishToken = new boolean[size];
+        for (int i = 0; i < size; i++) {
+            var body = entries.get(i).body();
+            compactBodies[i] = compact(body);
+            hasWishToken[i] = body.toLowerCase(Locale.ROOT).contains("{{wish}}");
+        }
         for (var signup : recipients) {
             var s = signup.getSpec();
             if (s == null || s.getEmail() == null) {
                 continue;
             }
             var email = normalize(s.getEmail());
-            var wish = nz(s.getWish());
-            var eligible = new ArrayList<Integer>();
-            for (var idx : shuffledOrder(entries.size(), email)) {
-                if (!containsOwnWish(entries.get(idx).body(), wish)) {
-                    eligible.add(idx);
+            var wishCompact = compact(nz(s.getWish()));
+            int seen = 0;
+            int chosenIdx = -1;
+            // 按该邮箱的固定排列找第 nightIndex 个可用信件（不重复、不把本人寄语发回本人）
+            for (var idx : shuffledOrder(size, email)) {
+                boolean blocked = hasWishToken[idx]
+                    || (!wishCompact.isEmpty() && compactBodies[idx].contains(wishCompact));
+                if (blocked) {
+                    continue;
                 }
+                if (seen == nightIndex) {
+                    chosenIdx = idx;
+                    break;
+                }
+                seen++;
             }
-            if (nightIndex < 0 || nightIndex >= eligible.size()) {
+            if (chosenIdx < 0) {
                 continue;
             }
-            var chosen = entries.get(eligible.get(nightIndex));
+            var chosen = entries.get(chosenIdx);
             byEmail.put(email, new Plan.LetterSnapshot(chosen.subject(), chosen.body(), nightIndex));
         }
         return Mono.just(new Plan(byEmail));
@@ -148,17 +170,6 @@ public class ExchangeDistributionService {
             Collections.swap(order, i, j);
         }
         return order;
-    }
-
-    static boolean containsOwnWish(String body, String wish) {
-        if (body == null || wish == null) {
-            return false;
-        }
-        if (body.toLowerCase(Locale.ROOT).contains("{{wish}}")) {
-            return true;
-        }
-        var compactWish = compact(wish);
-        return !compactWish.isEmpty() && compact(body).contains(compactWish);
     }
 
     private static String compact(String value) {
