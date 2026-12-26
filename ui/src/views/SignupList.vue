@@ -858,7 +858,6 @@ async function onTaskLetterUpload(event: Event, letter: GoodnightLetter, one: an
     Toast.warning('只支持 .html / .htm / .txt 文件');
     return;
   }
-  if (file.size > 3 * 1024 * 1024) { Toast.warning('文件不能超过 3MB'); return; }
   try {
     const raw = await file.text();
     one.body = parseLetterFile(file.name, raw);
@@ -902,10 +901,6 @@ async function onUploadLetterBody(event: Event, letter: GoodnightLetter) {
   const lower = file.name.toLowerCase();
   if (!lower.endsWith(".html") && !lower.endsWith(".htm") && !lower.endsWith(".txt")) {
     Toast.warning("只支持 .html / .htm / .txt 文件");
-    return;
-  }
-  if (file.size > 3 * 1024 * 1024) {
-    Toast.warning("文件不能超过 3MB");
     return;
   }
   try {
