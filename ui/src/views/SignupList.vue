@@ -742,6 +742,8 @@ const resendProgress = ref<ResendProgress | null>(null);
 const resendStarting = ref(false);
 const resendCancelling = ref(false);
 const resendDefaultsReady = ref(false);
+// false = 严格失败名单；true = 从全部未退订报名者中手动勾选（用于状态被覆盖成全成功的情况）
+const resendAllPool = ref(false);
 let resendPollTimer: ReturnType<typeof setTimeout> | null = null;
 let resendObservedRunning = false;
 
@@ -791,6 +793,7 @@ const resendEstimateText = computed(() => {
 });
 const canStartResend = computed(() => {
   if (resendProgress.value?.running || resendStarting.value) return false;
+  if (failuresLoading.value) return false;
   if (resendSelected.value.length === 0) return false;
   if (resendSourceType.value === "letter") return !!resendLetterName.value;
   if (resendSourceType.value === "custom") return !!resendBody.value.trim();
@@ -848,15 +851,19 @@ async function fetchFailures(resetSelection = true) {
   try {
     const data = await listFailureCandidates(
       resendSourceType.value,
-      resendSourceType.value === "letter" ? resendLetterName.value : ""
+      resendSourceType.value === "letter" ? resendLetterName.value : "",
+      resendAllPool.value
     );
     failures.value = data;
-    if (resetSelection) resendSelected.value = data.items.map((i) => i.email);
+    if (resetSelection) {
+      // 手动全部池模式默认不勾选任何人，避免误点全量重发；由管理员明确勾选
+      resendSelected.value = resendAllPool.value ? [] : data.items.map((i) => i.email);
+    }
     if (!resendDefaultsReady.value) {
       applyDefaultResendSource();
       resendDefaultsReady.value = true;
       if (resendSourceType.value === "letter" && resendLetterName.value) {
-        failures.value = await listFailureCandidates("letter", resendLetterName.value);
+        failures.value = await listFailureCandidates("letter", resendLetterName.value, resendAllPool.value);
       }
     }
   } catch (error) {
@@ -869,6 +876,12 @@ async function fetchFailures(resetSelection = true) {
 
 function onResendSourceChange() {
   void fetchFailures(false);
+}
+
+function switchResendPool(all: boolean) {
+  if (resendAllPool.value === all || resendProgress.value?.running) return;
+  resendAllPool.value = all;
+  void fetchFailures(true);
 }
 
 function toggleAllResend(event: Event) {
@@ -927,8 +940,8 @@ function startResend() {
     return;
   }
   Dialog.warning({
-    title: `给 ${resendSelected.value.length} 位发信失败者补发？`,
-    description: `将使用 ${resendSourceText.value} 的内容逐封补发，每封之间随机间隔 3～5 秒，预计 ${resendEstimateText.value}。补发只走独立 SMTP（不回落通知中心误标成功），请确认发信邮箱容量与授权码已恢复正常。`,
+    title: `给选中的 ${resendSelected.value.length} 位报名者补发？`,
+    description: `将使用 ${resendSourceText.value} 的内容逐封补发，每封之间随机间隔 3～5 秒，预计 ${resendEstimateText.value}。补发走已配置的 SMTP 通道（独立 SMTP 优先，其次 Halo 系统邮箱），不回落通知中心；连续 3 封失败会自动停止，请确认发信邮箱容量与授权码正常。`,
     confirmType: "primary",
     onConfirm: async () => {
       resendStarting.value = true;
@@ -1926,13 +1939,28 @@ async function handleSendSignupMail() {
         <div class="gn-toolbar gn-resend-head">
           <div class="gn-resend-title-wrap">
             <h3 class="gn-card-title" style="margin-bottom:4px">发信失败补发</h3>
-            <p class="gn-help">按邮箱去重，已排除退订与后续已成功投递的人。走已配置的 SMTP 通道（独立 SMTP 优先，其次 Halo 系统邮箱），每封随机间隔 3～5 秒。</p>
+            <p class="gn-help">按邮箱去重，自动排除退订人员。走已配置的 SMTP 通道（独立 SMTP 优先，其次 Halo 系统邮箱），每封随机间隔 3～5 秒，连续 3 封失败自动停止。</p>
           </div>
           <div class="gn-spacer"></div>
-          <span class="gn-resend-badge">待补发 {{ failures?.total ?? 0 }} 人</span>
+          <span class="gn-resend-badge">{{ resendAllPool ? `手动范围 ${failures?.total ?? 0} 人` : `待补发 ${failures?.total ?? 0} 人` }}</span>
           <VButton size="sm" :loading="failuresLoading" @click="fetchFailures()">
             <IconRefreshLine />
           </VButton>
+        </div>
+
+        <div class="gn-resend-source-row" style="margin-top:8px; flex-wrap:wrap; align-items:center; gap:8px">
+          <label class="gn-resend-label">人员范围</label>
+          <VButton size="sm" :type="resendAllPool ? 'default' : 'primary'" :disabled="resendProgress?.running"
+            @click="switchResendPool(false)">仅失败名单</VButton>
+          <VButton size="sm" :type="resendAllPool ? 'primary' : 'default'" :disabled="resendProgress?.running"
+            @click="switchResendPool(true)">从全部报名者中手动勾选</VButton>
+          <span v-if="resendAllPool" class="gn-help">已显示全部未退订报名者（默认不勾选，请核对后勾选需要补发的人）</span>
+        </div>
+
+        <div v-if="!resendAllPool && !failuresLoading && (failures?.items || []).length === 0"
+          class="gn-help" style="margin-top:8px; padding:10px 12px; border:1px dashed var(--color-border); border-radius:6px; display:flex; align-items:center; gap:10px; flex-wrap:wrap">
+          <span>严格失败名单当前为 0 人。若历史发送状态曾被覆盖为「成功」，可手动指定补发对象：</span>
+          <VButton size="sm" type="primary" @click="switchResendPool(true)">手动从全部报名者中选择补发</VButton>
         </div>
 
         <div class="gn-resend-source-row">
@@ -1994,9 +2022,9 @@ async function handleSendSignupMail() {
                 <th>称呼</th>
                 <th>邮箱</th>
                 <th>学校</th>
-                <th>失败原因</th>
+                <th>{{ resendAllPool ? '状态 / 说明' : '失败原因' }}</th>
                 <th v-if="resendSourceType === 'letter'">本次补发主题</th>
-                <th>最近失败时间</th>
+                <th>{{ resendAllPool ? '最近记录时间' : '最近失败时间' }}</th>
               </tr>
             </thead>
             <tbody>
@@ -2011,7 +2039,8 @@ async function handleSendSignupMail() {
               </tr>
             </tbody>
           </table>
-          <VEmpty v-else title="当前没有待补发的失败人员" description="发信失败且之后未成功投递的人会显示在这里" />
+          <VEmpty :title="resendAllPool ? '暂无可勾选的报名者' : '当前没有待补发的失败人员'"
+            :description="resendAllPool ? '所有报名者均已退订或邮箱无效' : '发信失败且之后未成功投递的人会显示在这里；也可点击上方「从全部报名者中手动勾选」'" />
         </div>
         <p v-if="failures?.unsubscribedExcluded" class="gn-help" style="margin-top:8px">
           另有 {{ failures.unsubscribedExcluded }} 位失败邮箱因已退订已自动跳过，不会补发。

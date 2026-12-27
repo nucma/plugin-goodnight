@@ -23,15 +23,18 @@ final class GoodnightMcpWriteToolProvider implements McpToolProvider {
     private final GoodnightSendExecutor sendExecutor;
     private final GoodnightMailService mailService;
     private final SignupReceiptMailService receiptMailService;
+    private final GoodnightLetterBodyStore bodyStore;
 
     GoodnightMcpWriteToolProvider(ReactiveExtensionClient client,
                                   GoodnightSendExecutor sendExecutor,
                                   GoodnightMailService mailService,
-                                  SignupReceiptMailService receiptMailService) {
+                                  SignupReceiptMailService receiptMailService,
+                                  GoodnightLetterBodyStore bodyStore) {
         this.client = client;
         this.sendExecutor = sendExecutor;
         this.mailService = mailService;
         this.receiptMailService = receiptMailService;
+        this.bodyStore = bodyStore;
     }
 
     @Override
@@ -161,15 +164,20 @@ final class GoodnightMcpWriteToolProvider implements McpToolProvider {
                     if (!enabled.isEmpty()) spec.setEnabled(Boolean.parseBoolean(enabled));
                     var html = McpToolSupport.str(args, "html");
                     if (!html.isEmpty()) spec.setHtml(Boolean.parseBoolean(html));
-                    if (letter.getMetadata() == null) {
+                    boolean createNew = letter.getMetadata() == null;
+                    if (createNew) {
                         var meta = new Metadata();
                         meta.setName(name.isEmpty()
                             ? "gn-letter-" + java.util.UUID.randomUUID().toString().replace("-", "")
                             : name);
                         letter.setMetadata(meta);
-                        return client.create(letter);
                     }
-                    return client.update(letter);
+                    // 大正文外置后再写 CRD，避免 R2DBC 更新超大行时 OOM
+                    return Mono.fromCallable(() -> {
+                        bodyStore.offload(letter);
+                        return letter;
+                    }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                        .flatMap(saved -> createNew ? client.create(saved) : client.update(saved));
                 }).map(saved -> {
                     sendExecutor.invalidatePreviewCache();
                     return McpToolSupport.okResult(

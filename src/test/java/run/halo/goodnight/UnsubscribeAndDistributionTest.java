@@ -110,7 +110,7 @@ class UnsubscribeAndDistributionTest {
         when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(Set.of("gone@qq.com")));
 
         var executor = new GoodnightSendExecutor(reactive, client, mail, unsubscribe,
-            mock(ExchangeDistributionService.class), mock(GoodnightSetting.class), new GoodnightSendLock());
+            mock(ExchangeDistributionService.class), mock(GoodnightSetting.class), new GoodnightSendLock(), bodyStore());
         var result = executor.sendToAll("主题", "正文").block();
 
         assertNotNull(result);
@@ -261,5 +261,10 @@ class UnsubscribeAndDistributionTest {
         spec.setStatus("PENDING");
         s.setSpec(spec);
         return s;
+    }
+
+    private static run.halo.goodnight.GoodnightLetterBodyStore bodyStore() {
+        return new run.halo.goodnight.GoodnightLetterBodyStore(
+            java.nio.file.Path.of(System.getProperty("java.io.tmpdir"), "gn-test-bodies"));
     }
 }

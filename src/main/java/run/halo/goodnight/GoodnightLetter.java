@@ -95,6 +95,9 @@ public class GoodnightLetter extends AbstractExtension {
         /** 正在发送中：防止并发点击/定时任务与立即发送重复投递同一封信。 */
         private boolean sending = false;
 
+        /** 本次 sending 开始时间（ISO-8601），用于崩溃后卡死状态超时恢复。 */
+        private String sendingSince;
+
         @Schema(description = "上次执行时间（ISO-8601）")
         private String lastRunAt;
 

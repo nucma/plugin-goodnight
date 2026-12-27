@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.0.49（2026-12-28）· 大正文外置防 OOM、定时防重护栏与手动勾选补发（基于 0.0.48）
+- 【高】根治巨型信件 CRD 触发 R2DBC `ExtensionStore.toString()` OOM 与状态写不回：新增 `GoodnightLetterBodyStore`，超过 64KB 的正文按 SHA-256 哈希外置为 `<workdir>/goodnight-bodies/<hash>.txt` 文件（`.tmp` 原子落盘、同内容哈希去重），CRD `spec.mailBody` 与 `spec.letters[].body` 只存 71 字符引用 `gnbody:<hash>`；读取、预览、测试、分配方案、手动/定时发送、补发与后台详情返回前全链路自动还原（hydrate），MCP 写入与上传正文同样先外置再入库。插件启动 12 秒后自动扫描迁移线上遗留大正文行（失败自动重试 5 次，只瘦身正文，不改 `enabled/sent/sendAt`，绝不发信）。
+- 【高】定时防重与异常护栏：`GoodnightLetterReconciler` 顶层捕获 `Throwable`（含 `OutOfMemoryError`）返回 `doNotRetry`，彻底阻断 Halo 框架秒级重入队死循环；错过 `sendAt` 超 10 分钟且非锁冲突重试的遗留任务不再自动补跑，置 `enabled=false`、保持 `sent=false` 并写明暂停原因（不刷新 `lastRunAt`），保留手动立即发送；`lastRunAt >= sendAt` 防重；卡死 `sending=true` 超 90 分钟自动恢复停用；每次写库前先外置正文，线上 7.77MB 巨行第一次更新即瘦身。手动发送全程 `sendingSince` 计时。
+- 【高】手动勾选补发与统计去重：`/failures` 支持 `includeAll=true`（`findAllPool` 提供全部未退订有效邮箱报名者，排除退订与无效邮箱）；补发前端新增「仅失败名单 / 从全部报名者中手动勾选」切换，全池模式默认 **0 勾选** 防误全量重发；`prepare` 按显式传入的 `emails` 全池取目标并仍复用原任务信件排版、分配游标与 `resendSubject`，只走独立 SMTP / Halo 系统邮箱，3～5 秒随机间隔与 3 连败熔断保持不变。发信统计的「成功人数 / 各校成功数」改为按邮箱去重（避免重复投递记录把成功数放大）。任务名不存在时 `/failures` 返回空视图对象而非空响应体。
+- 【小】兼容与存储目录：`Signup`、`SendRecord`、`Unsubscribe` 及 `GoodnightLetter` 信件列表结构零改动，`GoodnightLetter.Status` 仅新增可选字段 `sendingSince`；cardflip 只读 `letters.size()` 与 `Signup.spec.wish`，对外置引用完全透明。外置目录按 `halo.work-dir`（配置/系统属性/环境变量）→ 插件 jar 所在 `plugins` 目录反推（线上解析为 `/root/.halo2/goodnight-bodies`）→ `user.home/.halo2` 顺序定位。
+- 【小】验证：`gradlew test jar` 119 个测试全绿（新增 `GoodnightBodyStoreAndRecoveryTest` 7 项覆盖哈希往返、OOM 拦截、错时暂停、卡死恢复与手动全池补发）；本地 Halo 实测 `PluginGoodnight 0.0.49` 与 `PluginCardFlip 1.2.1` 同时 `STARTED`，300KB 大正文 CRD 缩为 71 字符引用且预览/详情逐字还原，模拟线上 4 小时前逾期未发的 300KB 遗留行在约 10 秒内自动瘦身为引用并停用（`sent=false`），全程 0 封外部邮件、0 次 OOM。
+
 ## 0.0.48（2026-12-27）· 发信失败补发与防重复发送根因修复（基于 0.0.47）
 - 【中】基于 `0.0.47`（`origin/main` `071191a`）完整保留 `0.0.38`～`0.0.47` 全部功能（报名查改与回执、验证码与邮箱核验、Halo 系统邮箱发信、MCP 17 工具、主题净化与预览缓存、上传正文不限 3MB 等），新增「发信失败补发」：后台「发信统计」与报名列表提供失败候选名单（按所选定时/信件任务原排版发送，支持勾选子集、排除退订与后续已成功者），走独立 SMTP 或 Halo 系统邮箱直发通道，每封严格随机间隔 3～5 秒，带 3 连败熔断、实时进度查询与中途取消。
 - 【中】防重复发送根因修复：新增全局互斥锁 `GoodnightSendLock`，手动群发、立即发信、定时/定点任务、MCP 与失败补发共用一把锁（冲突返回 409 或安全顺延）；定时信到点先抢占写 `sending=true`，发信逐封即时回写 `Signup` 与 `SendRecord`（失败重试 3 次），删除批间 10 分钟长休息统一为 3～5 秒间隔；定时器异常写 `lastRunAt` 不整批重跑。

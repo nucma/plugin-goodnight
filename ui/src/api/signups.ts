@@ -358,10 +358,11 @@ export async function exportFailuresCsv(): Promise<void> {
 /** 查询当前待补发的发信失败人员（去重、排除退订与后续已成功投递者） */
 export async function listFailureCandidates(
   sourceType: "letter" | "schedule" | "custom" = "letter",
-  letterName?: string
+  letterName?: string,
+  includeAll = false
 ): Promise<FailureListView> {
   const { data } = await axiosInstance.get(`${ADMIN_URL}/failures`, {
-    params: { sourceType, letterName: letterName || undefined },
+    params: { sourceType, letterName: letterName || undefined, includeAll: includeAll || undefined },
   });
   return data as FailureListView;
 }

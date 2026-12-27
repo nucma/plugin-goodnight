@@ -34,6 +34,12 @@ public class GoodnightSendExecutor {
     private final ExchangeDistributionService distributionService;
     private final GoodnightSetting setting;
     private final GoodnightSendLock sendLock;
+    private final GoodnightLetterBodyStore bodyStore;
+
+    private GoodnightLetter hydrateSafe(GoodnightLetter letter) {
+        if (letter == null) return null;
+        return java.util.Optional.ofNullable(bodyStore.hydrate(letter)).orElse(letter);
+    }
 
     /** 预览用信件池短缓存：发信始终实时读库，只有后台「预览/刷新方案」复用 30 秒内的结果。 */
     private static final long PREVIEW_POOL_TTL_MS = 30_000;
@@ -79,6 +85,13 @@ public class GoodnightSendExecutor {
      * 每封信按自己的署名与正文替换占位符；其余情况与 sendToAll 一致。</p>
      */
     public Mono<Result> sendLetter(GoodnightLetter letter) {
+        // 正文可能已外置为短引用：先在后台线程还原再进入发信流程，防止把 gnbody: 字面量发出
+        return Mono.fromCallable(() -> hydrateSafe(letter))
+            .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+            .flatMap(this::doSendLetter);
+    }
+
+    private Mono<Result> doSendLetter(GoodnightLetter letter) {
         var spec = letter.getSpec();
         if (spec == null) {
             return Mono.just(new Result(0, 0, 0));
@@ -137,6 +150,12 @@ public class GoodnightSendExecutor {
 
     /** 生成发信方案预览，不发送任何邮件。 */
     public Mono<DistributionPreview> preview(GoodnightLetter letter) {
+        return Mono.fromCallable(() -> hydrateSafe(letter))
+            .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+            .flatMap(this::doPreview);
+    }
+
+    private Mono<DistributionPreview> doPreview(GoodnightLetter letter) {
         var spec = letter.getSpec();
         if (spec == null) {
             return Mono.just(new DistributionPreview(0, "all", List.of(), List.of("任务配置为空")));
@@ -241,6 +260,8 @@ public class GoodnightSendExecutor {
             .sort(Comparator
                 .comparing((GoodnightLetter letter) -> nz(letter.getSpec().getSendAt()))
                 .thenComparing(letter -> letter.getMetadata() == null ? "" : nz(letter.getMetadata().getName())))
+            .publishOn(reactor.core.scheduler.Schedulers.boundedElastic())
+            .map(this::hydrateSafe)
             .collectList()
             .doOnNext(list -> {
                 if (allowCache) {

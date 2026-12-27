@@ -31,7 +31,7 @@ class GoodnightResendServiceTest {
         lenient().when(reactive.listAll(eq(GoodnightLetter.class), isNull(), isNull()))
             .thenReturn(Flux.empty());
         return new GoodnightResendService(reactive, client, mail, unsubscribe,
-            distribution, setting, sendLock);
+            distribution, setting, sendLock, bodyStore());
     }
 
     private static GoodnightResendService.ResendItem item(int i) {
@@ -319,5 +319,10 @@ class GoodnightResendServiceTest {
             () -> service().start(req).block());
         assertTrue(error2.getMessage().contains("独立 SMTP"));
         assertFalse(sendLock.isBusy());
+    }
+
+    private static run.halo.goodnight.GoodnightLetterBodyStore bodyStore() {
+        return new run.halo.goodnight.GoodnightLetterBodyStore(
+            java.nio.file.Path.of(System.getProperty("java.io.tmpdir"), "gn-test-bodies"));
     }
 }
