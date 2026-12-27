@@ -35,7 +35,7 @@ import run.halo.app.extension.ReactiveExtensionClient;
  * <p>核心约定：
  * <ul>
  *   <li>补发对象按邮箱去重：最近一次投递失败或报名状态为 FAILED，且失败后没有更晚的成功投递；排除退订邮箱。</li>
- *   <li>只走独立 SMTP，不回落 Halo 通知中心，失败如实保留 FAILED 并记录 SMTP 报错。</li>
+ *   <li>只走已配置的 SMTP 原样通道（独立 SMTP 优先，其次 Halo 系统邮箱），不回落通知中心，失败如实保留 FAILED 并记录原因。</li>
  *   <li>严格串行逐封发送，每封之间随机间隔 3～5 秒（最后一封发完不等；不使用批次长休息）。</li>
  *   <li>后台异步执行 + 防重入，接口立即返回；连续 3 封失败自动停止，避免邮箱容量故障时持续空跑。</li>
  * </ul>
@@ -54,11 +54,16 @@ public class GoodnightResendService {
     private final ReactiveExtensionClient reactiveClient;
     private final ExtensionClient client;
     private final GoodnightMailService mailService;
-    private final SmtpMailService smtpMailService;
     private final UnsubscribeService unsubscribeService;
     private final ExchangeDistributionService distributionService;
     private final GoodnightSetting setting;
     private final GoodnightSendLock sendLock;
+    private final GoodnightLetterBodyStore bodyStore;
+
+    private GoodnightLetter hydrateSafe(GoodnightLetter letter) {
+        if (letter == null) return null;
+        return java.util.Optional.ofNullable(bodyStore.hydrate(letter)).orElse(letter);
+    }
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicReference<ResendProgress> progress =
@@ -121,7 +126,16 @@ public class GoodnightResendService {
 
     /** 查询当前仍待补发的失败名单；sourceType=letter 且传了 letterName 时同时算出每人本次会收到的主题。 */
     public Mono<FailureListView> listFailures(String sourceType, String letterName) {
-        return findCandidates().flatMap(snap -> {
+        return listFailures(sourceType, letterName, false);
+    }
+
+    /**
+     * @param includeAll true 时返回全部未退订报名者（供管理员手动勾选范围），
+     *                   兼容旧版多波重发把所有人状态覆盖成 SENT 的场景；false 为严格失败候选口径。
+     */
+    public Mono<FailureListView> listFailures(String sourceType, String letterName, boolean includeAll) {
+        Mono<CandidateSnapshot> source = includeAll ? findAllPool() : findCandidates();
+        return source.publishOn(Schedulers.boundedElastic()).flatMap(snap -> {
             boolean letterMode = (sourceType == null || sourceType.isBlank() || "letter".equals(sourceType))
                 && letterName != null && !letterName.isBlank();
             if (!letterMode) {
@@ -134,7 +148,8 @@ public class GoodnightResendService {
                     var signups = snap.items().stream().map(CandidateItem::signup).toList();
                     return planLetterContent(letter, signups)
                         .map(plan -> toView(snap, plan));
-                });
+                })
+            .defaultIfEmpty(toView(snap, Map.of()));
         });
     }
 
@@ -235,6 +250,93 @@ public class GoodnightResendService {
             });
     }
 
+    /**
+     * 全部可补发池：所有带有效邮箱且未退订的报名者（按邮箱去重），不依赖 FAILED 标记。
+     * 用于「从全部报名者中手动勾选」以及手动指定 emails 提交时的目标解析。
+     */
+    private Mono<CandidateSnapshot> findAllPool() {
+        return Mono.zip(
+                reactiveClient.listAll(Signup.class, null, null)
+                    .filter(s -> s.getSpec() != null && s.getMetadata() != null).collectList(),
+                reactiveClient.listAll(SendRecord.class, null, null).collectList(),
+                unsubscribeService.unsubscribedEmails())
+            .publishOn(Schedulers.boundedElastic())
+            .map(tuple -> {
+                List<Signup> signups = tuple.getT1();
+                List<SendRecord> records = tuple.getT2();
+                Set<String> unsubscribed = new HashSet<>();
+                for (var u : tuple.getT3()) unsubscribed.add(normalize(u));
+
+                Map<String, Signup> signupByEmail = new LinkedHashMap<>();
+                Set<String> unsubEmails = new HashSet<>();
+                for (var s : signups) {
+                    var email = normalize(s.getSpec().getEmail());
+                    if (!isEmail(email)) continue;
+                    if (unsubscribed.contains(email)) {
+                        unsubEmails.add(email);
+                        continue;
+                    }
+                    var existing = signupByEmail.get(email);
+                    if (existing == null
+                        || (!"FAILED".equals(existing.getSpec().getStatus())
+                            && "FAILED".equals(s.getSpec().getStatus()))) {
+                        signupByEmail.put(email, s);
+                    }
+                }
+
+                Map<String, List<SendRecord>> recordsByEmail = new HashMap<>();
+                for (var r : records) {
+                    if (r.getSpec() == null) continue;
+                    var email = normalize(r.getSpec().getEmail());
+                    if (email.isEmpty()) continue;
+                    recordsByEmail.computeIfAbsent(email, k -> new ArrayList<>()).add(r);
+                }
+
+                var out = new ArrayList<CandidateItem>();
+                for (var entry : signupByEmail.entrySet()) {
+                    var email = entry.getKey();
+                    var signup = entry.getValue();
+                    var spec = signup.getSpec();
+                    var history = recordsByEmail.getOrDefault(email, List.of());
+                    SendRecord latestRecord = null;
+                    SendRecord latestFailed = null;
+                    for (var r : history) {
+                        var t = recordTime(r);
+                        if (latestRecord == null || !t.isBefore(recordTime(latestRecord))) latestRecord = r;
+                        if (!r.getSpec().isSuccess()
+                            && (latestFailed == null || !t.isBefore(recordTime(latestFailed)))) {
+                            latestFailed = r;
+                        }
+                    }
+                    boolean failedState = "FAILED".equals(spec.getStatus())
+                        || (latestRecord != null && !latestRecord.getSpec().isSuccess());
+                    String failReason;
+                    if (failedState) {
+                        failReason = nz(spec.getFailReason());
+                        if (failReason.isBlank()) failReason = "最近一次投递失败";
+                    } else {
+                        failReason = "当前状态 " + (nz(spec.getStatus()).isBlank() ? "未发送" : spec.getStatus())
+                            + "（手动范围可勾选补发）";
+                    }
+                    SendRecord displayRecord = latestFailed != null ? latestFailed : latestRecord;
+                    String lastTime = "";
+                    String lastSubject = "";
+                    if (displayRecord != null) {
+                        lastTime = nz(displayRecord.getSpec().getSentAt());
+                        if (lastTime.isBlank()) lastTime = recordTime(displayRecord).toString();
+                        lastSubject = nz(displayRecord.getSpec().getSubject());
+                    } else if (!nz(spec.getSentAt()).isBlank()) {
+                        lastTime = spec.getSentAt();
+                    }
+                    out.add(new CandidateItem(email, signup, nz(spec.getNickname()), nz(spec.getSchool()),
+                        failReason, lastTime, lastSubject));
+                }
+                out.sort(Comparator.comparing(CandidateItem::lastFailedAt).reversed()
+                    .thenComparing(CandidateItem::email));
+                return new CandidateSnapshot(List.copyOf(out), unsubEmails.size());
+            });
+    }
+
     /* ---------------- 补发启动 / 取消 ---------------- */
 
     /** 启动异步补发；校验失败同步报错（409 运行中 / 400 参数或配置问题）。 */
@@ -268,18 +370,34 @@ public class GoodnightResendService {
             if (!sendLock.tryAcquire()) {
                 throw new IllegalStateException("已有发信任务正在执行中，请等待其完成后再补发");
             }
-            Boolean smtpReady = smtpMailService.isAvailable().block(Duration.ofSeconds(10));
-            if (!Boolean.TRUE.equals(smtpReady)) {
+            Boolean channelReady = mailService.hasDirectMailChannel().block(Duration.ofSeconds(10));
+            if (!Boolean.TRUE.equals(channelReady)) {
                 throw new IllegalArgumentException(
-                    "独立 SMTP 未启用或没有可用发信账号，请先在「设置 → 发信邮箱」开启并配置后再补发");
+                    "独立 SMTP 与 Halo 系统邮箱均未配置可用发信账号，请先配置发信邮箱或 Halo 系统邮件后再补发");
             }
 
-            var snapshot = findCandidates().block(Duration.ofSeconds(30));
-            var targets = new ArrayList<CandidateItem>(snapshot == null ? List.of() : snapshot.items());
+            List<CandidateItem> targets;
             if (req.emails() != null && !req.emails().isEmpty()) {
-                Set<String> wanted = new HashSet<>();
-                for (var e : req.emails()) wanted.add(normalize(e));
-                targets.removeIf(c -> !wanted.contains(c.email()));
+                // 手动勾选提交：从「全部未退订报名者」解析目标，绝不与严格失败候选求交集
+                // （旧版多波重发可能已把未成功者的状态覆盖成 SENT，严格失败候选会为 0 人）
+                var pool = findAllPool().block(Duration.ofSeconds(60));
+                Map<String, CandidateItem> byEmail = new LinkedHashMap<>();
+                if (pool != null) {
+                    for (var c : pool.items()) byEmail.putIfAbsent(c.email(), c);
+                }
+                Set<String> wanted = new java.util.LinkedHashSet<>();
+                for (var e : req.emails()) {
+                    var n = normalize(e);
+                    if (isEmail(n)) wanted.add(n);
+                }
+                targets = new ArrayList<>();
+                for (var email : wanted) {
+                    var item = byEmail.get(email);
+                    if (item != null) targets.add(item);
+                }
+            } else {
+                var snapshot = findCandidates().block(Duration.ofSeconds(60));
+                targets = new ArrayList<CandidateItem>(snapshot == null ? List.of() : snapshot.items());
             }
             if (targets.isEmpty()) {
                 throw new IllegalArgumentException("没有需要补发的人员（可能已补发成功、已退订或未勾选）");
@@ -323,7 +441,7 @@ public class GoodnightResendService {
                     throw new IllegalArgumentException("所选定时发信任务不存在，请重新选择");
                 }
                 var spec = letter.getSpec();
-                var plan = planLetterContent(letter, targetSignups).block(Duration.ofSeconds(30));
+                var plan = planLetterContent(letter, targetSignups).block(Duration.ofSeconds(60));
                 var fallbackTitle = nz(spec.getTitle()).isBlank() ? letterName : spec.getTitle();
                 sourceLabel = "任务：" + fallbackTitle;
                 String taskName = "补发·" + fallbackTitle;
@@ -542,7 +660,8 @@ public class GoodnightResendService {
 
     private Mono<Map<String, PlannedContent>> planLetterContent(GoodnightLetter letter,
                                                                 List<Signup> targets) {
-        var spec = letter.getSpec();
+        final GoodnightLetter hydratedLetter = hydrateSafe(letter);
+        var spec = hydratedLetter == null ? null : hydratedLetter.getSpec();
         if (spec == null) return Mono.just(Map.of());
         var enabledLetters = spec.getLetters() == null ? List.<GoodnightLetter.Letter>of()
             : spec.getLetters().stream().filter(l -> l != null && l.isEnabled()).toList();
@@ -575,7 +694,7 @@ public class GoodnightResendService {
             // 否则子集重新从第 1 封轮询会导致失败者的信件与原批次错位（打乱模式本身按邮箱固定排列，不受影响）。
             Mono<ExchangeDistributionService.Plan> planMono = cfg != null && cfg.isShuffleLetters()
                 ? orderedLetters().flatMap(tasks -> distributionService.buildShuffled(
-                    targets, tasks, letter, spec.getMailSubject()))
+                    targets, tasks, hydratedLetter, spec.getMailSubject()))
                 : allEligibleSignups().flatMap(all -> distributionService.build(all, spec));
             return planMono.map(plan -> {
                 Map<String, PlannedContent> map = new HashMap<>();
@@ -617,6 +736,8 @@ public class GoodnightResendService {
             .sort(Comparator
                 .comparing((GoodnightLetter letter) -> nz(letter.getSpec().getSendAt()))
                 .thenComparing(letter -> letter.getMetadata() == null ? "" : nz(letter.getMetadata().getName())))
+            .publishOn(Schedulers.boundedElastic())
+            .map(this::hydrateSafe)
             .collectList();
     }
 

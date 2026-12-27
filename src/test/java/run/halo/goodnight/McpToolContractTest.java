@@ -41,7 +41,7 @@ class McpToolContractTest {
         var executor = org.mockito.Mockito.mock(GoodnightSendExecutor.class);
         var mail = org.mockito.Mockito.mock(GoodnightMailService.class);
         var receipt = org.mockito.Mockito.mock(SignupReceiptMailService.class);
-        var provider = new GoodnightMcpWriteToolProvider(client, executor, mail, receipt);
+        var provider = new GoodnightMcpWriteToolProvider(client, executor, mail, receipt, org.mockito.Mockito.mock(GoodnightLetterBodyStore.class));
 
         var tools = provider.tools().collectList().block();
         assertNotNull(tools);
@@ -66,7 +66,8 @@ class McpToolContractTest {
         var write = new GoodnightMcpWriteToolProvider(client,
             org.mockito.Mockito.mock(GoodnightSendExecutor.class),
             org.mockito.Mockito.mock(GoodnightMailService.class),
-            org.mockito.Mockito.mock(SignupReceiptMailService.class)).tools().collectList().block();
+            org.mockito.Mockito.mock(SignupReceiptMailService.class),
+            org.mockito.Mockito.mock(GoodnightLetterBodyStore.class)).tools().collectList().block();
 
         var readNames = new HashSet<String>();
         read.forEach(t -> readNames.add(t.name()));

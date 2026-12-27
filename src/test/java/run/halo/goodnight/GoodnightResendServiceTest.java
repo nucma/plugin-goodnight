@@ -22,7 +22,6 @@ class GoodnightResendServiceTest {
     private final ReactiveExtensionClient reactive = mock(ReactiveExtensionClient.class);
     private final ExtensionClient client = mock(ExtensionClient.class);
     private final GoodnightMailService mail = mock(GoodnightMailService.class);
-    private final SmtpMailService smtp = mock(SmtpMailService.class);
     private final UnsubscribeService unsubscribe = mock(UnsubscribeService.class);
     private final ExchangeDistributionService distribution = mock(ExchangeDistributionService.class);
     private final GoodnightSetting setting = mock(GoodnightSetting.class);
@@ -31,8 +30,8 @@ class GoodnightResendServiceTest {
     private GoodnightResendService service() {
         lenient().when(reactive.listAll(eq(GoodnightLetter.class), isNull(), isNull()))
             .thenReturn(Flux.empty());
-        return new GoodnightResendService(reactive, client, mail, smtp, unsubscribe,
-            distribution, setting, sendLock);
+        return new GoodnightResendService(reactive, client, mail, unsubscribe,
+            distribution, setting, sendLock, bodyStore());
     }
 
     private static GoodnightResendService.ResendItem item(int i) {
@@ -210,7 +209,7 @@ class GoodnightResendServiceTest {
         when(reactive.listAll(eq(Signup.class), isNull(), isNull())).thenReturn(Flux.just(s1, s2));
         when(reactive.listAll(eq(SendRecord.class), isNull(), isNull())).thenReturn(Flux.empty());
         when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(Set.of()));
-        when(smtp.isAvailable()).thenReturn(Mono.just(true));
+        when(mail.hasDirectMailChannel()).thenReturn(Mono.just(true));
         when(client.fetch(Signup.class, "s-1")).thenReturn(java.util.Optional.of(s1));
         when(client.fetch(Signup.class, "s-2")).thenReturn(java.util.Optional.of(s2));
         when(mail.sendOneForResend(any(), anyString(), anyString(), anyBoolean()))
@@ -292,7 +291,7 @@ class GoodnightResendServiceTest {
 
     @Test
     void SMTP未就绪时拒绝启动且不残留占用锁() {
-        when(smtp.isAvailable()).thenReturn(Mono.just(false));
+        when(mail.hasDirectMailChannel()).thenReturn(Mono.just(false));
         var req = new GoodnightResendService.ResendRequest("custom", null, "主题", "<p>hi</p>", true, null);
         var service = service();
         var error = assertThrows(IllegalArgumentException.class, () -> service.start(req).block());
@@ -305,7 +304,7 @@ class GoodnightResendServiceTest {
     void 全局发信锁被占用时补发拒绝且释放后可继续() {
         sendLock.tryAcquire();
         try {
-            when(smtp.isAvailable()).thenReturn(Mono.just(false));
+            when(mail.hasDirectMailChannel()).thenReturn(Mono.just(false));
             var req = new GoodnightResendService.ResendRequest("custom", null, "主题", "<p>hi</p>", true, null);
             var service = service();
             var error = assertThrows(IllegalStateException.class, () -> service.start(req).block());
@@ -320,5 +319,10 @@ class GoodnightResendServiceTest {
             () -> service().start(req).block());
         assertTrue(error2.getMessage().contains("独立 SMTP"));
         assertFalse(sendLock.isBusy());
+    }
+
+    private static run.halo.goodnight.GoodnightLetterBodyStore bodyStore() {
+        return new run.halo.goodnight.GoodnightLetterBodyStore(
+            java.nio.file.Path.of(System.getProperty("java.io.tmpdir"), "gn-test-bodies"));
     }
 }
