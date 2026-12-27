@@ -57,13 +57,14 @@ class GoodnightLetterCreateSyncTest {
             .thenAnswer(inv -> Mono.just(inv.getArgument(0, GoodnightLetter.class)));
         var endpoint = new GoodnightAdminEndpoint(
             mock(GoodnightSendExecutor.class),
-            mock(GoodnightResendService.class),
             mock(GoodnightMailService.class),
             mock(GoodnightSettingStore.class),
             mock(SignupReceiptMailService.class),
             extensionClient,
             mock(ExtensionClient.class),
-            mock(GoodnightSignupService.class));
+            mock(GoodnightSignupService.class),
+            mock(GoodnightResendService.class),
+            new GoodnightLetterBodyStore(java.nio.file.Path.of(System.getProperty("java.io.tmpdir"), "gn-test-bodies")));
 
         var request = mock(ServerRequest.class);
         when(request.bodyToMono(GoodnightAdminEndpoint.LetterSaveRequest.class))

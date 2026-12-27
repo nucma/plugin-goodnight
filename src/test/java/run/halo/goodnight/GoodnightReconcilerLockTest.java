@@ -43,7 +43,7 @@ class GoodnightReconcilerLockTest {
         when(executor.sendLetter(any())).thenReturn(
             Mono.error(new IllegalStateException("已有发信或补发任务正在执行中，请勿重复触发")));
 
-        var reconciler = new GoodnightLetterReconciler(client, executor);
+        var reconciler = new GoodnightLetterReconciler(client, executor, new GoodnightLetterBodyStore(java.nio.file.Path.of(System.getProperty("java.io.tmpdir"), "gn-test-bodies")));
         var result = reconciler.reconcile(new run.halo.app.extension.controller.Reconciler.Request("letter-1"));
 
         assertTrue(result.reEnqueue(), "尚未发出任何邮件，应重排队而不是丢弃本次定时");
@@ -62,7 +62,7 @@ class GoodnightReconcilerLockTest {
         var executor = mock(GoodnightSendExecutor.class);
         when(executor.sendLetter(any())).thenReturn(Mono.error(new RuntimeException("模拟中断")));
 
-        var reconciler = new GoodnightLetterReconciler(client, executor);
+        var reconciler = new GoodnightLetterReconciler(client, executor, new GoodnightLetterBodyStore(java.nio.file.Path.of(System.getProperty("java.io.tmpdir"), "gn-test-bodies")));
         var result = reconciler.reconcile(new run.halo.app.extension.controller.Reconciler.Request("letter-1"));
 
         assertFalse(result.reEnqueue(), "异常中断后不得交给框架自动整批重跑");

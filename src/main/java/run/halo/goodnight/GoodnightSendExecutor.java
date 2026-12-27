@@ -34,6 +34,12 @@ public class GoodnightSendExecutor {
     private final ExchangeDistributionService distributionService;
     private final GoodnightSetting setting;
     private final GoodnightSendLock sendLock;
+    private final GoodnightLetterBodyStore bodyStore;
+
+    private GoodnightLetter hydrateSafe(GoodnightLetter letter) {
+        if (letter == null) return null;
+        return java.util.Optional.ofNullable(bodyStore.hydrate(letter)).orElse(letter);
+    }
 
     /** 预览用信件池短缓存：发信始终实时读库，只有后台「预览/刷新方案」复用 30 秒内的结果。 */
     private static final long PREVIEW_POOL_TTL_MS = 30_000;
@@ -80,6 +86,13 @@ public class GoodnightSendExecutor {
      * 每封信按自己的署名与正文替换占位符；其余情况与 sendToAll 一致。</p>
      */
     public Mono<Result> sendLetter(GoodnightLetter letter) {
+        // 正文可能已外置为短引用：先在后台线程还原再进入发信流程，防止把 gnbody: 字面量发出
+        return Mono.fromCallable(() -> hydrateSafe(letter))
+            .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+            .flatMap(this::doSendLetter);
+    }
+
+    private Mono<Result> doSendLetter(GoodnightLetter letter) {
         var spec = letter.getSpec();
         if (spec == null) {
             return Mono.just(new Result(0, 0, 0));
@@ -138,6 +151,12 @@ public class GoodnightSendExecutor {
 
     /** 生成发信方案预览，不发送任何邮件。 */
     public Mono<DistributionPreview> preview(GoodnightLetter letter) {
+        return Mono.fromCallable(() -> hydrateSafe(letter))
+            .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+            .flatMap(this::doPreview);
+    }
+
+    private Mono<DistributionPreview> doPreview(GoodnightLetter letter) {
         var spec = letter.getSpec();
         if (spec == null) {
             return Mono.just(new DistributionPreview(0, "all", List.of(), List.of("任务配置为空")));
@@ -242,6 +261,8 @@ public class GoodnightSendExecutor {
             .sort(Comparator
                 .comparing((GoodnightLetter letter) -> nz(letter.getSpec().getSendAt()))
                 .thenComparing(letter -> letter.getMetadata() == null ? "" : nz(letter.getMetadata().getName())))
+            .publishOn(reactor.core.scheduler.Schedulers.boundedElastic())
+            .map(this::hydrateSafe)
             .collectList()
             .doOnNext(list -> {
                 if (allowCache) {
@@ -265,7 +286,7 @@ public class GoodnightSendExecutor {
             });
     }
 
-    /** 按邮箱去重后的报名者索引（保持列表顺序），防止同一轮重复报名 CRD 写出重复记录。 */
+    /** 按邮箱去重后的报名者索引（保持列表顺序），防止重复报名 CRD 写出重复记录。 */
     private static Map<String, Signup> indexByEmail(List<Signup> signups) {
         Map<String, Signup> map = new LinkedHashMap<>();
         for (var s : signups) {
@@ -276,7 +297,7 @@ public class GoodnightSendExecutor {
         return map;
     }
 
-    /** 统一发信：同一正文给所有人，按邮箱去重，逐封替换占位符，每封出结果立即落库。 */
+    /** 统一发信：按邮箱去重，逐封出结果立即落库（在下一封间隔之前）。 */
     private Mono<Result> send(List<Signup> signups, String subject, String body,
                               boolean rawHtml, boolean dedicated, String taskName, String letterTitle) {
         if (signups.isEmpty()) {
@@ -285,14 +306,14 @@ public class GoodnightSendExecutor {
         var emailToSignup = indexByEmail(signups);
         Set<String> persisted = ConcurrentHashMap.newKeySet();
         var bodyText = body == null ? "" : body;
-        var title = subject == null || subject.isBlank() ? "今晚，也祝你晚安 · 全国高校自媒体联盟" : subject;
+        var title = subject == null || subject.isBlank() ? GoodnightMailService.DEFAULT_SUBJECT : subject;
         var sendMono = mailService.sendBatch(signups, title, bodyText, rawHtml, dedicated, (email, ok) -> {
             if (persisted.add(email)) {
                 persistOne(emailToSignup.get(email), ok, taskName, title, letterTitle);
             }
         });
         return sendMono.flatMap(sendResult -> Mono.fromCallable(() -> {
-            // 兜底补齐未触发回调的邮箱（例如整批超时走 onErrorReturn 的场景），已落库的绝不重写。
+            // 兜底补齐未触发回调的邮箱（例如整批超时走 onErrorReturn），已落库的绝不重写
             for (var entry : sendResult.outcomes().entrySet()) {
                 var email = normalize(entry.getKey());
                 if (persisted.add(email)) {
@@ -304,15 +325,14 @@ public class GoodnightSendExecutor {
         }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()));
     }
 
-    /** 按分发计划发信：每封可能主题/正文/署名不同，串行逐封发送并统一保持 3–5 秒间隔。 */
+    /** 按分发计划发信：每封可能主题/正文不同，非阻塞串行逐封发送并统一保持 3–5 秒间隔、逐封即时落库。 */
     private Mono<Result> sendWithPlan(List<Signup> signups, ExchangeDistributionService.Plan plan,
                                       boolean rawHtml, boolean dedicated, String taskName) {
         if (signups.isEmpty()) {
             return Mono.just(new Result(0, 0, 0));
         }
         var emailToSignup = indexByEmail(signups);
-        var byEmail = plan.byEmail();
-        var entries = new ArrayList<>(byEmail.entrySet());
+        var entries = new ArrayList<>(plan.byEmail().entrySet());
         int size = entries.size();
         return Flux.fromIterable(entries)
             .index()
@@ -324,9 +344,9 @@ public class GoodnightSendExecutor {
                 if (target == null) return Mono.empty();
                 var snapshot = entry.getValue();
                 var subject = snapshot.subject().isBlank()
-                    ? "今晚，也祝你晚安 · 全国高校自媒体联盟" : snapshot.subject();
-                var body = snapshot.body();
-                var itemMono = mailService.sendBatch(List.of(target), subject, body, rawHtml, dedicated, null)
+                    ? GoodnightMailService.DEFAULT_SUBJECT : snapshot.subject();
+                var itemMono = mailService.sendBatch(List.of(target), subject, snapshot.body(),
+                        rawHtml, dedicated, null)
                     .map(r -> Boolean.TRUE.equals(r.outcomes().getOrDefault(email, r.sent() > 0)))
                     .onErrorReturn(false)
                     .flatMap(ok -> Mono.fromCallable(() -> {
@@ -346,7 +366,7 @@ public class GoodnightSendExecutor {
             });
     }
 
-    /** 单人即时落库：更新该报名者状态并写一条 SendRecord（带版本冲突重试，失败仅告警不影响后续发送）。 */
+    /** 单人即时落库：更新该报名者状态并写一条 SendRecord（带重试，失败仅告警不影响后续发送）。 */
     private void persistOne(Signup snapshot, boolean ok, String taskName, String subject, String letterTitle) {
         if (snapshot == null || snapshot.getMetadata() == null) return;
         var name = snapshot.getMetadata().getName();
@@ -364,7 +384,7 @@ public class GoodnightSendExecutor {
                     spec.setFailReason(null);
                 } else {
                     spec.setStatus("FAILED");
-                    spec.setFailReason("邮件投递失败，请检查发信邮箱配置、容量或 SMTP 限制");
+                    spec.setFailReason("邮件投递失败，请检查发信配置、邮箱容量或稍后使用失败补发");
                 }
                 client.update(fresh);
 
