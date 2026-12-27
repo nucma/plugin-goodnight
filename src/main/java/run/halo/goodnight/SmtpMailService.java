@@ -50,25 +50,41 @@ public class SmtpMailService {
      * @param school   报名学校全称，用于匹配发信账号；可为空
      * @return true=已通过 SMTP 发出；false=未配置 SMTP，调用方应回退通知中心
      */
+    /** 投递结果：success=false 时 error 带回具体失败原因（如邮箱容量满、授权码失效等）。 */
+    public record DeliveryResult(boolean success, String error) {}
+
     public Mono<Boolean> sendOne(String to, String subject, String htmlBody, String school) {
+        return sendDetailed(to, subject, htmlBody, school).map(DeliveryResult::success);
+    }
+
+    /** 与 sendOne 相同投递逻辑，但保留失败原因供补发状态与后台展示使用。 */
+    public Mono<DeliveryResult> sendDetailed(String to, String subject, String htmlBody, String school) {
         return setting.get().flatMap(cfg -> {
             var accounts = usableAccounts(cfg.getMailAccounts());
             if (!cfg.isSmtpEnabled() || accounts.isEmpty()) {
-                return Mono.just(false);
+                return Mono.just(new DeliveryResult(false, "独立 SMTP 未启用或未配置可用发信账号"));
             }
             var account = pickAccount(cfg, accounts, school);
             return Mono.fromCallable(() -> {
                 doSend(account, to, subject, htmlBody);
-                return true;
+                return new DeliveryResult(true, "");
             })
                 .subscribeOn(Schedulers.boundedElastic())
                 .timeout(SEND_TIMEOUT)
                 .onErrorResume(error -> {
                     log.warn("独立 SMTP 发信失败（账号 {} → {}）: {}",
                         account.getLabel(), to, error.toString());
-                    return Mono.just(false);
+                    return Mono.just(new DeliveryResult(false, describeError(error)));
                 });
         });
+    }
+
+    private static String describeError(Throwable error) {
+        if (error == null) return "";
+        String msg = error.getMessage();
+        if (msg == null || msg.isBlank()) msg = error.toString();
+        msg = msg.replace('\r', ' ').replace('\n', ' ').trim();
+        return msg.length() > 240 ? msg.substring(0, 240) : msg;
     }
 
     /** 过滤出配置完整且启用的账号。 */

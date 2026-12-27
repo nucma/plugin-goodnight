@@ -220,7 +220,10 @@ public class GoodnightConsoleEndpoint implements CustomEndpoint {
             .defaultIfEmpty(new SendRequest(null, null))
             .flatMap(body -> sendExecutor.sendToAll(body.subject(), body.body())
                 .flatMap(r -> ok(new SendResultView(r.sent(), r.failed(), r.total())))))
-            .onErrorResume(UnauthorizedException.class, e -> unauthorized(e.getMessage()));
+            .onErrorResume(UnauthorizedException.class, e -> unauthorized(e.getMessage()))
+            .onErrorResume(IllegalStateException.class, e -> ServerResponse.status(409)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage() == null ? "已有发信任务执行中" : e.getMessage())));
     }
 
     /** 读取定时发信设置（与后台共用同一条 GoodnightSchedule）。 */

@@ -154,6 +154,40 @@ class GoodnightMailServiceTest {
             eq("某大学"));
     }
     @Test
+    void 独立SMTP已配置但投递失败时不回落重发() {
+        var smtp = mock(SmtpMailService.class);
+        when(smtp.isAvailable()).thenReturn(Mono.just(true));
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(false));
+        var notificationCenter = mock(NotificationCenter.class);
+        var reasonEmitter = mock(NotificationReasonEmitter.class);
+        var haloMail = mock(HaloMailService.class);
+        var unsubscribe = mock(UnsubscribeService.class);
+        when(unsubscribe.unsubscribeUrl(anyString(), any())).thenReturn(Mono.just(""));
+        var setting = mock(GoodnightSetting.class);
+        when(setting.get()).thenReturn(Mono.just(GoodnightSetting.defaults()));
+        var service = new GoodnightMailService(
+            notificationCenter, reasonEmitter, smtp, haloMail, unsubscribe, setting);
+
+        var signup = new Signup();
+        var spec = new Signup.SignupSpec();
+        spec.setEmail("full@qq.com");
+        signup.setSpec(spec);
+
+        var outcomes = new java.util.ArrayList<String>();
+        var result = service.sendBatch(List.of(signup), "主题", "<p>正文</p>", false, false,
+            (email, ok) -> outcomes.add(email + "=" + ok)).block();
+
+        assertNotNull(result);
+        assertEquals(0, result.sent());
+        assertEquals(1, result.failed());
+        assertEquals(List.of("full@qq.com=false"), outcomes, "逐封回调必须拿到真实失败结果");
+        verify(smtp, times(1)).sendOne(eq("full@qq.com"), anyString(), anyString(), any());
+        verifyNoInteractions(notificationCenter);
+        verifyNoInteractions(reasonEmitter);
+        verifyNoInteractions(haloMail);
+    }
+
+    @Test
     void 标题净化后为空时回退默认主题且正文标题原样保留() {
         var smtp = mock(SmtpMailService.class);
         when(smtp.sendOne(anyString(), anyString(), anyString(), any()))

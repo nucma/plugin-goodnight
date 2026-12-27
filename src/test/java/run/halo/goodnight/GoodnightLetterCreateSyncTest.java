@@ -57,6 +57,7 @@ class GoodnightLetterCreateSyncTest {
             .thenAnswer(inv -> Mono.just(inv.getArgument(0, GoodnightLetter.class)));
         var endpoint = new GoodnightAdminEndpoint(
             mock(GoodnightSendExecutor.class),
+            mock(GoodnightResendService.class),
             mock(GoodnightMailService.class),
             mock(GoodnightSettingStore.class),
             mock(SignupReceiptMailService.class),

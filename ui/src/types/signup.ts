@@ -187,3 +187,51 @@ export interface SendStats {
   byUser: { user: string; count: number }[];
   bySchool: { school: string; signups: number; sent: number }[];
 }
+
+/** 待补发的失败人员（按邮箱去重） */
+export interface FailurePerson {
+  email: string;
+  nickname: string;
+  school: string;
+  failReason: string;
+  lastFailedAt: string;
+  lastSubject: string;
+  resendSubject: string;
+}
+
+export interface FailureListView {
+  total: number;
+  unsubscribedExcluded: number;
+  items: FailurePerson[];
+}
+
+export interface ResendAttemptView {
+  email: string;
+  success: boolean;
+  error: string;
+  at: string;
+}
+
+export interface ResendProgress {
+  running: boolean;
+  state: string;
+  sourceLabel: string;
+  total: number;
+  done: number;
+  sent: number;
+  failed: number;
+  currentEmail: string;
+  message: string;
+  startedAt: string;
+  finishedAt: string;
+  recent: ResendAttemptView[];
+}
+
+export interface ResendRequest {
+  sourceType: "letter" | "schedule" | "custom";
+  letterName?: string | null;
+  subject?: string | null;
+  body?: string | null;
+  html?: boolean;
+  emails?: string[] | null;
+}

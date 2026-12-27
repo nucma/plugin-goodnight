@@ -5,6 +5,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.BiConsumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
@@ -115,16 +116,57 @@ public class GoodnightMailService {
 
     record BatchPlan(int batches, int perBatch, long gapMs) {}
 
+    /**
+     * 补发专用单封发送：只走独立 SMTP，不回落 Halo 通知中心或 Halo 系统邮箱，
+     * 避免通知中心异步入队后被误标为投递成功。返回具体投递结果与失败原因，不等待间隔。
+     */
+    public Mono<SmtpMailService.DeliveryResult> sendOneForResend(Signup signup, String subject,
+                                                                 String body, boolean rawHtml) {
+        if (signup == null || signup.getSpec() == null || !isEmail(signup.getSpec().getEmail())) {
+            return Mono.just(new SmtpMailService.DeliveryResult(false, "收件邮箱格式无效"));
+        }
+        var email = signup.getSpec().getEmail().trim().toLowerCase(java.util.Locale.ROOT);
+        var title = subject == null || subject.isBlank() ? DEFAULT_SUBJECT : subject;
+        var mailSubject = MailSubject.sanitizeOrDefault(title);
+        var bodyText = body == null ? "" : body;
+        return setting.get()
+            .flatMap(cfg -> unsubscribeService.unsubscribeUrl(email, cfg.getSiteBaseUrl())
+                .map(url -> new String[]{url, nz(cfg.getUnsubscribeMailText()), nz(cfg.getUnsubscribeHint())}))
+            .defaultIfEmpty(new String[]{"", "", ""})
+            .flatMap(pair -> {
+                var personalized = personalize(bodyText, signup.getSpec(), pair[0], pair[1], pair[2]);
+                var html = rawHtml ? personalized : wrapHtml(title, personalized);
+                return smtpMailService.sendDetailed(email, mailSubject, html, signup.getSpec().getSchool());
+            })
+            .timeout(Duration.ofSeconds(45))
+            .onErrorResume(error -> Mono.just(new SmtpMailService.DeliveryResult(
+                false, error.getMessage() == null ? error.toString() : error.getMessage())));
+    }
+
     /** dedicated=true 时只用独立 SMTP；失败即失败，不回落 Halo 通知中心。 */
     public Mono<SendResult> sendBatch(List<Signup> signups, String subject, String body,
                                       boolean rawHtml, boolean dedicated) {
+        return sendBatch(signups, subject, body, rawHtml, dedicated, null);
+    }
+
+    /**
+     * 批量发信（统一 3–5s 随机间隔，无批次长休息），支持逐封即时回调落库。
+     *
+     * <p>防双通道重复与误标规则：独立 SMTP 已配置可用但本次投递失败时，一律如实记失败（供补发），
+     * 不再回落 Halo 系统邮箱或通知中心重发；只有未启用/未配置独立 SMTP 时才保留原回退通道。</p>
+     *
+     * @param onOutcome 每封投递出结果后立即回调（邮箱小写、是否成功），发生在下一次发送的间隔等待之前
+     */
+    public Mono<SendResult> sendBatch(List<Signup> signups, String subject, String body,
+                                      boolean rawHtml, boolean dedicated,
+                                      BiConsumer<String, Boolean> onOutcome) {
         // 按邮箱去重，并记住该邮箱对应的报名信息（学校用于匹配发信账号，称呼用于抬头）
         Map<String, Signup.SignupSpec> emailToSpec = new LinkedHashMap<>();
         for (var s : signups) {
             if (s.getSpec() == null || !isEmail(s.getSpec().getEmail())) {
                 continue;
             }
-            var email = s.getSpec().getEmail().trim().toLowerCase();
+            var email = s.getSpec().getEmail().trim().toLowerCase(java.util.Locale.ROOT);
             emailToSpec.putIfAbsent(email, s.getSpec());
         }
         if (emailToSpec.isEmpty()) {
@@ -138,86 +180,95 @@ public class GoodnightMailService {
         var mailSubject = MailSubject.sanitizeOrDefault(title);
 
         var total = emailToSpec.size();
-        var plan = batchPlan(total);
-        return Flux.fromIterable(emailToSpec.entrySet())
-            .index()
-            .concatMap(item -> {
-                var index = item.getT1();
-                var entry = item.getT2();
-                var email = entry.getKey();
-                var spec = entry.getValue();
-                var school = spec == null ? null : spec.getSchool();
-                // 每个收件人单独替换占位符：退订链接按该邮箱生成签名令牌
-                return setting.get()
-                    .flatMap(cfg -> unsubscribeService.unsubscribeUrl(email, cfg.getSiteBaseUrl())
-                        .map(url -> new String[]{url, nz(cfg.getUnsubscribeMailText()), nz(cfg.getUnsubscribeHint())}))
-                    .defaultIfEmpty(new String[]{"", "", ""})
-                    .flatMap(pair -> {
-                        var personalized = personalize(bodyText, spec, pair[0], pair[1], pair.length > 2 ? pair[2] : "");
-                        var html = rawHtml ? personalized : wrapHtml(title, personalized);
-                        return smtpMailService.sendOne(email, mailSubject, html, school)
-                            .flatMap(sentBySmtp -> {
-                                if (Boolean.TRUE.equals(sentBySmtp)) {
-                                    return Mono.just(true);
-                                }
-                                // 独立 SMTP 没配/失败时，改用 Halo「系统 → 邮件」里的 SMTP 由插件原样发 HTML。
-                                // 它不经过通知中心模板、正文与样式不被改写，因此 dedicated（上传正文）任务也可用；
-                                // 这样群发与验证码共用同一条已验证可靠的投递通道，后台不必单独配 SMTP 账号。
-                                return haloMailService.send(email, mailSubject, html)
-                                    .flatMap(sentByHalo -> {
-                                        if (Boolean.TRUE.equals(sentByHalo)) {
-                                            return Mono.just(true);
-                                        }
-                                        // 两条原样通道都不可用时：dedicated 任务按失败计，避免正文被通知中心换掉；
-                                        // 其余任务最后回退通知中心模板（按 mailSubject / mailBody 渲染）。
-                                        if (dedicated) {
-                                            return Mono.just(false);
-                                        }
-                                        return emitOne(email, mailSubject, personalized, rawHtml)
-                                            .thenReturn(true)
-                                            .onErrorResume(error -> {
-                                                log.warn("晚安邮件派发失败（{}）: {}", email, error.toString());
+        Mono<Boolean> availableMono = smtpMailService.isAvailable();
+        if (availableMono == null) availableMono = Mono.just(false);
+
+        return availableMono.defaultIfEmpty(false).flatMap(smtpAvailable ->
+            Flux.fromIterable(emailToSpec.entrySet())
+                .index()
+                .concatMap(item -> {
+                    var index = item.getT1();
+                    var entry = item.getT2();
+                    var email = entry.getKey();
+                    var spec = entry.getValue();
+                    var school = spec == null ? null : spec.getSchool();
+                    // 每个收件人单独替换占位符：退订链接按该邮箱生成签名令牌
+                    return setting.get()
+                        .flatMap(cfg -> unsubscribeService.unsubscribeUrl(email, cfg.getSiteBaseUrl())
+                            .map(url -> new String[]{url, nz(cfg.getUnsubscribeMailText()), nz(cfg.getUnsubscribeHint())}))
+                        .defaultIfEmpty(new String[]{"", "", ""})
+                        .flatMap(pair -> {
+                            var personalized = personalize(bodyText, spec, pair[0], pair[1], pair.length > 2 ? pair[2] : "");
+                            var html = rawHtml ? personalized : wrapHtml(title, personalized);
+                            return smtpMailService.sendOne(email, mailSubject, html, school)
+                                .flatMap(sentBySmtp -> {
+                                    if (Boolean.TRUE.equals(sentBySmtp)) {
+                                        return Mono.just(true);
+                                    }
+                                    // 已配置独立 SMTP 却投递失败：如实记失败，绝不回落重发导致双份邮件或误标成功
+                                    if (Boolean.TRUE.equals(smtpAvailable)) {
+                                        return Mono.just(false);
+                                    }
+                                    // 未启用独立 SMTP：改用 Halo「系统 → 邮件」配置由插件原样发 HTML，
+                                    // 不可用时最后回退通知中心模板（按 mailSubject / mailBody 渲染）。
+                                    return haloMailService.send(email, mailSubject, html)
+                                        .flatMap(sentByHalo -> {
+                                            if (Boolean.TRUE.equals(sentByHalo)) {
+                                                return Mono.just(true);
+                                            }
+                                            // 上传正文任务禁止回落通知中心，避免正文/样式被模板改写
+                                            if (dedicated) {
                                                 return Mono.just(false);
-                                            });
-                                    });
-                            })
-                            .onErrorResume(error -> {
-                                log.warn("晚安邮件派发失败（{}）: {}", email, error.toString());
-                                return Mono.just(false);
-                            })
-                            // 带上邮箱，供上层逐人回写状态；false 表示该邮箱投递失败。
-                            .map(ok -> Map.entry(email, Boolean.TRUE.equals(ok)));
-                    })
-                    .flatMap(outcome -> {
-                        if (index >= total - 1) return Mono.just(outcome);
-                        var batchEnd = (index + 1) % plan.perBatch() == 0;
-                        long gap;
-                        if (batchEnd) {
-                            var base = plan.gapMs();
-                            var jitter = ThreadLocalRandom.current().nextLong(-BATCH_GAP_JITTER_MS, BATCH_GAP_JITTER_MS + 1);
-                            gap = Math.max(0, base + jitter);
+                                            }
+                                            return emitOne(email, mailSubject, personalized, rawHtml)
+                                                .thenReturn(true)
+                                                .onErrorResume(error -> {
+                                                    log.warn("晚安邮件派发失败（{}）: {}", email, error.toString());
+                                                    return Mono.just(false);
+                                                });
+                                        });
+                                })
+                                .onErrorResume(error -> {
+                                    log.warn("晚安邮件派发失败（{}）: {}", email, error.toString());
+                                    return Mono.just(false);
+                                })
+                                // 带上邮箱，供上层逐人回写状态；false 表示该邮箱投递失败。
+                                .map(ok -> Map.entry(email, Boolean.TRUE.equals(ok)));
+                        })
+                        // 每封出结果立即回调落库（在下一封的间隔等待之前），中途也能实时看到进度
+                        .doOnNext(outcome -> {
+                            if (onOutcome != null) {
+                                try {
+                                    onOutcome.accept(outcome.getKey(), Boolean.TRUE.equals(outcome.getValue()));
+                                } catch (RuntimeException e) {
+                                    log.warn("逐封状态回写回调异常（{}）: {}", outcome.getKey(), e.toString());
+                                }
+                            }
+                        })
+                        .flatMap(outcome -> {
+                            if (index >= total - 1) return Mono.just(outcome);
+                            // 全部邮件统一随机 3–5 秒间隔，不再插入长达 10 分钟的批间休息
+                            long gap = ThreadLocalRandom.current()
+                                .nextLong(SEND_GAP_MIN_MS, SEND_GAP_MAX_MS + 1);
+                            return Mono.delay(Duration.ofMillis(gap)).thenReturn(outcome);
+                        });
+                })
+                .collectMap(Map.Entry::getKey, Map.Entry::getValue)
+                .map(outcomes -> {
+                    int sent = 0;
+                    int failed = 0;
+                    for (var ok : outcomes.values()) {
+                        if (Boolean.TRUE.equals(ok)) {
+                            sent++;
                         } else {
-                            gap = ThreadLocalRandom.current().nextLong(SEND_GAP_MIN_MS, SEND_GAP_MAX_MS + 1);
+                            failed++;
                         }
-                        return Mono.delay(Duration.ofMillis(gap)).thenReturn(outcome);
-                    });
-            })
-            .collectMap(Map.Entry::getKey, Map.Entry::getValue)
-            .map(outcomes -> {
-                int sent = 0;
-                int failed = 0;
-                for (var ok : outcomes.values()) {
-                    if (Boolean.TRUE.equals(ok)) {
-                        sent++;
-                    } else {
-                        failed++;
                     }
-                }
-                return new SendResult(sent, failed, outcomes);
-            })
+                    return new SendResult(sent, failed, outcomes);
+                }))
             .subscribeOn(Schedulers.boundedElastic())
-            .timeout(Duration.ofHours(2))
-            // 整批异常：各邮箱都按失败回写，执行器可据此保留 FAILED 状态供补发。
+            .timeout(Duration.ofHours(6))
+            // 整批异常：各邮箱都按失败返回（执行器会对尚未回调过的邮箱补写一次 FAILED，不会重复写已落库记录）。
             .onErrorReturn(new SendResult(0, emailToSpec.size(),
                 emailToSpec.keySet().stream()
                     .collect(java.util.stream.Collectors.toMap(email -> email, email -> false))));
