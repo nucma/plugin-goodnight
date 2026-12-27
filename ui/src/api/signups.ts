@@ -10,6 +10,9 @@ import type {
   WaitlistView,
   SendStats,
   LetterPreview,
+  FailureListView,
+  ResendProgress,
+  ResendRequest,
 } from "@/types/signup";
 
 const SIGNUPS_URL = "/apis/goodnight.plugin.halo.run/v1alpha1/signups";
@@ -350,6 +353,41 @@ export async function exportFailuresCsv(): Promise<void> {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
+}
+
+/** 查询当前待补发的发信失败人员（去重、排除退订与后续已成功投递者） */
+export async function listFailureCandidates(
+  sourceType: "letter" | "schedule" | "custom" = "letter",
+  letterName?: string
+): Promise<FailureListView> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/failures`, {
+    params: { sourceType, letterName: letterName || undefined },
+  });
+  return data as FailureListView;
+}
+
+/** 启动异步补发（后台立即返回进度，每封随机间隔 3～5 秒） */
+export async function startFailureResend(input: ResendRequest): Promise<ResendProgress> {
+  const { data } = await axiosInstance.post(`${ADMIN_URL}/failures/resend`, input, {
+    headers: { "Content-Type": "application/json" },
+  });
+  return data as ResendProgress;
+}
+
+/** 查询补发进度 */
+export async function getFailureResendProgress(): Promise<ResendProgress> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/failures/resend`);
+  return data as ResendProgress;
+}
+
+/** 取消正在进行的补发 */
+export async function cancelFailureResend(): Promise<ResendProgress> {
+  const { data } = await axiosInstance.post(
+    `${ADMIN_URL}/failures/cancel`,
+    {},
+    { headers: { "Content-Type": "application/json" } }
+  );
+  return data as ResendProgress;
 }
 
 export async function updateSchedule(spec: ScheduleSpec, version?: number): Promise<void> {

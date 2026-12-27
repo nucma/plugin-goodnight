@@ -104,13 +104,13 @@ class UnsubscribeAndDistributionTest {
         var client = mock(run.halo.app.extension.ExtensionClient.class);
         when(client.fetch(Signup.class, "s1")).thenReturn(java.util.Optional.of(ok));
         var mail = mock(GoodnightMailService.class);
-        when(mail.sendBatch(anyList(), any(), any(), anyBoolean(), anyBoolean())).thenReturn(Mono.just(
+        when(mail.sendBatch(anyList(), any(), any(), anyBoolean(), anyBoolean(), any())).thenReturn(Mono.just(
             new GoodnightMailService.SendResult(1, 0, Map.of("keep@qq.com", true))));
         var unsubscribe = mock(UnsubscribeService.class);
         when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(Set.of("gone@qq.com")));
 
         var executor = new GoodnightSendExecutor(reactive, client, mail, unsubscribe,
-            mock(ExchangeDistributionService.class), mock(GoodnightSetting.class));
+            mock(ExchangeDistributionService.class), mock(GoodnightSetting.class), new GoodnightSendLock());
         var result = executor.sendToAll("主题", "正文").block();
 
         assertNotNull(result);
@@ -118,7 +118,7 @@ class UnsubscribeAndDistributionTest {
         assertEquals(1, result.sent());
         verify(mail).sendBatch(argThat(list -> list.size() == 1
             && "keep@qq.com".equals(list.get(0).getSpec().getEmail())), any(), any(),
-            anyBoolean(), anyBoolean());
+            anyBoolean(), anyBoolean(), any());
     }
 
     @Test
