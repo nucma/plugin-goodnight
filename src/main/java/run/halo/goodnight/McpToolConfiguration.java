@@ -29,7 +29,8 @@ public class McpToolConfiguration {
         ReactiveExtensionClient client,
         GoodnightSendExecutor sendExecutor,
         GoodnightMailService mailService,
-        SignupReceiptMailService receiptMailService) {
-        return new GoodnightMcpWriteToolProvider(client, sendExecutor, mailService, receiptMailService);
+        SignupReceiptMailService receiptMailService,
+        GoodnightLetterBodyStore bodyStore) {
+        return new GoodnightMcpWriteToolProvider(client, sendExecutor, mailService, receiptMailService, bodyStore);
     }
 }

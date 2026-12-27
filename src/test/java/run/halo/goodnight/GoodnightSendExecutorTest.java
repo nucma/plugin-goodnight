@@ -7,6 +7,7 @@ import static org.mockito.Mockito.*;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.BiConsumer;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Flux;
@@ -15,7 +16,7 @@ import run.halo.app.extension.ExtensionClient;
 import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
 
-/** 发信状态按成败逐封回写单测（失败者不再被误标已发信，且回调+兜底不重复落库）。 */
+/** 发信状态逐封即时回写、按邮箱去重与全局互斥锁单测。 */
 class GoodnightSendExecutorTest {
 
     private static Signup signup(String name, String email) {
@@ -48,7 +49,7 @@ class GoodnightSendExecutorTest {
         var bad = signup("bad-1", "bb@qq.com");
         var reactive = mock(ReactiveExtensionClient.class);
         when(reactive.listAll(eq(Signup.class), isNull(), isNull()))
-            .thenReturn(Flux.just(ok, bad, signup("dup-ok", "aa@qq.com"))); // 重复报名 CRD 不应多写记录
+            .thenReturn(Flux.just(ok, bad, signup("dup-ok", "aa@qq.com"))); // 重复报名 CRD 不多写记录
         var client = mock(ExtensionClient.class);
         when(client.fetch(Signup.class, "ok-1")).thenReturn(Optional.of(ok));
         when(client.fetch(Signup.class, "bad-1")).thenReturn(Optional.of(bad));
@@ -56,9 +57,9 @@ class GoodnightSendExecutorTest {
         stubBatchWithCallback(mail, Map.of("aa@qq.com", true, "bb@qq.com", false));
 
         var unsubscribe = mock(UnsubscribeService.class);
-        when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(java.util.Set.of()));
+        when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(Set.of()));
         var executor = new GoodnightSendExecutor(reactive, client, mail, unsubscribe,
-            mock(ExchangeDistributionService.class), mock(GoodnightSetting.class), new GoodnightSendLock());
+            mock(ExchangeDistributionService.class), mock(GoodnightSetting.class), new GoodnightSendLock(), bodyStore());
         var result = executor.sendToAll(null, null).block();
 
         assertNotNull(result);
@@ -84,13 +85,12 @@ class GoodnightSendExecutorTest {
         var client = mock(ExtensionClient.class);
         when(client.fetch(Signup.class, "x-1")).thenReturn(Optional.of(one));
         var mail = mock(GoodnightMailService.class);
-        // 模拟 onErrorReturn：整批失败，outcomes 全 false
         stubBatchWithCallback(mail, Map.of("x@qq.com", false));
 
         var unsubscribe = mock(UnsubscribeService.class);
-        when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(java.util.Set.of()));
+        when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(Set.of()));
         var executor = new GoodnightSendExecutor(reactive, client, mail, unsubscribe,
-            mock(ExchangeDistributionService.class), mock(GoodnightSetting.class), new GoodnightSendLock());
+            mock(ExchangeDistributionService.class), mock(GoodnightSetting.class), new GoodnightSendLock(), bodyStore());
         executor.sendToAll(null, null).block();
 
         assertEquals("FAILED", one.getSpec().getStatus(), "整批失败也不能标 SENT");
@@ -109,10 +109,10 @@ class GoodnightSendExecutorTest {
         stubBatchWithCallback(mail, Map.of("x@qq.com", true));
 
         var unsubscribe = mock(UnsubscribeService.class);
-        when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(java.util.Set.of()));
+        when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(Set.of()));
         var lock = new GoodnightSendLock();
         var executor = new GoodnightSendExecutor(reactive, client, mail, unsubscribe,
-            mock(ExchangeDistributionService.class), mock(GoodnightSetting.class), lock);
+            mock(ExchangeDistributionService.class), mock(GoodnightSetting.class), lock, bodyStore());
 
         assertTrue(lock.tryAcquire(), "模拟已有批次持锁");
         try {
@@ -141,10 +141,11 @@ class GoodnightSendExecutorTest {
         when(reactive.listAll(eq(Signup.class), isNull(), isNull()))
             .thenReturn(Flux.just(signup("s1", "a@qq.com")));
         var unsubscribe = mock(UnsubscribeService.class);
-        when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(java.util.Set.of()));
+        when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(Set.of()));
+        var setting = shuffleSetting();
         var executor = new GoodnightSendExecutor(reactive, mock(ExtensionClient.class),
-            mock(GoodnightMailService.class), unsubscribe, new ExchangeDistributionService(),
-            shuffleSetting(), new GoodnightSendLock());
+            mock(GoodnightMailService.class), unsubscribe, new ExchangeDistributionService(), setting,
+            new GoodnightSendLock(), bodyStore());
 
         assertNotNull(executor.preview(current).block());
         verify(reactive, times(1)).listAll(eq(GoodnightLetter.class), isNull(), isNull());
@@ -168,17 +169,16 @@ class GoodnightSendExecutorTest {
         var client = mock(ExtensionClient.class);
         when(client.fetch(Signup.class, "s1")).thenReturn(Optional.of(s1));
         var mail = mock(GoodnightMailService.class);
-        stubBatchWithCallback(mail, Map.of("a@qq.com", true));
+        when(mail.sendBatch(anyList(), any(), any(), anyBoolean(), anyBoolean(), any())).thenReturn(Mono.just(
+            new GoodnightMailService.SendResult(1, 0, Map.of("a@qq.com", true))));
         var unsubscribe = mock(UnsubscribeService.class);
-        when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(java.util.Set.of()));
+        when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(Set.of()));
         var executor = new GoodnightSendExecutor(reactive, client, mail, unsubscribe,
-            new ExchangeDistributionService(), shuffleSetting(), new GoodnightSendLock());
+            new ExchangeDistributionService(), shuffleSetting(), new GoodnightSendLock(), bodyStore());
 
-        // 先走预览把池子放进 30 秒缓存
         assertNotNull(executor.preview(current).block());
         verify(reactive, times(1)).listAll(eq(GoodnightLetter.class), isNull(), isNull());
 
-        // 实际发送必须实时读库，不能复用预览缓存
         var result = executor.sendLetter(current).block();
         assertNotNull(result);
         assertEquals(1, result.sent());
@@ -223,5 +223,10 @@ class GoodnightSendExecutorTest {
             enabledLetter("第一封", firstBody),
             enabledLetter("第二封", "<p>乙</p>")));
         return letter;
+    }
+
+    private static run.halo.goodnight.GoodnightLetterBodyStore bodyStore() {
+        return new run.halo.goodnight.GoodnightLetterBodyStore(
+            java.nio.file.Path.of(System.getProperty("java.io.tmpdir"), "gn-test-bodies"));
     }
 }

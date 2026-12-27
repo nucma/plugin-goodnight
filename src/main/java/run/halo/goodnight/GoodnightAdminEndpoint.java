@@ -44,7 +44,6 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             .withZone(ZoneId.of("Asia/Shanghai"));
 
     private final GoodnightSendExecutor executor;
-    private final GoodnightResendService resendService;
     private final GoodnightMailService mailService;
     private final GoodnightSettingStore settingStore;
     private final SignupReceiptMailService receiptMailService;
@@ -177,11 +176,26 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
 
     /** 由 GoodnightSignupService 提供全量报名（注入在下方构造）。 */
     private final GoodnightSignupService signupService;
+    private final GoodnightResendService resendService;
+    private final GoodnightLetterBodyStore bodyStore;
+
+    private GoodnightLetter hydrateSafe(GoodnightLetter letter) {
+        if (letter == null) return null;
+        return java.util.Optional.ofNullable(bodyStore.hydrate(letter)).orElse(letter);
+    }
+
+    private Mono<GoodnightLetter> offloadAsync(GoodnightLetter letter) {
+        return Mono.fromCallable(() -> {
+            bodyStore.offload(letter);
+            return letter;
+        }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
+    }
 
     /** 列出全部定时晚安信任务，按创建时间返回，供后台设置页渲染列表。 */
     private Mono<ServerResponse> listLetters(ServerRequest request) {
         return extensionClient.listAll(GoodnightLetter.class, null, null)
-            .map(this::toLetterView)
+            .publishOn(reactor.core.scheduler.Schedulers.boundedElastic())
+            .map(l -> toLetterView(hydrateSafe(l)))
             .collectList()
             .flatMap(list -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(list));
@@ -264,7 +278,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     .fetch(GoodnightLetter.class, finalName)
                     .flatMap(existing -> {
                         existing.setSpec(spec);
-                        return extensionClient.update(existing);
+                        return offloadAsync(existing).flatMap(extensionClient::update);
                     })
                     .switchIfEmpty(Mono.defer(() -> {
                         var letter = new GoodnightLetter();
@@ -273,13 +287,15 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                         letter.setMetadata(metadata);
                         letter.setSpec(spec);
                         letter.setStatus(new GoodnightLetter.Status());
-                        return extensionClient.create(letter);
+                        return offloadAsync(letter).flatMap(extensionClient::create);
                     }));
                 return saved.flatMap(letter -> {
                     executor.invalidatePreviewCache();
-                    // 直接回传保存后的任务视图：前端就地更新列表，不必再拉全量列表（~19MB）。
-                    return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                        .bodyValue(new LetterSavedView(finalName, toLetterView(letter)));
+                    // 返回给前端的是还原后的真实正文，CRD 中保存的是瘦身后的引用
+                    return Mono.fromCallable(() -> toLetterView(hydrateSafe(letter)))
+                        .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                        .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                            .bodyValue(new LetterSavedView(finalName, view)));
                 });
             });
     }
@@ -323,6 +339,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     private Mono<ServerResponse> testLetter(ServerRequest request) {
         var name = request.pathVariable("name");
         return extensionClient.fetch(GoodnightLetter.class, name)
+            .map(this::hydrateSafe)
             .flatMap(letter -> request.bodyToMono(LetterTestRequest.class)
                 .defaultIfEmpty(new LetterTestRequest(null, null, null))
                 .flatMap(body -> {
@@ -360,6 +377,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     private Mono<ServerResponse> previewLetter(ServerRequest request) {
         var name = request.pathVariable("name");
         return extensionClient.fetch(GoodnightLetter.class, name)
+            .map(this::hydrateSafe)
             .flatMap(executor::preview)
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
@@ -411,7 +429,8 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     }
                     target.setBody(parsed);
                     target.setUploadedFileName(fileName);
-                    return extensionClient.update(letter)
+                    return offloadAsync(letter)
+                        .flatMap(extensionClient::update)
                         .flatMap(updated -> {
                             executor.invalidatePreviewCache();
                             return Mono.just(new BodyUploadView(fileName, parsed.length(), true));
@@ -427,6 +446,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     private Mono<ServerResponse> testUploadedBody(ServerRequest request) {
         var name = request.pathVariable("name");
         return extensionClient.fetch(GoodnightLetter.class, name)
+            .map(this::hydrateSafe)
             .flatMap(letter -> {
                 var spec = letter.getSpec();
                 if (spec == null) {
@@ -468,7 +488,8 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     } else {
                         return Mono.error(new IllegalArgumentException("未知通道模式：" + mode));
                     }
-                    return extensionClient.update(letter)
+                    return offloadAsync(letter)
+                        .flatMap(extensionClient::update)
                         .doOnSuccess(updated -> executor.invalidatePreviewCache())
                         .thenReturn(true);
                 }))
@@ -525,8 +546,10 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 throw new IllegalStateException("这条信已发送，不能重复发送");
             }
             status.setSending(true);
+            status.setSendingSince(java.time.Instant.now().toString());
             status.setMessage("正在发送，请勿重复操作");
             try {
+                bodyStore.offload(letter);
                 client.update(letter);
                 return letter;
             } catch (RuntimeException conflict) {
@@ -549,6 +572,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 letter.setStatus(status);
             }
             status.setSending(false);
+            status.setSendingSince(null);
             status.setLastRunAt(java.time.Instant.now().toString());
             status.setNextRunAt(null);
             status.setLastSentCount(result.sent());
@@ -561,6 +585,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 letter.getSpec().setEnabled(false);
             }
             try {
+                bodyStore.offload(letter);
                 client.update(letter);
                 executor.invalidatePreviewCache();
                 return result;
@@ -579,7 +604,9 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 var status = letter.getStatus();
                 if (status == null || !status.isSending()) return;
                 status.setSending(false);
+                status.setSendingSince(null);
                 status.setMessage("发送失败，可检查后重试");
+                bodyStore.offload(letter);
                 client.update(letter);
             });
         } catch (RuntimeException ignored) {
@@ -822,10 +849,19 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     /* ---------- 发信统计 ---------- */
 
     /** 清空发信统计：只删 SendRecord，不动报名、名额和候补名单。 */
+    private Mono<ServerResponse> clearSendStats(ServerRequest request) {
+        return extensionClient.listAll(SendRecord.class, null, null)
+            .concatMap(extensionClient::delete)
+            .then(ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new OkView(true)));
+    }
+
     private Mono<ServerResponse> listFailureCandidates(ServerRequest request) {
         var sourceType = request.queryParam("sourceType").orElse("letter");
         var letterName = request.queryParam("letterName").orElse("");
-        return resendService.listFailures(sourceType, letterName)
+        var includeAll = request.queryParam("includeAll")
+            .map(v -> "true".equalsIgnoreCase(v) || "1".equals(v)).orElse(false);
+        return resendService.listFailures(sourceType, letterName, includeAll)
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
             .onErrorResume(error -> {
@@ -861,13 +897,6 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     private Mono<ServerResponse> cancelResendFailures(ServerRequest request) {
         return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
             .bodyValue(resendService.cancel());
-    }
-
-    private Mono<ServerResponse> clearSendStats(ServerRequest request) {
-        return extensionClient.listAll(SendRecord.class, null, null)
-            .concatMap(extensionClient::delete)
-            .then(ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(new OkView(true)));
     }
 
     private Mono<ServerResponse> exportFailuresCsv(ServerRequest request) {
@@ -916,18 +945,22 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     var email = lower(spec.getEmail());
                     if (!email.isEmpty()) emailSchool.putIfAbsent(email, school);
                 }
-                var successBySchool = new java.util.LinkedHashMap<String, Integer>();
-                int totalSent = 0;
+                // 成功人数按邮箱去重：历史重跑可能给同一人写过 2~3 条成功记录，不能把学校成功人数累成 392
+                var successEmailsBySchool = new java.util.LinkedHashMap<String, java.util.Set<String>>();
+                var allSuccessEmails = new java.util.HashSet<String>();
                 int totalFailed = 0;
                 for (var r : records) {
                     var s = r.getSpec();
                     if (s == null) continue;
                     if (s.isSuccess()) {
-                        totalSent++;
+                        var email = lower(s.getEmail());
+                        if (!email.isEmpty()) allSuccessEmails.add(email);
                         var school = nz(s.getSchool());
-                        if (school.isEmpty()) school = emailSchool.getOrDefault(
-                            lower(s.getEmail()), "");
-                        if (!school.isEmpty()) successBySchool.merge(school, 1, Integer::sum);
+                        if (school.isEmpty()) school = emailSchool.getOrDefault(email, "");
+                        if (!school.isEmpty() && !email.isEmpty()) {
+                            successEmailsBySchool.computeIfAbsent(school, k -> new java.util.HashSet<>())
+                                .add(email);
+                        }
                         var day = s.getSentAt() == null || s.getSentAt().length() < 10
                             ? "" : s.getSentAt().substring(0, 10);
                         byDay.merge(day, 1, Integer::sum);
@@ -947,6 +980,9 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                         e -> e.getValue()).reversed())
                     .map(e -> new UserStat(e.getKey(), e.getValue()))
                     .toList();
+                var successBySchool = new java.util.LinkedHashMap<String, Integer>();
+                successEmailsBySchool.forEach((k, v) -> successBySchool.put(k, v.size()));
+                int totalSent = allSuccessEmails.size();
                 var schoolNames = new java.util.LinkedHashSet<String>();
                 schoolNames.addAll(signupCount.keySet());
                 schoolNames.addAll(successBySchool.keySet());

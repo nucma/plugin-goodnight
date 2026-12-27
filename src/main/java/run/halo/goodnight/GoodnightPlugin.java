@@ -19,10 +19,16 @@ import run.halo.app.plugin.PluginContext;
 public class GoodnightPlugin extends BasePlugin {
 
     private final SchemeManager schemeManager;
+    private final run.halo.app.extension.ReactiveExtensionClient extensionClient;
+    private final GoodnightLetterBodyStore bodyStore;
 
-    public GoodnightPlugin(PluginContext pluginContext, SchemeManager schemeManager) {
+    public GoodnightPlugin(PluginContext pluginContext, SchemeManager schemeManager,
+                           run.halo.app.extension.ReactiveExtensionClient extensionClient,
+                           GoodnightLetterBodyStore bodyStore) {
         super(pluginContext);
         this.schemeManager = schemeManager;
+        this.extensionClient = extensionClient;
+        this.bodyStore = bodyStore;
     }
 
     @Override
@@ -60,6 +66,35 @@ public class GoodnightPlugin extends BasePlugin {
                 .indexFunc(r -> r.getSpec() == null ? null : trimToNull(r.getSpec().getSentAt())));
         });
         log.info("晚安计划插件已启动");
+        migrateOversizedLetterBodies();
+    }
+
+    /**
+     * 启动后异步把历史超大 GoodnightLetter 行的大正文外置为文件引用并写回小行。
+     * 只改 spec 正文存储形式，绝不触碰 enabled/sent/sendAt/status，绝不触发发信。
+     */
+    private void migrateOversizedLetterBodies() {
+        var opts = run.halo.app.extension.ListOptions.builder().build();
+        var sort = org.springframework.data.domain.Sort.unsorted();
+        reactor.core.publisher.Mono.delay(java.time.Duration.ofSeconds(12))
+            .thenMany(reactor.core.publisher.Flux.defer(() ->
+                extensionClient.listAll(GoodnightLetter.class, opts, sort)))
+            .concatMap(letter -> reactor.core.publisher.Mono.fromCallable(() -> bodyStore.offload(letter))
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                .filter(Boolean::booleanValue)
+                .flatMap(changed -> extensionClient.update(letter)
+                    .doOnSuccess(saved -> log.info("晚安信任务[{}]大正文已完成外置瘦身，CRD 恢复小行存储",
+                        letter.getMetadata() == null ? "" : letter.getMetadata().getName()))
+                    .onErrorResume(err -> {
+                        log.warn("晚安信任务大正文外置后写回失败（将在下次保存时重试）: {}", err.toString());
+                        return reactor.core.publisher.Mono.empty();
+                    })))
+            .retryWhen(reactor.util.retry.Retry.backoff(5, java.time.Duration.ofSeconds(10)))
+            .subscribe(
+                v -> { },
+                err -> log.warn("晚安信大正文启动迁移扫描未完成（不影响正常保存外置）: {}", err.toString()),
+                () -> log.info("晚安信大正文启动迁移扫描完成")
+            );
     }
 
     @Override
