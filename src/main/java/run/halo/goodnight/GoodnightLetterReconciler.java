@@ -99,21 +99,110 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
             return requeueAt(now, due);
         }
 
-        // 到点：按任务自己的内容发一次（HTML 模式原样发送），随后自动停用
-        var result = executor.sendLetter(letter).block();
-        var sent = result == null ? 0 : result.sent();
-        var failed = result == null ? 0 : result.failed();
-        status.setLastRunAt(now.toString());
-        status.setNextRunAt(null);
-        status.setLastSentCount(sent);
-        status.setLastFailedCount(failed);
-        status.setSent(true);
-        status.setMessage("发送成功 " + sent + " 封，失败 " + failed + " 封（已自动停用）");
-        spec.setEnabled(false);
-        client.update(letter);
-        executor.invalidatePreviewCache();
-        log.info("定时晚安信[{}]发送完成：{}", spec.getTitle(), status.getMessage());
+        // 到点：先落库抢占 sending=true（阻止后台「立即发送」/其他触发并发进入），再执行发送
+        var name = letter.getMetadata() == null ? null : letter.getMetadata().getName();
+        if (name == null || !claimSending(name)) {
+            return Result.doNotRetry();
+        }
+
+        try {
+            // 重新取最新任务内容发一次（HTML 模式原样发送）
+            var fresh = client.fetch(GoodnightLetter.class, name).orElse(letter);
+            var result = executor.sendLetter(fresh).block();
+            var sent = result == null ? 0 : result.sent();
+            var failed = result == null ? 0 : result.failed();
+            updateFresh(name, target -> {
+                var st = ensureStatus(target);
+                st.setSending(false);
+                st.setLastRunAt(now.toString());
+                st.setNextRunAt(null);
+                st.setLastSentCount(sent);
+                st.setLastFailedCount(failed);
+                st.setSent(true);
+                st.setMessage("发送成功 " + sent + " 封，失败 " + failed + " 封（已自动停用）");
+                if (target.getSpec() != null) target.getSpec().setEnabled(false);
+            });
+            executor.invalidatePreviewCache();
+            log.info("定时晚安信[{}]发送完成：成功 {}，失败 {}", spec.getTitle(), sent, failed);
+        } catch (IllegalStateException lockConflict) {
+            // 全局发信锁被占用：本次尚未发出任何邮件，释放 sending 并 1 分钟后重试（不会并发投递）
+            updateFresh(name, target -> {
+                var st = ensureStatus(target);
+                st.setSending(false);
+                st.setNextRunAt(now.plusSeconds(60).toString());
+                st.setMessage("已有其他发信任务进行中，1 分钟后重试本次定时（防并发重复）");
+            });
+            log.warn("定时晚安信[{}]因全局发信锁占用推迟 1 分钟重试", spec.getTitle());
+            return new Result(true, Duration.ofMinutes(1));
+        } catch (RuntimeException error) {
+            // 异常中断时绝不整批自动重跑：已发出的邮件已有逐封记录，重跑会对前半段重复投递。
+            // 标记停用并提示改用「失败补发」精准补发未送达者。
+            updateFresh(name, target -> {
+                var st = ensureStatus(target);
+                st.setSending(false);
+                st.setLastRunAt(now.toString());
+                st.setNextRunAt(null);
+                st.setSent(true);
+                st.setMessage("发送异常中断（已停止自动重试以防重复投递，请核对失败名单后用失败补发）："
+                    + briefError(error));
+                if (target.getSpec() != null) target.getSpec().setEnabled(false);
+            });
+            log.warn("定时晚安信[{}]异常中断，已停止自动重试防重复", spec.getTitle(), error);
+        }
         return Result.doNotRetry();
+    }
+
+    private boolean claimSending(String name) {
+        for (int attempt = 0; attempt < 5; attempt++) {
+            var freshOpt = client.fetch(GoodnightLetter.class, name);
+            if (freshOpt.isEmpty()) return false;
+            var fresh = freshOpt.get();
+            if (ExtensionUtil.isDeleted(fresh)) return false;
+            var spec = fresh.getSpec();
+            var st = ensureStatus(fresh);
+            if (spec == null || !spec.isEnabled() || st.isSent() || st.isSending()) {
+                return false;
+            }
+            st.setSending(true);
+            st.setMessage("定时到点，正在发送（防重复保护中）");
+            try {
+                client.update(fresh);
+                return true;
+            } catch (RuntimeException conflict) {
+                // 版本冲突重试
+            }
+        }
+        return false;
+    }
+
+    private void updateFresh(String name, java.util.function.Consumer<GoodnightLetter> editor) {
+        for (int attempt = 0; attempt < 5; attempt++) {
+            var freshOpt = client.fetch(GoodnightLetter.class, name);
+            if (freshOpt.isEmpty()) return;
+            var fresh = freshOpt.get();
+            editor.accept(fresh);
+            try {
+                client.update(fresh);
+                return;
+            } catch (RuntimeException conflict) {
+                // 版本冲突重试
+            }
+        }
+        log.warn("定时晚安信[{}]状态写回多次冲突，未写回", name);
+    }
+
+    private static GoodnightLetter.Status ensureStatus(GoodnightLetter letter) {
+        var st = letter.getStatus();
+        if (st == null) {
+            st = new GoodnightLetter.Status();
+            letter.setStatus(st);
+        }
+        return st;
+    }
+
+    private static String briefError(Throwable error) {
+        var msg = error.getMessage() == null ? error.toString() : error.getMessage();
+        return msg.length() > 120 ? msg.substring(0, 120) : msg;
     }
 
     private static Result requeueAt(Instant now, Instant next) {

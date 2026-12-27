@@ -1,14 +1,19 @@
 package run.halo.goodnight;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import run.halo.app.extension.ExtensionClient;
 import run.halo.app.extension.ReactiveExtensionClient;
@@ -28,6 +33,7 @@ public class GoodnightSendExecutor {
     private final UnsubscribeService unsubscribeService;
     private final ExchangeDistributionService distributionService;
     private final GoodnightSetting setting;
+    private final GoodnightSendLock sendLock;
 
     /** 预览用信件池短缓存：发信始终实时读库，只有后台「预览/刷新方案」复用 30 秒内的结果。 */
     private static final long PREVIEW_POOL_TTL_MS = 30_000;
@@ -42,6 +48,20 @@ public class GoodnightSendExecutor {
 
     public record Result(int sent, int failed, int total) {}
 
+    public boolean isSending() {
+        return sendLock.isBusy();
+    }
+
+    private <T> Mono<T> withSendLock(Mono<T> body) {
+        return Mono.defer(() -> {
+            if (!sendLock.tryAcquire()) {
+                return Mono.error(new IllegalStateException("已有发信或补发任务正在执行中，请勿重复触发"));
+            }
+            // doOnTerminate 在终止信号发出前释放，避免 block() 先返回而 doFinally 尚未释放导致瞬时锁未清
+            return body.doOnTerminate(sendLock::release).doOnCancel(sendLock::release);
+        });
+    }
+
     /** 给全部报名者发同一封信。subject/body 为空时回退默认内容（普通模式，套信封外壳）。 */
     public Mono<Result> sendToAll(String subject, String body) {
         return sendToAll(subject, body, false);
@@ -49,7 +69,8 @@ public class GoodnightSendExecutor {
 
     /** 给全部报名者发同一封信；rawHtml=true 时按完整 HTML 原样发送。 */
     public Mono<Result> sendToAll(String subject, String body, boolean rawHtml) {
-        return recipients().flatMap(signups -> send(signups, subject, body, rawHtml, null));
+        return withSendLock(recipients().flatMap(signups -> send(signups, subject, body, rawHtml, false,
+            "统一发信", nz(subject))));
     }
 
     /**
@@ -83,11 +104,16 @@ public class GoodnightSendExecutor {
         }
         final String subject = effectiveSubject;
         final String body = effectiveBody;
-        return Mono.zip(recipients(), setting.get()).flatMap(tuple -> {
+        final String taskTitle = nz(spec.getTitle()).isBlank()
+            ? (letter.getMetadata() == null ? "定时信任务" : nz(letter.getMetadata().getName()))
+            : nz(spec.getTitle());
+        final String firstLetterTitle = first != null && !nz(first.getTitle()).isBlank()
+            ? first.getTitle() : subject;
+        return withSendLock(Mono.zip(recipients(), setting.get()).flatMap(tuple -> {
             var signups = tuple.getT1();
             var cfg = tuple.getT2();
             if (!"multi".equals(effectiveMode)) {
-                return send(signups, subject, body, spec.isHtml(), dedicated, null);
+                return send(signups, subject, body, spec.isHtml(), dedicated, taskTitle, firstLetterTitle);
             }
             var planMono = cfg != null && cfg.isShuffleLetters()
                 ? orderedLetters(false).flatMap(tasks ->
@@ -96,11 +122,11 @@ public class GoodnightSendExecutor {
             return planMono.flatMap(plan -> {
                 if (plan.byEmail().isEmpty()) {
                     // 没有有效信件时回落第一封/任务默认正文，避免这一晚一封都发不出去
-                    return send(signups, subject, body, spec.isHtml(), dedicated, null);
+                    return send(signups, subject, body, spec.isHtml(), dedicated, taskTitle, firstLetterTitle);
                 }
-                return sendWithPlan(signups, plan, spec.isHtml(), dedicated);
+                return sendWithPlan(signups, plan, spec.isHtml(), dedicated, taskTitle);
             });
-        });
+        }));
     }
 
     /** 发信前预览：有多少人会收到，以及每个人会收到哪一封。 */
@@ -239,133 +265,132 @@ public class GoodnightSendExecutor {
             });
     }
 
-    /** 统一发信：同一正文给所有人，按邮箱去重，逐封替换占位符。 */
-    private Mono<Result> send(List<Signup> signups, String subject, String body,
-                              boolean rawHtml, Map<String, String> unused) {
-        return send(signups, subject, body, rawHtml, false, unused);
+    /** 按邮箱去重后的报名者索引（保持列表顺序），防止同一轮重复报名 CRD 写出重复记录。 */
+    private static Map<String, Signup> indexByEmail(List<Signup> signups) {
+        Map<String, Signup> map = new LinkedHashMap<>();
+        for (var s : signups) {
+            if (s != null && s.getSpec() != null && s.getSpec().getEmail() != null) {
+                map.putIfAbsent(normalize(s.getSpec().getEmail()), s);
+            }
+        }
+        return map;
     }
 
+    /** 统一发信：同一正文给所有人，按邮箱去重，逐封替换占位符，每封出结果立即落库。 */
     private Mono<Result> send(List<Signup> signups, String subject, String body,
-                              boolean rawHtml, boolean dedicated, Map<String, String> unused) {
+                              boolean rawHtml, boolean dedicated, String taskName, String letterTitle) {
         if (signups.isEmpty()) {
             return Mono.just(new Result(0, 0, 0));
         }
-        Map<String, Signup.SignupSpec> emailToSpec = new LinkedHashMap<>();
-        for (var s : signups) {
-            var email = normalize(s.getSpec().getEmail());
-            emailToSpec.putIfAbsent(email, s.getSpec());
-        }
+        var emailToSignup = indexByEmail(signups);
+        Set<String> persisted = ConcurrentHashMap.newKeySet();
         var bodyText = body == null ? "" : body;
         var title = subject == null || subject.isBlank() ? "今晚，也祝你晚安 · 全国高校自媒体联盟" : subject;
-        // 普通模式沿用旧三参签名（兼容既有调用与测试）；HTML 模式走四参原样发送。
-        var sendMono = rawHtml
-            ? mailService.sendBatch(signups, title, bodyText, true, dedicated)
-            : mailService.sendBatch(signups, title, bodyText, false, dedicated);
-        return sendMono
-            .flatMap(sendResult -> finish(signups, sendResult.outcomes(),
-                sendResult.sent(), sendResult.failed(), "", "", ""));
+        var sendMono = mailService.sendBatch(signups, title, bodyText, rawHtml, dedicated, (email, ok) -> {
+            if (persisted.add(email)) {
+                persistOne(emailToSignup.get(email), ok, taskName, title, letterTitle);
+            }
+        });
+        return sendMono.flatMap(sendResult -> Mono.fromCallable(() -> {
+            // 兜底补齐未触发回调的邮箱（例如整批超时走 onErrorReturn 的场景），已落库的绝不重写。
+            for (var entry : sendResult.outcomes().entrySet()) {
+                var email = normalize(entry.getKey());
+                if (persisted.add(email)) {
+                    persistOne(emailToSignup.get(email), Boolean.TRUE.equals(entry.getValue()),
+                        taskName, title, letterTitle);
+                }
+            }
+            return new Result(sendResult.sent(), sendResult.failed(), emailToSignup.size());
+        }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()));
     }
 
-    /** 按分发计划发信：每封可能主题/正文/署名不同，逐封单独发送。 */
+    /** 按分发计划发信：每封可能主题/正文/署名不同，串行逐封发送并统一保持 3–5 秒间隔。 */
     private Mono<Result> sendWithPlan(List<Signup> signups, ExchangeDistributionService.Plan plan,
-                                      boolean rawHtml) {
-        return sendWithPlan(signups, plan, rawHtml, false);
-    }
-
-    private Mono<Result> sendWithPlan(List<Signup> signups, ExchangeDistributionService.Plan plan,
-                                      boolean rawHtml, boolean dedicated) {
+                                      boolean rawHtml, boolean dedicated, String taskName) {
         if (signups.isEmpty()) {
             return Mono.just(new Result(0, 0, 0));
         }
+        var emailToSignup = indexByEmail(signups);
         var byEmail = plan.byEmail();
-        var outcomes = new LinkedHashMap<String, Boolean>();
-        // 预先按邮箱建索引：旧实现在循环里对每位收件人线性扫一遍全部报名，人数多时 O(N²)。
-        var signupByEmail = new LinkedHashMap<String, Signup>();
-        for (var s : signups) {
-            if (s.getSpec() != null && s.getSpec().getEmail() != null) {
-                signupByEmail.putIfAbsent(normalize(s.getSpec().getEmail()), s);
-            }
-        }
-        return Mono.defer(() -> Mono.fromCallable(() -> {
-                for (var entry : byEmail.entrySet()) {
-                    var email = entry.getKey();
-                    var snapshot = entry.getValue();
-                    var signup = signupByEmail.get(email);
-                    if (signup == null) {
-                        signup = new Signup();
-                    }
-                    var subject = snapshot.subject().isBlank()
-                        ? "今晚，也祝你晚安 · 全国高校自媒体联盟" : snapshot.subject();
-                    var body = snapshot.body();
-                    try {
-                        var target = signup;
-                        var ok = Boolean.TRUE.equals(
-                            mailService.sendBatch(List.of(target), subject, body,
-                                    rawHtml, dedicated)
-                                .map(r -> r.sent() > 0).block());
-                        outcomes.put(email, ok);
-                    } catch (Exception e) {
-                        log.warn("晚安信派发失败（{}）: {}", email, e.toString());
-                        outcomes.put(email, false);
-                    }
-                }
-                return outcomes;
-            }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()))
-            .flatMap(all -> finish(signups, all,
-                (int) all.values().stream().filter(v -> Boolean.TRUE.equals(v)).count(),
-                (int) all.values().stream().filter(v -> !Boolean.TRUE.equals(v)).count(),
-                "", "", ""));
+        var entries = new ArrayList<>(byEmail.entrySet());
+        int size = entries.size();
+        return Flux.fromIterable(entries)
+            .index()
+            .concatMap(indexed -> {
+                long index = indexed.getT1();
+                var entry = indexed.getT2();
+                var email = entry.getKey();
+                var target = emailToSignup.get(email);
+                if (target == null) return Mono.empty();
+                var snapshot = entry.getValue();
+                var subject = snapshot.subject().isBlank()
+                    ? "今晚，也祝你晚安 · 全国高校自媒体联盟" : snapshot.subject();
+                var body = snapshot.body();
+                var itemMono = mailService.sendBatch(List.of(target), subject, body, rawHtml, dedicated, null)
+                    .map(r -> Boolean.TRUE.equals(r.outcomes().getOrDefault(email, r.sent() > 0)))
+                    .onErrorReturn(false)
+                    .flatMap(ok -> Mono.fromCallable(() -> {
+                        persistOne(target, ok, taskName, subject, subject);
+                        return ok;
+                    }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()));
+                if (index >= size - 1) return itemMono;
+                long gap = ThreadLocalRandom.current()
+                    .nextLong(GoodnightMailService.SEND_GAP_MIN_MS, GoodnightMailService.SEND_GAP_MAX_MS + 1);
+                return itemMono.flatMap(ok -> Mono.delay(Duration.ofMillis(gap)).thenReturn(ok));
+            })
+            .collectList()
+            .map(list -> {
+                int sent = 0;
+                for (var ok : list) if (Boolean.TRUE.equals(ok)) sent++;
+                return new Result(sent, list.size() - sent, emailToSignup.size());
+            });
     }
 
-    /** 回写报名者状态与时间；只把真正投递成功的标 SENT，失败者保留 FAILED 供补发。 */
-    private Mono<Result> finish(List<Signup> signups, Map<String, Boolean> outcomes,
-                                int sent, int failed, String taskName, String subject, String letterTitle) {
-        return Mono.fromCallable(() -> {
-            var sentAt = Instant.now().toString();
-            for (var signup : signups) {
-                if (signup.getMetadata() == null) {
-                    continue;
+    /** 单人即时落库：更新该报名者状态并写一条 SendRecord（带版本冲突重试，失败仅告警不影响后续发送）。 */
+    private void persistOne(Signup snapshot, boolean ok, String taskName, String subject, String letterTitle) {
+        if (snapshot == null || snapshot.getMetadata() == null) return;
+        var name = snapshot.getMetadata().getName();
+        var sentAt = Instant.now().toString();
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                var freshOpt = client.fetch(Signup.class, name);
+                if (freshOpt.isEmpty()) return;
+                var fresh = freshOpt.get();
+                var spec = fresh.getSpec();
+                if (spec == null) return;
+                if (ok) {
+                    spec.setStatus("SENT");
+                    spec.setSentAt(sentAt);
+                    spec.setFailReason(null);
+                } else {
+                    spec.setStatus("FAILED");
+                    spec.setFailReason("邮件投递失败，请检查发信邮箱配置、容量或 SMTP 限制");
                 }
-                client.fetch(Signup.class, signup.getMetadata().getName()).ifPresent(fresh -> {
-                    var spec = fresh.getSpec();
-                    if (spec == null || spec.getEmail() == null) {
-                        return;
-                    }
-                    var ok = Boolean.TRUE.equals(outcomes.get(normalize(spec.getEmail())));
-                    if (ok) {
-                        spec.setStatus("SENT");
-                        spec.setSentAt(sentAt);
-                        spec.setFailReason(null);
-                    } else {
-                        spec.setStatus("FAILED");
-                        spec.setFailReason("邮件投递失败，请检查发信配置后重试");
-                    }
-                    client.update(fresh);
-                    // 落库发信记录：统计每天发信量与参与次数（成功/失败都记）
-                    try {
-                        var record = new SendRecord();
-                        var md = new run.halo.app.extension.Metadata();
-                        md.setName(java.util.UUID.randomUUID().toString());
-                        md.setCreationTimestamp(Instant.now());
-                        record.setMetadata(md);
-                        var rs = new SendRecord.Spec();
-                        rs.setEmail(normalize(spec.getEmail()));
-                        rs.setNickname(spec.getNickname() == null ? "" : spec.getNickname());
-                        rs.setSchool(spec.getSchool() == null ? "" : spec.getSchool());
-                        rs.setTaskName(taskName == null ? "" : taskName);
-                        rs.setSubject(subject == null ? "" : subject);
-                        rs.setLetterTitle(letterTitle == null ? "" : letterTitle);
-                        rs.setSentAt(sentAt);
-                        rs.setSuccess(ok);
-                        record.setSpec(rs);
-                        client.create(record);
-                    } catch (Exception e) {
-                        log.warn("发信记录落库失败（{}）: {}", spec.getEmail(), e.toString());
-                    }
-                });
+                client.update(fresh);
+
+                var record = new SendRecord();
+                var md = new run.halo.app.extension.Metadata();
+                md.setName(java.util.UUID.randomUUID().toString());
+                md.setCreationTimestamp(Instant.now());
+                record.setMetadata(md);
+                var rs = new SendRecord.Spec();
+                rs.setEmail(normalize(spec.getEmail()));
+                rs.setNickname(nz(spec.getNickname()));
+                rs.setSchool(nz(spec.getSchool()));
+                rs.setTaskName(nz(taskName));
+                rs.setSubject(nz(subject));
+                rs.setLetterTitle(nz(letterTitle));
+                rs.setSentAt(sentAt);
+                rs.setSuccess(ok);
+                record.setSpec(rs);
+                client.create(record);
+                return;
+            } catch (RuntimeException e) {
+                if (attempt == 2) {
+                    log.warn("发信状态/记录落库失败（{}）: {}", name, e.toString());
+                }
             }
-            return new Result(sent, failed, signups.size());
-        }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
+        }
     }
 
     private static String normalize(String email) {

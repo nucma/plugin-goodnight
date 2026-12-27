@@ -40,6 +40,11 @@ import {
   clearSendStats,
   exportFailuresCsv,
   previewLetter,
+  getSchedule,
+  listFailureCandidates,
+  startFailureResend,
+  getFailureResendProgress,
+  cancelFailureResend,
   type MemberItem,
   type PublicConfig,
 } from "@/api/signups";
@@ -53,6 +58,9 @@ import type {
   WaitlistView,
   SendStats,
   LetterPreview,
+  FailureListView,
+  ResendProgress,
+  GoodnightSchedule,
 } from "@/types/signup";
 
 type Tab = "overview" | "list" | "schedule" | "waitlist" | "unsubscribe" | "stats" | "settings";
@@ -226,6 +234,8 @@ onMounted(() => {
   fetchWaitlist();
   refreshStats();
   loadSettings();
+  void fetchScheduleForResend();
+  void fetchResendProgress(false);
   document.addEventListener("click", closeSchoolDropOnOutside);
 });
 watch(tab, (value) => {
@@ -233,9 +243,14 @@ watch(tab, (value) => {
     fetchLetters();
   }
   if (value === "unsubscribe") void fetchUnsubscribes();
-  if (value === "stats") void fetchStats();
+  if (value === "stats") {
+    void fetchStats();
+    void fetchFailures();
+    void fetchResendProgress(false);
+  }
 });
 onBeforeUnmount(() => {
+  clearResendPoll();
   document.removeEventListener("click", closeSchoolDropOnOutside);
 });
 
@@ -684,6 +699,10 @@ async function refreshAllForOverview() {
 }
 
 function clearStats() {
+  if (resendProgress.value?.running) {
+    Toast.warning("补发任务进行中，请结束后再清除统计");
+    return;
+  }
   Dialog.warning({
     title: "清除发信统计？",
     description: "将删除全部发信记录与参与次数统计。报名数据、名额和候补名单不受影响，此操作不可恢复。",
@@ -706,6 +725,246 @@ function clearStats() {
 
 function loadExtras() {
   void fetchUnsubscribes();
+}
+
+// ===== 发信失败补发 =====
+const resendCard = ref<HTMLElement | null>(null);
+const failures = ref<FailureListView | null>(null);
+const failuresLoading = ref(false);
+const scheduleConfig = ref<GoodnightSchedule | undefined>(undefined);
+const resendSourceType = ref<"letter" | "schedule" | "custom">("letter");
+const resendLetterName = ref("");
+const resendSubject = ref("");
+const resendBody = ref("");
+const resendHtml = ref(false);
+const resendSelected = ref<string[]>([]);
+const resendProgress = ref<ResendProgress | null>(null);
+const resendStarting = ref(false);
+const resendCancelling = ref(false);
+const resendDefaultsReady = ref(false);
+let resendPollTimer: ReturnType<typeof setTimeout> | null = null;
+let resendObservedRunning = false;
+
+function clearResendPoll() {
+  if (resendPollTimer) {
+    clearTimeout(resendPollTimer);
+    resendPollTimer = null;
+  }
+}
+
+function scheduleResendPoll() {
+  clearResendPoll();
+  resendPollTimer = setTimeout(() => {
+    resendPollTimer = null;
+    void fetchResendProgress(true);
+  }, 2000);
+}
+
+const resendAllChecked = computed(() => {
+  const list = failures.value?.items || [];
+  return list.length > 0 && resendSelected.value.length === list.length;
+});
+const resendPercent = computed(() => {
+  const p = resendProgress.value;
+  if (!p || p.total <= 0) return 0;
+  return Math.min(100, Math.round((p.done * 100) / p.total));
+});
+const resendStateText = computed(() => {
+  const map: Record<string, string> = {
+    IDLE: "未开始", RUNNING: "补发中", COMPLETED: "已完成",
+    CANCELLED: "已取消", ABORTED: "已自动停止", FAILED: "失败",
+  };
+  return map[resendProgress.value?.state || "IDLE"] || "未开始";
+});
+const resendSourceText = computed(() => {
+  if (resendSourceType.value === "letter") {
+    const l = letters.value.find((item) => item.name === resendLetterName.value);
+    return l ? `「${l.title || l.name}」` : "未选择任务";
+  }
+  if (resendSourceType.value === "schedule") return "「旧版定时配置」";
+  return `「手动正文：${resendSubject.value.trim() || "默认晚安主题"}」`;
+});
+const resendEstimateText = computed(() => {
+  const sec = Math.round(resendSelected.value.length * 5);
+  if (sec < 60) return `约 ${Math.max(5, sec)} 秒`;
+  return `约 ${(sec / 60).toFixed(sec < 600 ? 1 : 0)} 分钟`;
+});
+const canStartResend = computed(() => {
+  if (resendProgress.value?.running || resendStarting.value) return false;
+  if (resendSelected.value.length === 0) return false;
+  if (resendSourceType.value === "letter") return !!resendLetterName.value;
+  if (resendSourceType.value === "custom") return !!resendBody.value.trim();
+  return true;
+});
+
+function errorMessageOf(error: unknown, fallback: string): string {
+  const e = error as { response?: { data?: { message?: string } } } | null;
+  return e?.response?.data?.message || fallback;
+}
+
+async function fetchScheduleForResend() {
+  scheduleConfig.value = await getSchedule();
+  if (!resendBody.value && scheduleConfig.value?.spec?.mailBody) {
+    resendBody.value = scheduleConfig.value.spec.mailBody;
+    resendSubject.value = scheduleConfig.value.spec.mailSubject || "";
+  }
+}
+
+function applyDefaultResendSource() {
+  // 优先匹配失败记录里最近出现的主题；否则选最近执行过的定时任务。
+  const subjectCount = new Map<string, number>();
+  for (const item of failures.value?.items || []) {
+    const s = (item.lastSubject || "").trim();
+    if (s) subjectCount.set(s, (subjectCount.get(s) || 0) + 1);
+  }
+  const topSubject = Array.from(subjectCount.entries()).sort((a, b) => b[1] - a[1])[0]?.[0];
+  let picked: GoodnightLetter | undefined;
+  if (topSubject) {
+    picked = letters.value.find(
+      (l) => l.subject === topSubject || l.letters?.[0]?.title === topSubject
+    );
+  }
+  if (!picked && letters.value.length) {
+    const byLastRun = letters.value.filter((l) => l.lastRunAt).sort(
+      (a, b) => (b.lastRunAt || "").localeCompare(a.lastRunAt || "")
+    );
+    picked = byLastRun[0] || letters.value[0];
+  }
+  if (picked) {
+    resendSourceType.value = "letter";
+    resendLetterName.value = picked.name;
+  } else if (scheduleConfig.value?.spec?.mailBody) {
+    resendSourceType.value = "schedule";
+  } else {
+    resendSourceType.value = "custom";
+  }
+}
+
+async function fetchFailures(resetSelection = true) {
+  if (!resendDefaultsReady.value) {
+    await Promise.all([fetchLetters(), fetchScheduleForResend()]);
+  }
+  failuresLoading.value = true;
+  try {
+    const data = await listFailureCandidates(
+      resendSourceType.value,
+      resendSourceType.value === "letter" ? resendLetterName.value : ""
+    );
+    failures.value = data;
+    if (resetSelection) resendSelected.value = data.items.map((i) => i.email);
+    if (!resendDefaultsReady.value) {
+      applyDefaultResendSource();
+      resendDefaultsReady.value = true;
+      if (resendSourceType.value === "letter" && resendLetterName.value) {
+        failures.value = await listFailureCandidates("letter", resendLetterName.value);
+      }
+    }
+  } catch (error) {
+    console.error("加载发信失败名单失败", error);
+    Toast.error(errorMessageOf(error, "加载失败名单失败"));
+  } finally {
+    failuresLoading.value = false;
+  }
+}
+
+function onResendSourceChange() {
+  void fetchFailures(false);
+}
+
+function toggleAllResend(event: Event) {
+  const checked = (event.target as HTMLInputElement).checked;
+  resendSelected.value = checked ? (failures.value?.items || []).map((i) => i.email) : [];
+}
+
+function applyResendProgress(p: ResendProgress) {
+  const wasRunning = resendProgress.value?.running || resendObservedRunning;
+  resendProgress.value = p;
+  if (p.running) {
+    resendObservedRunning = true;
+    scheduleResendPoll();
+  } else {
+    clearResendPoll();
+    if (wasRunning) {
+      resendObservedRunning = false;
+      if (p.state === "COMPLETED") Toast.success(p.message || "补发完成");
+      else Toast.warning(p.message || "补发已结束");
+      void Promise.all([fetchStats(), fetchList(), fetchLetters(), fetchFailures(true)]);
+    }
+  }
+}
+
+async function fetchResendProgress(poll: boolean) {
+  try {
+    const p = await getFailureResendProgress();
+    applyResendProgress(p);
+    if (poll && !p.running) clearResendPoll();
+  } catch (error) {
+    console.error("查询补发进度失败", error);
+    if (poll) scheduleResendPoll();
+  }
+}
+
+function goToResend() {
+  tab.value = "stats";
+  void fetchFailures();
+  void fetchResendProgress(false);
+  void nextTick(() => {
+    resendCard.value?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+}
+
+function startResend() {
+  if (resendSelected.value.length === 0) {
+    Toast.warning("请先勾选要补发的人员");
+    return;
+  }
+  if (resendSourceType.value === "letter" && !resendLetterName.value) {
+    Toast.warning("请选择用于补发的定时发信任务");
+    return;
+  }
+  if (resendSourceType.value === "custom" && !resendBody.value.trim()) {
+    Toast.warning("请填写补发邮件正文");
+    return;
+  }
+  Dialog.warning({
+    title: `给 ${resendSelected.value.length} 位发信失败者补发？`,
+    description: `将使用 ${resendSourceText.value} 的内容逐封补发，每封之间随机间隔 3～5 秒，预计 ${resendEstimateText.value}。补发只走独立 SMTP（不回落通知中心误标成功），请确认发信邮箱容量与授权码已恢复正常。`,
+    confirmType: "primary",
+    onConfirm: async () => {
+      resendStarting.value = true;
+      try {
+        const p = await startFailureResend({
+          sourceType: resendSourceType.value,
+          letterName: resendSourceType.value === "letter" ? resendLetterName.value : null,
+          subject: resendSubject.value,
+          body: resendBody.value,
+          html: resendHtml.value,
+          emails: resendSelected.value,
+        });
+        applyResendProgress(p);
+        Toast.success("已开始后台补发，可在本页查看实时进度");
+      } catch (error) {
+        console.error("启动失败补发失败", error);
+        Toast.error(errorMessageOf(error, "启动补发失败"));
+        await fetchResendProgress(false);
+      } finally {
+        resendStarting.value = false;
+      }
+    },
+  });
+}
+
+async function cancelResend() {
+  resendCancelling.value = true;
+  try {
+    const p = await cancelFailureResend();
+    resendProgress.value = p;
+    Toast.success("已请求取消补发，当前发送间隙结束后停止");
+  } catch (error) {
+    Toast.error(errorMessageOf(error, "取消失败"));
+  } finally {
+    resendCancelling.value = false;
+  }
 }
 
 function markBusy(set: Ref<Set<string>>, key: string, busy: boolean) {
@@ -1498,6 +1757,7 @@ async function handleSendSignupMail() {
         <div class="gn-spacer"></div>
         <VButton size="sm" @click="fetchList"><IconRefreshLine /></VButton>
         <VButton size="sm" :loading="exporting" @click="handleExport">导出 CSV</VButton>
+        <VButton size="sm" type="primary" @click="goToResend">补发失败人员</VButton>
       </div>
 
       <p class="gn-help">发信请到「定时发信」里操作，方便先预览会发给谁。</p>
@@ -1658,6 +1918,103 @@ async function handleSendSignupMail() {
         <VButton size="sm" :loading="statsLoading" @click="fetchStats"><IconRefreshLine /></VButton>
         <VButton size="sm" @click="exportFailuresCsv">下载失败名单</VButton>
         <VButton size="sm" type="danger" :loading="statsLoading" @click="clearStats">清除统计</VButton>
+      </div>
+
+      <!-- 发信失败补发 -->
+      <div ref="resendCard" class="gn-form-card gn-resend-card">
+        <div class="gn-toolbar gn-resend-head">
+          <div class="gn-resend-title-wrap">
+            <h3 class="gn-card-title" style="margin-bottom:4px">发信失败补发</h3>
+            <p class="gn-help">按邮箱去重，已排除退订与后续已成功投递的人。只走独立 SMTP，每封随机间隔 3～5 秒。</p>
+          </div>
+          <div class="gn-spacer"></div>
+          <span class="gn-resend-badge">待补发 {{ failures?.total ?? 0 }} 人</span>
+          <VButton size="sm" :loading="failuresLoading" @click="fetchFailures()">
+            <IconRefreshLine />
+          </VButton>
+        </div>
+
+        <div class="gn-resend-source-row">
+          <label class="gn-resend-label">补发内容来源</label>
+          <select v-model="resendSourceType" class="gn-select" :disabled="resendProgress?.running" @change="onResendSourceChange">
+            <option v-if="letters.length" value="letter">定时发信任务</option>
+            <option v-if="scheduleConfig?.spec?.mailBody" value="schedule">旧版定时配置</option>
+            <option value="custom">手动指定正文</option>
+          </select>
+          <select v-if="resendSourceType === 'letter'" v-model="resendLetterName"
+            class="gn-select gn-resend-letter-select" :disabled="resendProgress?.running" @change="onResendSourceChange">
+            <option value="" disabled>请选择任务</option>
+            <option v-for="l in letters" :key="l.name" :value="l.name">
+              {{ l.subject && l.subject !== (l.title || l.name) ? `${l.title || l.name} · ${l.subject}` : (l.title || l.name) }}
+            </option>
+          </select>
+          <div class="gn-spacer"></div>
+          <VButton v-if="resendProgress?.running" size="sm" type="danger" :loading="resendCancelling" @click="cancelResend">
+            取消补发
+          </VButton>
+          <VButton v-else type="primary" size="sm" :loading="resendStarting" :disabled="!canStartResend" @click="startResend">
+            补发选中（{{ resendSelected.length }} 人）
+          </VButton>
+        </div>
+
+        <div v-if="resendSourceType === 'custom'" class="gn-resend-custom">
+          <input v-model="resendSubject" class="gn-input" placeholder="邮件主题（留空使用默认晚安主题）" :disabled="resendProgress?.running" />
+          <textarea v-model="resendBody" class="gn-textarea" rows="6" placeholder="填写要补发的邮件正文（支持 HTML，可用 {{NAME}} 等占位符）" :disabled="resendProgress?.running"></textarea>
+          <label class="gn-resend-html-check">
+            <input type="checkbox" v-model="resendHtml" :disabled="resendProgress?.running" />
+            <span>正文是完整 HTML，原样发送不套插件信封外壳</span>
+          </label>
+        </div>
+
+        <div v-if="resendProgress && resendProgress.state !== 'IDLE'" class="gn-resend-progress" :class="{ 'is-running': resendProgress.running }">
+          <div class="gn-resend-progress-top">
+            <strong>{{ resendStateText }}</strong>
+            <span>{{ resendProgress.sourceLabel }}</span>
+            <div class="gn-spacer"></div>
+            <span>成功 {{ resendProgress.sent }} · 失败 {{ resendProgress.failed }} · 进度 {{ resendProgress.done }}/{{ resendProgress.total }}</span>
+          </div>
+          <div class="gn-resend-bar"><i :style="{ width: resendPercent + '%' }"></i></div>
+          <p class="gn-help" style="margin:8px 0 0">{{ resendProgress.message }}</p>
+          <p v-if="resendProgress.currentEmail" class="gn-help" style="margin:4px 0 0">当前发送：{{ resendProgress.currentEmail }}</p>
+          <ul v-if="resendProgress.recent.length" class="gn-resend-recent">
+            <li v-for="(r, idx) in resendProgress.recent.slice(0, 5)" :key="r.at + idx" :title="r.error || ''">
+              <b :class="r.success ? 'gn-ok-text' : 'gn-fail-text'">{{ r.success ? "成功" : "失败" }}</b>
+              <span class="gn-email">{{ r.email }}</span>
+              <small v-if="!r.success && r.error">{{ r.error }}</small>
+            </li>
+          </ul>
+        </div>
+
+        <div class="gn-table-wrap gn-resend-table-wrap">
+          <table v-if="(failures?.items || []).length" class="gn-table">
+            <thead>
+              <tr>
+                <th style="width:44px"><input type="checkbox" :checked="resendAllChecked" @change="toggleAllResend" /></th>
+                <th>称呼</th>
+                <th>邮箱</th>
+                <th>学校</th>
+                <th>失败原因</th>
+                <th v-if="resendSourceType === 'letter'">本次补发主题</th>
+                <th>最近失败时间</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="p in failures?.items" :key="p.email">
+                <td><input type="checkbox" :value="p.email" v-model="resendSelected" /></td>
+                <td><b>{{ p.nickname || "—" }}</b></td>
+                <td class="gn-email">{{ p.email }}</td>
+                <td>{{ p.school || "—" }}</td>
+                <td class="gn-resend-reason" :title="p.failReason">{{ p.failReason }}</td>
+                <td v-if="resendSourceType === 'letter'" :title="p.resendSubject">{{ p.resendSubject || "—" }}</td>
+                <td class="gn-time">{{ p.lastFailedAt ? formatDatetime(p.lastFailedAt) : "—" }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <VEmpty v-else title="当前没有待补发的失败人员" description="发信失败且之后未成功投递的人会显示在这里" />
+        </div>
+        <p v-if="failures?.unsubscribedExcluded" class="gn-help" style="margin-top:8px">
+          另有 {{ failures.unsubscribedExcluded }} 位失败邮箱因已退订已自动跳过，不会补发。
+        </p>
       </div>
       <VLoading v-if="statsLoading" />
       <template v-else-if="stats">
@@ -3491,6 +3848,33 @@ code { padding: 1px 5px; border-radius: 4px; background: #f2ebfa; color: #6d4f96
   .gn-letter-summary { order: 3; flex-basis: 100%; padding-left: 28px; }
 
 }
+
+/* 发信失败补发卡片 */
+.gn-resend-card { background: #fffdfb; border-color: #eadff3; scroll-margin-top: 20px; }
+.gn-resend-head { align-items: center; margin-bottom: 12px; }
+.gn-resend-title-wrap .gn-help { margin: 0; }
+.gn-resend-badge { display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px;
+  background: #fdecec; color: #b42318; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.gn-resend-source-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.gn-resend-label { font-size: 13px; color: #5c4f70; font-weight: 600; white-space: nowrap; }
+.gn-resend-letter-select { min-width: 240px; max-width: 460px; flex: 0 1 auto; }
+.gn-resend-custom { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; padding: 12px 14px;
+  background: #faf8fd; border: 1px dashed #e5dcf0; border-radius: 10px; }
+.gn-resend-html-check { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #6d607d; }
+.gn-resend-progress { margin: 12px 0; padding: 12px 14px; border-radius: 10px; background: #f6f2fb; border: 1px solid #ece4f7; }
+.gn-resend-progress.is-running { background: #fff8ec; border-color: #f5dfb8; }
+.gn-resend-progress-top { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 12px; color: #5c4f70; }
+.gn-resend-progress-top strong { color: #4a3a6a; font-size: 13px; }
+.gn-resend-bar { height: 6px; margin-top: 10px; background: rgba(74, 58, 106, .1); border-radius: 999px; overflow: hidden; }
+.gn-resend-bar i { display: block; height: 100%; background: linear-gradient(90deg, #8b62b8, #c8786a); border-radius: 999px; transition: width .3s ease; }
+.gn-resend-recent { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.gn-resend-recent li { display: flex; align-items: baseline; gap: 8px; overflow: hidden; }
+.gn-resend-recent small { color: #b42318; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gn-ok-text { color: #16803c; }
+.gn-fail-text { color: #c2352b; }
+.gn-resend-table-wrap { max-height: 360px; overflow-y: auto; border: 1px solid #f1edf6; border-radius: 8px; }
+.gn-resend-table-wrap thead th { position: sticky; top: 0; background: #fbf9fd; z-index: 1; }
+.gn-resend-reason { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 </style>
 
