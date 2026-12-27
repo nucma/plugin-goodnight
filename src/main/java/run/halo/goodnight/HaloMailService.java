@@ -93,6 +93,30 @@ public class HaloMailService {
             .defaultIfEmpty(false);
     }
 
+    /**
+     * 当前 Halo「系统 → 邮件」是否配置了可用的 SMTP。
+     * 用于区分「未配置，可继续回退下一通道」与「已配置但本次投递失败/超时，不应盲目换通道重发」。
+     */
+    public Mono<Boolean> isConfigured() {
+        return client.fetch(Secret.class, SECRET_NAME)
+            .map(secret -> {
+                var raw = rawConfig(secret);
+                if (raw == null || raw.isBlank()) return false;
+                try {
+                    JsonNode cfg = objectMapper.readTree(raw);
+                    JsonNode root = cfg.path("enabled").asBoolean(true) ? cfg : cfg.path("email");
+                    JsonNode sender = root.path("sender");
+                    return !isBlank(text(sender, "host")) && !isBlank(text(sender, "username"))
+                        && !isBlank(text(sender, "password")) && sender.path("port").asInt(0) > 0
+                        && sender.path("enable").asBoolean(true);
+                } catch (Exception e) {
+                    log.warn("解析 Halo 邮件配置可用性失败: {}", e.toString());
+                    return false;
+                }
+            })
+            .defaultIfEmpty(false);
+    }
+
     private static String rawConfig(Secret secret) {
         if (secret.getStringData() != null) {
             var value = secret.getStringData().get(CONFIG_KEY);

@@ -134,6 +134,22 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 builder -> builder.operationId("ExportGoodnightFailures")
                     .description("导出全部发信失败名单，便于补发")
                     .tag(tag))
+            .GET("/failures", this::listFailureCandidates,
+                builder -> builder.operationId("ListGoodnightFailureCandidates")
+                    .description("查询待补发的发信失败名单（按邮箱去重、排除退订）")
+                    .tag(tag))
+            .POST("/failures/resend", this::startResendFailures,
+                builder -> builder.operationId("StartGoodnightResendFailures")
+                    .description("异步补发失败人员，每封随机间隔 3–5 秒")
+                    .tag(tag))
+            .GET("/failures/resend", this::getResendProgress,
+                builder -> builder.operationId("GetGoodnightResendProgress")
+                    .description("查询失败补发进度")
+                    .tag(tag))
+            .POST("/failures/cancel", this::cancelResendFailures,
+                builder -> builder.operationId("CancelGoodnightResendFailures")
+                    .description("取消正在进行的失败补发")
+                    .tag(tag))
             .GET("/waitlist", this::listWaitlist,
                 builder -> builder.operationId("ListGoodnightWaitlist")
                     .description("列出候补通知邮箱")
@@ -160,6 +176,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
 
     /** 由 GoodnightSignupService 提供全量报名（注入在下方构造）。 */
     private final GoodnightSignupService signupService;
+    private final GoodnightResendService resendService;
 
     /** 列出全部定时晚安信任务，按创建时间返回，供后台设置页渲染列表。 */
     private Mono<ServerResponse> listLetters(ServerRequest request) {
@@ -463,6 +480,10 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
 
     /** 立即发送这条定时信：按任务当前配置发一次，随后取消定时并标记已发送。 */
     private Mono<ServerResponse> sendLetterNow(ServerRequest request) {
+        if (resendService.isRunning()) {
+            return ServerResponse.status(409).contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage("发信失败补发正在进行中，请等待完成后再发送"));
+        }
         var name = request.pathVariable("name");
         return Mono.fromCallable(() -> claimSending(name))
             .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
@@ -806,6 +827,47 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             .concatMap(extensionClient::delete)
             .then(ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new OkView(true)));
+    }
+
+    private Mono<ServerResponse> listFailureCandidates(ServerRequest request) {
+        var sourceType = request.queryParam("sourceType").orElse("letter");
+        var letterName = request.queryParam("letterName").orElse("");
+        return resendService.listFailures(sourceType, letterName)
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(view))
+            .onErrorResume(error -> {
+                log.warn("查询失败补发名单异常: {}", error.toString());
+                return ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorMessage("读取失败名单失败，请稍后重试"));
+            });
+    }
+
+    private Mono<ServerResponse> startResendFailures(ServerRequest request) {
+        return request.bodyToMono(GoodnightResendService.ResendRequest.class)
+            .flatMap(resendService::start)
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(view))
+            .onErrorResume(IllegalStateException.class, error -> ServerResponse.status(409)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage(error.getMessage() == null ? "补发任务状态冲突" : error.getMessage())))
+            .onErrorResume(IllegalArgumentException.class, error -> ServerResponse.badRequest()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage(error.getMessage() == null ? "补发参数无效" : error.getMessage())))
+            .onErrorResume(error -> {
+                log.warn("启动失败补发异常: {}", error.toString());
+                return ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorMessage("启动补发失败，请查看插件日志"));
+            });
+    }
+
+    private Mono<ServerResponse> getResendProgress(ServerRequest request) {
+        return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+            .bodyValue(resendService.progress());
+    }
+
+    private Mono<ServerResponse> cancelResendFailures(ServerRequest request) {
+        return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+            .bodyValue(resendService.cancel());
     }
 
     private Mono<ServerResponse> exportFailuresCsv(ServerRequest request) {

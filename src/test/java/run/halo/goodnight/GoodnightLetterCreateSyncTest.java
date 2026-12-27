@@ -62,7 +62,8 @@ class GoodnightLetterCreateSyncTest {
             mock(SignupReceiptMailService.class),
             extensionClient,
             mock(ExtensionClient.class),
-            mock(GoodnightSignupService.class));
+            mock(GoodnightSignupService.class),
+            mock(GoodnightResendService.class));
 
         var request = mock(ServerRequest.class);
         when(request.bodyToMono(GoodnightAdminEndpoint.LetterSaveRequest.class))

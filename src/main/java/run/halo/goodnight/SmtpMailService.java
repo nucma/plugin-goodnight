@@ -36,6 +36,9 @@ public class SmtpMailService {
 
     private final GoodnightSetting setting;
 
+    /** 单封投递结果：success=是否成功，error=失败原因（成功为空串）。 */
+    public record DeliveryResult(boolean success, String error) {}
+
     /** 当前是否配置了可用的独立 SMTP 账号。 */
     public Mono<Boolean> isAvailable() {
         return setting.get().map(cfg -> cfg.isSmtpEnabled() && !usableAccounts(cfg.getMailAccounts()).isEmpty());

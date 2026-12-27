@@ -184,6 +184,71 @@ class GoodnightMailServiceTest {
     }
 
     @Test
+    void 独立SMTP与Halo邮箱均配置但投递失败时不继续换通道重发() {
+        var smtp = mock(SmtpMailService.class);
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(false));
+        var haloMail = mock(HaloMailService.class);
+        when(haloMail.isConfigured()).thenReturn(Mono.just(true));
+        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(false));
+        var notificationCenter = mock(NotificationCenter.class);
+        var reasonEmitter = mock(NotificationReasonEmitter.class);
+        var unsubscribe = mock(UnsubscribeService.class);
+        when(unsubscribe.unsubscribeUrl(anyString(), any())).thenReturn(Mono.just(""));
+        var setting = mock(GoodnightSetting.class);
+        when(setting.get()).thenReturn(Mono.just(GoodnightSetting.defaults()));
+        var service = new GoodnightMailService(
+            notificationCenter, reasonEmitter, smtp, haloMail, unsubscribe, setting);
+
+        var signup = new Signup();
+        var spec = new Signup.SignupSpec();
+        spec.setEmail("full@qq.com");
+        signup.setSpec(spec);
+
+        var outcomes = new java.util.ArrayList<String>();
+        // dedicated=false：即便非上传正文任务，Halo 邮箱已配置但投递失败也绝不回落通知中心再发
+        var result = service.sendBatch(List.of(signup), "主题", "<p>正文</p>", false, false,
+            (email, ok) -> outcomes.add(email + "=" + ok)).block();
+
+        assertNotNull(result);
+        assertEquals(0, result.sent());
+        assertEquals(1, result.failed());
+        assertEquals(List.of("full@qq.com=false"), outcomes, "逐封回调必须拿到真实失败结果");
+        verify(smtp, times(1)).sendOne(eq("full@qq.com"), anyString(), anyString(), any());
+        verify(haloMail, times(1)).send(eq("full@qq.com"), anyString(), anyString());
+        verifyNoInteractions(notificationCenter);
+        verifyNoInteractions(reasonEmitter);
+    }
+
+    @Test
+    void 补发投递只走SMTP原样通道且未配置通道时明确报错() {
+        var smtp = mock(SmtpMailService.class);
+        when(smtp.isAvailable()).thenReturn(Mono.just(true));
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(false));
+        var haloMail = mock(HaloMailService.class);
+        var service = serviceWith(smtp, haloMail);
+
+        var signup = new Signup();
+        var spec = new Signup.SignupSpec();
+        spec.setEmail("r@qq.com");
+        spec.setNickname("小R");
+        signup.setSpec(spec);
+
+        var failed = service.sendOneForResend(signup, "主题", "<p>你好 {{NAME}}</p>", false).block();
+        assertNotNull(failed);
+        assertFalse(failed.success());
+        assertTrue(failed.error().contains("独立 SMTP"));
+
+        // 独立 SMTP 关闭但 Halo 系统邮箱可用时走 Halo 系统邮箱成功
+        when(smtp.isAvailable()).thenReturn(Mono.just(false));
+        when(haloMail.isConfigured()).thenReturn(Mono.just(true));
+        when(haloMail.send(eq("r@qq.com"), anyString(), anyString())).thenReturn(Mono.just(true));
+        var ok = service.sendOneForResend(signup, "主题", "<p>你好 {{NAME}}</p>", false).block();
+        assertNotNull(ok);
+        assertTrue(ok.success());
+        verify(haloMail, times(1)).send(eq("r@qq.com"), anyString(), argThat(h -> h.contains("小R")));
+    }
+
+    @Test
     void 动态分批按实际人数计算() {
         var p120 = GoodnightMailService.batchPlan(120);
         assertEquals(2, p120.batches());

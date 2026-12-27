@@ -76,7 +76,7 @@ rules:
     verbs: [ "get" ]
   # 配置读取：GET /settings、GET /settings/text-labels
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "settings", "settings/text-labels", "letters", "letters/preview", "waitlist", "unsubscribes", "stats", "stats/-/failures.csv" ]
+    resources: [ "settings", "settings/text-labels", "letters", "letters/preview", "waitlist", "unsubscribes", "stats", "stats/-/failures.csv", "failures", "failures/resend" ]
     verbs: [ "get" ]
   # 单条任务测试发信：POST /letters/{name}/test
   - apiGroups: [ "goodnight.plugin.halo.run" ]
@@ -119,6 +119,10 @@ rules:
   # 上传正文 / 选择回落通道 / 单条定时信立即发送
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "letters/upload-body", "letters/upload-channel", "letters/send-now", "waitlist/-/send" ]
+    verbs: [ "create" ]
+  # 发信失败补发：POST /failures/resend、POST /failures/cancel
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "failures/resend", "failures/cancel" ]
     verbs: [ "create" ]
   # 候补名单删除：DELETE /waitlist/{name}
   - apiGroups: [ "goodnight.plugin.halo.run" ]
