@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.0.51（2026-12-28）· 活动评价子系统上线，评价表单后台可改
+- 【中】新增「活动评价」：独立 CRD `Evaluation`（`goodnight.plugin.halo.run/v1alpha1`，含 `spec.rating/night/next/createdAt` 索引）+ 匿名公开提交接口 `POST /apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/evaluations`（每 IP 每分钟 3 次限流、IP 省市归属、服务端综合分 0–100）；后台「晚安 → 活动评价」页签含综合分 KPI、星级/意愿/夜晚/瞬间/温度词分布、每日趋势、最新评语、筛选分页详情、CSV 导出与删除。
+- 【中】评价表单配置化：文案（36 项）、五晚标签、瞬间标签、温度词、星级标签、意愿选项与上限存插件 ConfigMap `evaluationForm` 键，后台「活动评价 → 表单配置」可改、可增删、可恢复默认，保存后公开表单与评分规则即时生效；`EvaluationFormConfig.normalize()` 做范围与默认值兜底。
+- 【中】公开评价短网址 `/goodnightstar`（含 `/goodnightstar/`），通过插件内 `RouterFunction` 映射到 `evaluation-form.html`；`GET .../evaluation-form`、`GET .../evaluation-form/page` 公开只读。
+- 【小】后台端点统一走单数 `/evaluation/*`（`analytics` / `list` / `- /export.csv` / `{name}` / `form` / `form/reset`），避开与 CRD 复数 `evaluations` 的核心路由冲突；`roleTemplate.yaml` 增补 anonymous / view / manage 对应权限。
+- 【小】`./gradlew build` 全绿；`*影响面：后台晚安模块新增「活动评价」页签；前台新增 /goodnightstar；新增 Evaluation CRD 与 ConfigMap evaluationForm 键；其余报名/发信/信件/候补/退订功能不受影响。*`
+
 ## 0.0.50（2026-12-28）· 合入 cqxql 0.0.48 / 0.0.49 全套真功能并走完整双端发版
 - 【中】合入 cqxql `cqxql-0.0.49` 主线：失败补发与全局发信互斥锁、三通道防双发、逐封即时落库、统一 3–5 秒间隔、大正文外置防 OOM（`GoodnightLetterBodyStore`）、定时防重护栏与手动勾选补发；完整保留 `0.0.47` 主线 MCP 17 工具、Halo 系统邮箱发信、主题净化、预览缓存、报名提速、验证码快速返回、退订状态页与上传不限 3MB。
 - 【小】全局发信锁释放改为 `doOnTerminate` + `doOnCancel`，消除 `block()` 返回与 `doFinally` 释放之间的时序竞态；`./gradlew build` 全绿（119 测试）。
