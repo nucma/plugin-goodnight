@@ -63,7 +63,8 @@ public class GoodnightSendExecutor {
             if (!sendLock.tryAcquire()) {
                 return Mono.error(new IllegalStateException("已有发信或补发任务正在执行中，请勿重复触发"));
             }
-            return body.doFinally(signal -> sendLock.release());
+            // doOnTerminate 在终止信号发出前释放，避免 block() 先返回而 doFinally 尚未释放导致瞬时锁未清
+            return body.doOnTerminate(sendLock::release).doOnCancel(sendLock::release);
         });
     }
 

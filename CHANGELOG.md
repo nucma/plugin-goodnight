@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## 0.0.50（2026-12-28）· 合入 cqxql 0.0.48 / 0.0.49 全套真功能并走完整双端发版
+- 【中】合入 cqxql `cqxql-0.0.49` 主线：失败补发与全局发信互斥锁、三通道防双发、逐封即时落库、统一 3–5 秒间隔、大正文外置防 OOM（`GoodnightLetterBodyStore`）、定时防重护栏与手动勾选补发；完整保留 `0.0.47` 主线 MCP 17 工具、Halo 系统邮箱发信、主题净化、预览缓存、报名提速、验证码快速返回、退订状态页与上传不限 3MB。
+- 【小】全局发信锁释放改为 `doOnTerminate` + `doOnCancel`，消除 `block()` 返回与 `doFinally` 释放之间的时序竞态；`./gradlew build` 全绿（119 测试）。
+- 【小】生产曾实装 `0.0.49`，按不降级原则沿主线序列升 `0.0.49 → 0.0.50`，避免版本号回退与制品覆盖。
+
 ## 0.0.49（2026-12-28）· 大正文外置防 OOM、定时防重护栏与手动勾选补发（基于 0.0.48）
 - 【高】根治巨型信件 CRD 触发 R2DBC `ExtensionStore.toString()` OOM 与状态写不回：新增 `GoodnightLetterBodyStore`，超过 64KB 的正文按 SHA-256 哈希外置为 `<workdir>/goodnight-bodies/<hash>.txt` 文件（`.tmp` 原子落盘、同内容哈希去重），CRD `spec.mailBody` 与 `spec.letters[].body` 只存 71 字符引用 `gnbody:<hash>`；读取、预览、测试、分配方案、手动/定时发送、补发与后台详情返回前全链路自动还原（hydrate），MCP 写入与上传正文同样先外置再入库。插件启动 12 秒后自动扫描迁移线上遗留大正文行（失败自动重试 5 次，只瘦身正文，不改 `enabled/sent/sendAt`，绝不发信）。
 - 【高】定时防重与异常护栏：`GoodnightLetterReconciler` 顶层捕获 `Throwable`（含 `OutOfMemoryError`）返回 `doNotRetry`，彻底阻断 Halo 框架秒级重入队死循环；错过 `sendAt` 超 10 分钟且非锁冲突重试的遗留任务不再自动补跑，置 `enabled=false`、保持 `sent=false` 并写明暂停原因（不刷新 `lastRunAt`），保留手动立即发送；`lastRunAt >= sendAt` 防重；卡死 `sending=true` 超 90 分钟自动恢复停用；每次写库前先外置正文，线上 7.77MB 巨行第一次更新即瘦身。手动发送全程 `sendingSince` 计时。
