@@ -49,6 +49,7 @@ import {
   type PublicConfig,
 } from "@/api/signups";
 import GnSelect, { type Option } from "@/components/GnSelect.vue";
+import EvaluationPanel from "./EvaluationPanel.vue";
 import type {
   Signup,
   GoodnightSettings,
@@ -63,8 +64,9 @@ import type {
   GoodnightSchedule,
 } from "@/types/signup";
 
-type Tab = "overview" | "list" | "schedule" | "waitlist" | "unsubscribe" | "stats" | "settings";
+type Tab = "overview" | "list" | "schedule" | "waitlist" | "unsubscribe" | "stats" | "evaluation" | "settings";
 const tab = ref<Tab>("overview");
+const evaluationTotal = ref(0);
 
 // ===== 统计 =====
 const config = ref<PublicConfig>();
@@ -1709,6 +1711,9 @@ async function handleSendSignupMail() {
       <button :class="['gn-tab', { active: tab === 'stats' }]" @click="tab = 'stats'">
         发信统计
       </button>
+      <button :class="['gn-tab', { active: tab === 'evaluation' }]" @click="tab = 'evaluation'">
+        活动评价 <span class="gn-tab-badge">{{ evaluationTotal }}</span>
+      </button>
       <button :class="['gn-tab', { active: tab === 'settings' }]" @click="tab = 'settings'">
         设置
       </button>
@@ -2091,6 +2096,11 @@ async function handleSendSignupMail() {
         </div>
       </template>
       <VEmpty v-else title="未加载到统计" description="点刷新重试" />
+    </section>
+
+    <!-- 活动评价 -->
+    <section v-show="tab === 'evaluation'" class="gn-panel">
+      <EvaluationPanel @total-change="evaluationTotal = $event" />
     </section>
 
     <!-- 设置面板 -->
