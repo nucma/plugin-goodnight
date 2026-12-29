@@ -416,3 +416,188 @@ export async function updateSchedule(spec: ScheduleSpec, version?: number): Prom
     { headers: { "Content-Type": "application/json" } }
   );
 }
+
+// ===== 活动评价子系统（网站后台「晚安 → 活动评价」模块） =====
+
+const EVALUATION_URL = `${ADMIN_URL}/evaluation`;
+
+export interface RankItem {
+  name: string;
+  count: number;
+  pct: number;
+  avgComposite?: number;
+  avgRating?: number;
+}
+
+export interface EvaluationAnalytics {
+  total: number;
+  avgComposite: number;
+  avgRating: number;
+  bands: RankItem[];
+  ratingDist: RankItem[];
+  nightRank: RankItem[];
+  momentsRank: RankItem[];
+  wordsRank: RankItem[];
+  nextRank: RankItem[];
+  dailyTrend: { date: string; count: number; avgComposite: number }[];
+  scoreParts: Record<string, number>;
+  recentComments: EvaluationItem[];
+}
+
+export interface EvaluationItem {
+  id: string;
+  night: string;
+  moments: string[];
+  rating: number;
+  words: string[];
+  comment: string;
+  signature: string;
+  next: string;
+  compositeScore: number;
+  scoreParts?: Record<string, number>;
+  ip: string;
+  province: string;
+  city: string;
+  createdAt: string;
+}
+
+export interface EvaluationListResult {
+  total: number;
+  page: number;
+  size: number;
+  items: EvaluationItem[];
+}
+
+export async function getEvaluationAnalytics(group?: string): Promise<EvaluationAnalytics> {
+  const { data } = await axiosInstance.get<EvaluationAnalytics>(
+    `${EVALUATION_URL}/analytics`,
+    { params: group ? { group } : undefined }
+  );
+  return data;
+}
+
+export async function listEvaluations(params: Record<string, string | number>): Promise<EvaluationListResult> {
+  const { data } = await axiosInstance.get<EvaluationListResult>(`${EVALUATION_URL}/list`, {
+    params,
+  });
+  return data;
+}
+
+export async function exportEvaluationsCsv(group?: string): Promise<void> {
+  const { data } = await axiosInstance.get(`${EVALUATION_URL}/-/export.csv`, {
+    responseType: "blob",
+    params: group ? { group } : undefined,
+  });
+  const blob = new Blob([data], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "goodnight-evaluations.csv";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function deleteEvaluation(name: string): Promise<void> {
+  await axiosInstance.delete(`${EVALUATION_URL}/${encodeURIComponent(name)}`);
+}
+
+export interface EvaluationGroup {
+  id: string;
+  name: string;
+  createdAt: string;
+  sealedAt: string;
+  total: number;
+  avgComposite: number;
+}
+
+export interface EvaluationGroupsResult {
+  current?: EvaluationGroup;
+  sealed: EvaluationGroup[];
+}
+
+export interface EvaluationSealResult {
+  ok: boolean;
+  message: string;
+  total: number;
+  sealedId: string;
+  sealedName: string;
+  currentId: string;
+  currentName: string;
+}
+
+export async function getEvaluationGroups(): Promise<EvaluationGroupsResult> {
+  const { data } = await axiosInstance.get<EvaluationGroupsResult>(`${EVALUATION_URL}/groups`);
+  return data;
+}
+
+export async function sealEvaluationGroup(): Promise<EvaluationSealResult> {
+  const { data } = await axiosInstance.post<EvaluationSealResult>(
+    `${EVALUATION_URL}/groups/seal`
+  );
+  return data;
+}
+
+export interface EvaluationDeleteGroupResult {
+  ok: boolean;
+  message: string;
+  deleted: number;
+  groupId: string;
+}
+
+export async function deleteEvaluationGroup(groupId: string): Promise<EvaluationDeleteGroupResult> {
+  const { data } = await axiosInstance.post<EvaluationDeleteGroupResult>(
+    `${EVALUATION_URL}/groups/delete`,
+    { groupId }
+  );
+  return data;
+}
+
+export interface EvaluationFormConfig {
+  texts: Record<string, string>;
+  nights: { name: string; shortName: string; line1: string; line2: string }[];
+  moments: string[];
+  words: string[];
+  starLabels: string[];
+  nextOptions: { label: string; subtitle: string; score: number }[];
+  maxMoments: number;
+  maxWords: number;
+  commentMaxLength: number;
+  limitEnabled: boolean;
+  limitScope: "device" | "ip";
+  limitMax: number;
+}
+
+export interface EvaluationRecomputeResult {
+  total: number;
+  updated: number;
+  nextUnmatched: number;
+  message: string;
+}
+
+export async function recomputeEvaluations(): Promise<EvaluationRecomputeResult> {
+  const { data } = await axiosInstance.post<EvaluationRecomputeResult>(
+    `${EVALUATION_URL}/recompute`
+  );
+  return data;
+}
+
+export async function getEvaluationForm(): Promise<EvaluationFormConfig> {
+  const { data } = await axiosInstance.get<EvaluationFormConfig>(`${EVALUATION_URL}/form`);
+  return data;
+}
+
+export async function saveEvaluationForm(cfg: EvaluationFormConfig): Promise<EvaluationFormConfig> {
+  const { data } = await axiosInstance.put<EvaluationFormConfig>(`${EVALUATION_URL}/form`, cfg, {
+    headers: { "Content-Type": "application/json" },
+  });
+  return data;
+}
+
+export async function resetEvaluationForm(): Promise<EvaluationFormConfig> {
+  const { data } = await axiosInstance.post<EvaluationFormConfig>(`${EVALUATION_URL}/form/reset`);
+  return data;
+}
+
+export const EVALUATION_FORM_PUBLIC_URL = "/goodnightstar";

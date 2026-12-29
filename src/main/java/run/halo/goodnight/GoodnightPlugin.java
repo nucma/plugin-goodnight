@@ -65,6 +65,17 @@ public class GoodnightPlugin extends BasePlugin {
             indexSpecs.add(IndexSpecs.<SendRecord, String>single("spec.sentAt", String.class)
                 .indexFunc(r -> r.getSpec() == null ? null : trimToNull(r.getSpec().getSentAt())));
         });
+        // 活动评价：独立评价子系统，按星级/最喜爱夜晚/意愿/提交日期建索引供分析筛选。
+        schemeManager.register(Evaluation.class, indexSpecs -> {
+            indexSpecs.add(IndexSpecs.<Evaluation, Integer>single("spec.rating", Integer.class)
+                .indexFunc(e -> e.getSpec() == null ? null : e.getSpec().getRating()));
+            indexSpecs.add(IndexSpecs.<Evaluation, String>single("spec.night", String.class)
+                .indexFunc(e -> e.getSpec() == null ? null : trimToNull(e.getSpec().getNight())));
+            indexSpecs.add(IndexSpecs.<Evaluation, String>single("spec.next", String.class)
+                .indexFunc(e -> e.getSpec() == null ? null : trimToNull(e.getSpec().getNext())));
+            indexSpecs.add(IndexSpecs.<Evaluation, String>single("spec.createdAt", String.class)
+                .indexFunc(e -> e.getSpec() == null ? null : trimToNull(e.getSpec().getCreatedAt())));
+        });
         log.info("晚安计划插件已启动");
         migrateOversizedLetterBodies();
     }
@@ -105,6 +116,7 @@ public class GoodnightPlugin extends BasePlugin {
         schemeManager.unregister(Scheme.buildFromType(Unsubscribe.class));
         schemeManager.unregister(Scheme.buildFromType(GoodnightWaitlist.class));
         schemeManager.unregister(Scheme.buildFromType(SendRecord.class));
+        schemeManager.unregister(Scheme.buildFromType(Evaluation.class));
         log.info("晚安计划插件已停止");
     }
 
