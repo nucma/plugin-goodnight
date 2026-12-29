@@ -55,9 +55,9 @@ rules:
     resources: [ "plugins/evaluations" ]
     resourceNames: [ "PluginGoodnight" ]
     verbs: [ "create" ]
-  # 公开表单页面与表单文案/标签读取
+  # 公开表单页面与表单文案/标签读取、是否已达填写上限查询
   - apiGroups: [ "api.plugin.halo.run" ]
-    resources: [ "plugins/evaluation-form", "plugins/evaluation-form/page" ]
+    resources: [ "plugins/evaluation-form", "plugins/evaluation-form/page", "plugins/evaluation-form/status" ]
     resourceNames: [ "PluginGoodnight" ]
     verbs: [ "get" ]
 ---
@@ -87,7 +87,7 @@ rules:
   # 配置读取：GET /settings、GET /settings/text-labels
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "settings", "settings/text-labels", "letters", "letters/preview", "waitlist", "unsubscribes", "stats", "stats/-/failures.csv", "failures", "failures/resend",
-                 "evaluation/analytics", "evaluation/list", "evaluation/-/export.csv", "evaluation/form" ]
+                 "evaluation/analytics", "evaluation/list", "evaluation/-/export.csv", "evaluation/form", "evaluation/groups" ]
     verbs: [ "get" ]
   # 单条任务测试发信：POST /letters/{name}/test
   - apiGroups: [ "goodnight.plugin.halo.run" ]
@@ -143,10 +143,10 @@ rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "settings" ]
     verbs: [ "update" ]
-  # 表单配置保存与恢复默认：PUT /evaluation/form、POST /evaluation/form/reset
+  # 表单配置保存与恢复默认、封存分组、重算分数：PUT /evaluation/form、POST /evaluation/form/reset、POST /evaluation/groups/seal、POST /evaluation/recompute
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "evaluation/form" ]
     verbs: [ "update" ]
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "evaluation/form/reset" ]
+    resources: [ "evaluation/form/reset", "evaluation/groups/seal", "evaluation/groups/delete", "evaluation/recompute" ]
     verbs: [ "create" ]

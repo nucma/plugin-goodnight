@@ -12,6 +12,8 @@ const props = defineProps<{
   options: Option[];
   placeholder?: string;
   searchable?: boolean;
+  disabled?: boolean;
+  clearable?: boolean;
 }>();
 const emit = defineEmits<{
   (e: "update:modelValue", value: string | number | undefined): void;
@@ -34,6 +36,7 @@ const selectedLabel = computed(() => {
 });
 
 function toggle() {
+  if (props.disabled) return;
   open.value = !open.value;
   if (open.value) {
     keyword.value = "";
@@ -74,15 +77,32 @@ onBeforeUnmount(() => {
 watch(open, (v) => {
   if (!v) keyword.value = "";
 });
+watch(
+  () => props.disabled,
+  (v) => {
+    if (v) open.value = false;
+  }
+);
 </script>
 
 <template>
-  <div ref="root" class="gn-sel" :class="{ open }">
-    <button type="button" class="gn-sel-ctrl" @click="toggle">
+  <div ref="root" class="gn-sel" :class="{ open, disabled }">
+    <button
+      type="button"
+      class="gn-sel-ctrl"
+      :disabled="disabled"
+      :aria-expanded="open"
+      aria-haspopup="listbox"
+      @click="toggle"
+    >
       <span class="gn-sel-val" :class="{ ph: !selectedLabel }">
         {{ selectedLabel || placeholder || "请选择" }}
       </span>
-      <span v-if="modelValue !== undefined && modelValue !== ''" class="gn-sel-x" @click.stop="clear">×</span>
+      <span
+        v-if="clearable !== false && !disabled && modelValue !== undefined && modelValue !== ''"
+        class="gn-sel-x"
+        @click.stop="clear"
+      >×</span>
       <span class="gn-sel-caret"></span>
     </button>
     <div v-if="open" class="gn-sel-menu">
@@ -114,10 +134,12 @@ watch(open, (v) => {
 
 <style scoped>
 .gn-sel { position: relative; min-width: 0; }
+.gn-sel.disabled { opacity: .55; }
 .gn-sel-ctrl { width: 100%; height: 34px; display: flex; align-items: center; gap: 6px;
   padding: 0 30px 0 11px; border: 1px solid #d8cbec; border-radius: 7px; background: #fff;
   color: #4a3a6a; font-size: 12px; text-align: left; cursor: pointer; position: relative;
   transition: border-color .15s, box-shadow .15s; }
+.gn-sel.disabled .gn-sel-ctrl { cursor: not-allowed; background: #faf8fd; }
 .gn-sel-ctrl:hover { border-color: #b9a5d1; }
 .gn-sel.open .gn-sel-ctrl { border-color: #6d4f96; box-shadow: 0 0 0 3px rgba(109,79,150,.12); }
 .gn-sel-val { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

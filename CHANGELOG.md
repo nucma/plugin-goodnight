@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.0.52（2026-12-29）· 评价分组封存/删除、评语题放最后且选填、下拉与感谢页优化
+- 【中】评价分组：新增 `EvaluationGroupConfig` / `EvaluationGroupStore`（ConfigMap `evaluationGroups` 键，初始组 `g1`，`normalize()` 保证至少一个未封存组）与 `Evaluation.spec.groupId`；后台 `GET /evaluation/groups`、`POST /evaluation/groups/seal`（封存当前组并自动开新组）、`POST /evaluation/groups/delete`（当前组清空评价保留分组，已封存组连同记录删除），`analytics / list / export.csv` 支持 `group` 参数；填写次数上限改为按当前组统计，`limitMax=0` 表示不限制。
+- 【中】公开表单新增 `GET .../evaluation-form/status?deviceId=`，提交回执带 `groupId`；评语题（原 04）移到表单最后（题号 05）并改为选填，原意愿题提前为 04，进度条与提交校验只计 4 道必答题，后端 `validate` 允许空评语（仅校验长度上限，空评语在综合分中按短评 2 分计）；空评语时感谢页/回执隐藏引用块与“想说的话”行。
+- 【中】提交成功改为全屏感谢页（“祝你 2027 年，事事顺遂”），移除“再写一封/返回修改”，提交后锁定表单；已提交且达到上限时重新打开页面直接还原已收讫状态；感谢页标题/页脚与评语改为系统楷体栈，修复手写字体字形怪异与用户输入缺字混字体问题；04 题署名一行、字数统计移到输入框上方。
+- 【小】后台「活动评价」：分组栏（当前组/已封存组切换、删除本组/删除该封存组二次确认）、筛选与限制方式下拉统一 `GnSelect`（支持 `disabled / clearable` 与 aria 属性）、补充综合分数计算与意愿分布说明、“重新统计”更名“重算分数”、最新摘选过滤空评语、明细表/详情空评语显示“（未填写评语）”；`roleTemplate.yaml` 补分组与状态接口权限。
+- 【小】验证：`./gradlew build` 成功，`pnpm typecheck` 仅剩历史无关告警；本地 Halo 实测空评语提交 200（评语分项 2 分，综合分 87.8；长评语 5 分、90.8）、限次 0 不限制、封存/删除分组、状态接口与表单页面顺序（04 意愿 → 05 评语选填，进度 /4）均通过，测试数据已清理。
+
 ## 0.0.51（2026-12-28）· 活动评价子系统上线，评价表单后台可改
 - 【中】新增「活动评价」：独立 CRD `Evaluation`（`goodnight.plugin.halo.run/v1alpha1`，含 `spec.rating/night/next/createdAt` 索引）+ 匿名公开提交接口 `POST /apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/evaluations`（每 IP 每分钟 3 次限流、IP 省市归属、服务端综合分 0–100）；后台「晚安 → 活动评价」页签含综合分 KPI、星级/意愿/夜晚/瞬间/温度词分布、每日趋势、最新评语、筛选分页详情、CSV 导出与删除。
 - 【中】评价表单配置化：文案（36 项）、五晚标签、瞬间标签、温度词、星级标签、意愿选项与上限存插件 ConfigMap `evaluationForm` 键，后台「活动评价 → 表单配置」可改、可增删、可恢复默认，保存后公开表单与评分规则即时生效；`EvaluationFormConfig.normalize()` 做范围与默认值兜底。

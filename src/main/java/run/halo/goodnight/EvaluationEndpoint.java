@@ -29,7 +29,8 @@ import run.halo.app.plugin.ApiVersion;
  * <ul>
  *   <li>GET  /plugins/PluginGoodnight/evaluation-form/page → 评价表单页面</li>
  *   <li>GET  /plugins/PluginGoodnight/evaluation-form      → 表单可编辑文案与选项标签</li>
- *   <li>POST /plugins/PluginGoodnight/evaluations          → 校验 + 限流 + 服务端计分 + 落库</li>
+ *   <li>GET  /plugins/PluginGoodnight/evaluation-form/status?deviceId= → 当前设备是否已达填写上限</li>
+ *   <li>POST /plugins/PluginGoodnight/evaluations          → 校验 + 限流 + 限次 + 服务端计分 + 落库</li>
  * </ul>
  *
  * <p>评价的综合分数分析与数据明细由网站后台「晚安 → 活动评价」模块展示，不单独做后台。</p>
@@ -67,6 +68,9 @@ public class EvaluationEndpoint implements CustomEndpoint {
             .GET("/plugins/PluginGoodnight/evaluation-form", this::formConfig,
                 builder -> builder.operationId("GetGoodnightEvaluationFormConfig")
                     .description("读取活动评价表单文案与选项标签").tag(tag))
+            .GET("/plugins/PluginGoodnight/evaluation-form/status", this::formStatus,
+                builder -> builder.operationId("GetGoodnightEvaluationFormStatus")
+                    .description("查询当前设备/IP 是否已达填写次数上限").tag(tag))
             .POST("/plugins/PluginGoodnight/evaluations", this::submit,
                 builder -> builder.operationId("CreateGoodnightEvaluation")
                     .description("提交晚安计划活动评价（公开，服务端计算综合分数）").tag(tag))
@@ -97,6 +101,23 @@ public class EvaluationEndpoint implements CustomEndpoint {
             .contentType(MediaType.APPLICATION_JSON).bodyValue(cfg));
     }
 
+    /** 公开查询：当前设备 / IP 在当前分组里是否还能填写（只返回布尔与上限提示，不泄露数据）。 */
+    private Mono<ServerResponse> formStatus(ServerRequest request) {
+        var ip = ClientIpUtils.of(request);
+        var deviceId = request.queryParam("deviceId").orElse("");
+        return formStore.get().flatMap(cfg -> service.limitReached(cfg, ip, deviceId)
+            .map(reached -> {
+                var out = new LinkedHashMap<String, Object>();
+                out.put("limitReached", reached);
+                out.put("limitEnabled", cfg.isLimitEnabled());
+                out.put("limitMax", cfg.getLimitMax());
+                out.put("limitMessage", reached ? service.limitMessage(cfg, deviceId) : "");
+                return out;
+            })
+            .flatMap(data -> ServerResponse.ok()
+                .contentType(MediaType.APPLICATION_JSON).bodyValue(data)));
+    }
+
     private Mono<ServerResponse> submit(ServerRequest request) {
         var ip = ClientIpUtils.of(request);
         return withRateLimit(request, formStore.get()
@@ -108,23 +129,32 @@ public class EvaluationEndpoint implements CustomEndpoint {
                     } catch (IllegalArgumentException ex) {
                         return badRequest(ex.getMessage());
                     }
-                    return ipLocationService.locate(ip)
-                        .defaultIfEmpty(new IpLocationService.Location("", ""))
-                        .flatMap(loc -> {
-                            var entity = service.toEntity(valid, cfg, ip,
-                                loc == null ? "" : loc.province(), loc == null ? "" : loc.city());
-                            return Mono.defer(() -> service.persist(entity))
-                                .flatMap(saved -> {
-                                    var view = EvaluationService.view(saved);
-                                    var receipt = new LinkedHashMap<String, Object>();
-                                    receipt.put("id", view.get("id"));
-                                    receipt.put("compositeScore", view.get("compositeScore"));
-                                    receipt.put("scoreParts", view.get("scoreParts"));
-                                    receipt.put("createdAt", view.get("createdAt"));
-                                    receipt.put("message", cfg.text("receiptThanks"));
-                                    return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                                        .bodyValue(receipt);
-                                });
+                    return service.limitReached(cfg, ip, valid.deviceId())
+                        .flatMap(reached -> {
+                            if (reached) {
+                                return ServerResponse.status(400).contentType(MediaType.APPLICATION_JSON)
+                                    .bodyValue(new ErrorResponse(service.limitMessage(cfg, valid.deviceId())));
+                            }
+                            return ipLocationService.locate(ip)
+                                .defaultIfEmpty(new IpLocationService.Location("", ""))
+                                .flatMap(loc -> service.currentGroupId().flatMap(groupId -> {
+                                    var entity = service.toEntity(valid, cfg, ip,
+                                        loc == null ? "" : loc.province(), loc == null ? "" : loc.city(),
+                                        groupId);
+                                    return Mono.defer(() -> service.persist(entity))
+                                        .flatMap(saved -> {
+                                            var view = EvaluationService.view(saved);
+                                            var receipt = new LinkedHashMap<String, Object>();
+                                            receipt.put("id", view.get("id"));
+                                            receipt.put("compositeScore", view.get("compositeScore"));
+                                            receipt.put("scoreParts", view.get("scoreParts"));
+                                            receipt.put("createdAt", view.get("createdAt"));
+                                            receipt.put("groupId", view.get("groupId"));
+                                            receipt.put("message", cfg.text("receiptThanks"));
+                                            return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                                                .bodyValue(receipt);
+                                        });
+                                }));
                         });
                 })))
             .onErrorResume(IllegalArgumentException.class, e -> badRequest(e.getMessage()));

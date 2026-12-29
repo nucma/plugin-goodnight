@@ -30,6 +30,10 @@ public class EvaluationFormConfig {
     private int maxMoments = 3;
     private int maxWords = 2;
     private int commentMaxLength = 240;
+    /** 填写次数限制：开关、按设备（device）或按 IP（ip）、最多可填写次数。 */
+    private boolean limitEnabled = true;
+    private String limitScope = "device";
+    private int limitMax = 1;
 
     @Data
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -67,21 +71,23 @@ public class EvaluationFormConfig {
         Map.entry("q3Title", "03 题目"),
         Map.entry("q3Hint", "03 说明"),
         Map.entry("q3WordsLabel", "03 温度词小标题"),
-        Map.entry("q4Title", "04 题目"),
-        Map.entry("q4Hint", "04 说明"),
-        Map.entry("q4CommentLabel", "04 评语输入框标签"),
-        Map.entry("q4CommentPlaceholder", "04 评语占位提示"),
-        Map.entry("q4SignatureLabel", "04 署名标签"),
-        Map.entry("q4SignaturePlaceholder", "04 署名占位提示"),
-        Map.entry("q5Title", "05 题目"),
+        Map.entry("q4Title", "评语题目（题号 05，排最后）"),
+        Map.entry("q4Hint", "评语说明（题号 05，选填）"),
+        Map.entry("q4CommentLabel", "评语输入框标签"),
+        Map.entry("q4CommentPlaceholder", "评语占位提示"),
+        Map.entry("q4SignatureLabel", "署名标签"),
+        Map.entry("q4SignaturePlaceholder", "署名占位提示"),
+        Map.entry("q5Title", "意愿题目（题号 04）"),
         Map.entry("submitLabel", "提交按钮文字"),
         Map.entry("resetLabel", "重填按钮文字"),
         Map.entry("signoffHand", "页尾手写句"),
         Map.entry("signoffEn", "页尾英文"),
-        Map.entry("receiptTag", "回执顶部标签"),
-        Map.entry("receiptTitle", "回执标题"),
-        Map.entry("receiptThanks", "回执感谢语"),
-        Map.entry("receiptDemoNote", "本地演示回执提示"),
+        Map.entry("thanksBadge", "提交成功页顶部标签"),
+        Map.entry("thanksTitle", "提交成功页祝福标题"),
+        Map.entry("thanksLine", "提交成功页祝福正文"),
+        Map.entry("thanksFoot", "提交成功页页脚（提示已收讫）"),
+        Map.entry("receiptThanks", "回执感谢语（接口返回）"),
+        Map.entry("receiptDemoNote", "本地演示提示"),
         Map.entry("formIncomplete", "未填完提示"),
         Map.entry("tempPending", "未点星提示"),
         Map.entry("maxMomentsHint", "超出瞬间上限提示")
@@ -106,7 +112,7 @@ public class EvaluationFormConfig {
         Map.entry("q3Hint", "点亮灯火，再挑一两个形容它的词"),
         Map.entry("q3WordsLabel", "用一个词形容它"),
         Map.entry("q4Title", "写一句，留给晚安计划"),
-        Map.entry("q4Hint", "夸奖、建议、想说的话，都欢迎"),
+        Map.entry("q4Hint", "夸奖、建议、想说的话，都欢迎；选填，可以不写"),
         Map.entry("q4CommentLabel", "你的评价"),
         Map.entry("q4CommentPlaceholder", "比如：第一晚让我和过去和解了，谢谢你们陪我走过这五夜……"),
         Map.entry("q4SignatureLabel", "署名"),
@@ -116,10 +122,14 @@ public class EvaluationFormConfig {
         Map.entry("resetLabel", "重填"),
         Map.entry("signoffHand", "愿今晚的你，与明天温柔相逢"),
         Map.entry("signoffEn", "GOODNIGHT PROJECT · 05 / 05"),
+        Map.entry("thanksBadge", "回执 · 已封存"),
+        Map.entry("thanksTitle", "祝你 2027 年，事事顺遂"),
+        Map.entry("thanksLine", "谢谢你把五夜的温度写给我们，愿新的一年，心里有光，夜里好眠。"),
+        Map.entry("thanksFoot", "已收讫 · 无需再次填写 · 晚安"),
         Map.entry("receiptTag", "GOODNIGHT RECEIPT · NO.05"),
         Map.entry("receiptTitle", "收讫 · 新生"),
         Map.entry("receiptThanks", "评价已收讫，谢谢你把五夜的温度写给我们"),
-        Map.entry("receiptDemoNote", "本地演示回执 · 不自动上传"),
+        Map.entry("receiptDemoNote", "本地演示 · 不自动上传"),
         Map.entry("formIncomplete", "还有未完成的题目，补齐后再封存吧"),
         Map.entry("tempPending", "待选"),
         Map.entry("maxMomentsHint", "最多选 3 个，先取消一个吧")
@@ -169,6 +179,9 @@ public class EvaluationFormConfig {
         cfg.setMaxMoments(3);
         cfg.setMaxWords(2);
         cfg.setCommentMaxLength(240);
+        cfg.setLimitEnabled(true);
+        cfg.setLimitScope("device");
+        cfg.setLimitMax(1);
         return cfg;
     }
 
@@ -187,6 +200,9 @@ public class EvaluationFormConfig {
         out.setMaxMoments(getSafeMaxMoments());
         out.setMaxWords(getSafeMaxWords());
         out.setCommentMaxLength(Math.max(20, Math.min(1000, commentMaxLength <= 0 ? 240 : commentMaxLength)));
+        out.setLimitEnabled(limitEnabled);
+        out.setLimitScope("ip".equalsIgnoreCase(clean(limitScope)) ? "ip" : "device");
+        out.setLimitMax(Math.max(0, Math.min(50, limitMax)));
 
         var nightsOut = new ArrayList<NightOption>();
         if (nights != null) {
@@ -253,6 +269,11 @@ public class EvaluationFormConfig {
     public String text(String key) {
         var v = texts == null ? null : texts.get(key);
         return v == null ? DEFAULT_TEXTS.getOrDefault(key, "") : v;
+    }
+
+    /** 填写次数限制是否按 IP（否则按设备，设备标识为空时回落 IP）。 */
+    public boolean limitIsIp() {
+        return "ip".equalsIgnoreCase(limitScope);
     }
 
     private int getSafeMaxMoments() {

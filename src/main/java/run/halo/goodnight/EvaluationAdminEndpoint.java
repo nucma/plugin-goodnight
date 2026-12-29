@@ -19,13 +19,17 @@ import run.halo.app.plugin.ApiVersion;
  * 活动评价后台动作端点（走 Halo 网站后台登录权限，由 roleTemplate.yaml 控制）：
  *
  * <ul>
- *   <li>GET    /evaluation/analytics     → 综合分数分析与多维统计</li>
- *   <li>GET    /evaluation/list          → 分页查看大家填写的评价数据</li>
- *   <li>GET    /evaluation/-/export.csv  → 导出全部评价 CSV</li>
+ *   <li>GET    /evaluation/analytics     → 综合分数分析与多维统计（?group= 指定分组，缺省为当前组）</li>
+ *   <li>GET    /evaluation/list          → 分页查看大家填写的评价数据（?group= 同上）</li>
+ *   <li>GET    /evaluation/-/export.csv  → 导出指定分组评价 CSV</li>
  *   <li>DELETE /evaluation/{name}        → 删除单条评价</li>
+ *   <li>GET    /evaluation/groups        → 当前组与已封存组列表</li>
+ *   <li>POST   /evaluation/groups/seal   → 封存当前组并开启新的一组（不删除数据）</li>
+ *   <li>POST   /evaluation/groups/delete → 删除整组评价（已封存组连同分组记录一并移除）</li>
  *   <li>GET    /evaluation/form          → 读取表单可编辑文案与标签</li>
  *   <li>PUT    /evaluation/form          → 保存表单可编辑文案与标签</li>
  *   <li>POST   /evaluation/form/reset    → 恢复默认表单配置</li>
+ *   <li>POST   /evaluation/recompute     → 按当前表单配置重新核算全部评价分数</li>
  * </ul>
  *
  * <p>路径用单数 evaluation，避开评价 CRD 复数 evaluations 的核心 CRUD 路由，否则会被
@@ -62,6 +66,15 @@ public class EvaluationAdminEndpoint implements CustomEndpoint {
             .DELETE("/evaluation/{name}", this::delete,
                 builder -> builder.operationId("DeleteGoodnightEvaluation")
                     .description("删除单条活动评价").tag(tag))
+            .GET("/evaluation/groups", this::groups,
+                builder -> builder.operationId("ListGoodnightEvaluationGroups")
+                    .description("当前组与已封存组列表").tag(tag))
+            .POST("/evaluation/groups/seal", this::sealGroup,
+                builder -> builder.operationId("SealGoodnightEvaluationGroup")
+                    .description("封存当前组并开启新的一组（不删除数据）").tag(tag))
+            .POST("/evaluation/groups/delete", this::deleteGroup,
+                builder -> builder.operationId("DeleteGoodnightEvaluationGroup")
+                    .description("删除整组评价（已封存组连同分组记录一并移除）").tag(tag))
             .GET("/evaluation/form", this::getForm,
                 builder -> builder.operationId("GetGoodnightEvaluationFormConfig")
                     .description("读取表单可编辑文案与选项标签").tag(tag))
@@ -71,12 +84,16 @@ public class EvaluationAdminEndpoint implements CustomEndpoint {
             .POST("/evaluation/form/reset", this::resetForm,
                 builder -> builder.operationId("ResetGoodnightEvaluationFormConfig")
                     .description("恢复默认表单配置").tag(tag))
+            .POST("/evaluation/recompute", this::recompute,
+                builder -> builder.operationId("RecomputeGoodnightEvaluations")
+                    .description("按当前表单配置重新统计全部评价分数").tag(tag))
             .build();
     }
 
     private Mono<ServerResponse> analytics(ServerRequest request) {
+        var group = request.queryParam("group").orElse("");
         return formStore.get()
-            .flatMap(cfg -> service.analytics(cfg))
+            .flatMap(cfg -> service.analytics(cfg, group))
             .flatMap(data -> ServerResponse.ok()
                 .contentType(MediaType.APPLICATION_JSON).bodyValue(data));
     }
@@ -90,12 +107,34 @@ public class EvaluationAdminEndpoint implements CustomEndpoint {
     }
 
     private Mono<ServerResponse> exportCsv(ServerRequest request) {
-        return service.csv().flatMap(csv -> ServerResponse.ok()
+        var group = request.queryParam("group").orElse("");
+        return service.exportCsv(group).flatMap(csv -> ServerResponse.ok()
             .header(HttpHeaders.CONTENT_DISPOSITION,
                 "attachment; filename=goodnight-evaluations.csv")
             .contentType(MediaType.parseMediaType("text/csv;charset=UTF-8"))
             .bodyValue(csv));
     }
+
+    private Mono<ServerResponse> groups(ServerRequest request) {
+        return service.groups().flatMap(data -> ServerResponse.ok()
+            .contentType(MediaType.APPLICATION_JSON).bodyValue(data));
+    }
+
+    private Mono<ServerResponse> sealGroup(ServerRequest request) {
+        return service.seal().flatMap(data -> ServerResponse.ok()
+            .contentType(MediaType.APPLICATION_JSON).bodyValue(data));
+    }
+
+    private Mono<ServerResponse> deleteGroup(ServerRequest request) {
+        return request.bodyToMono(GroupRequest.class)
+            .defaultIfEmpty(new GroupRequest(""))
+            .map(body -> body == null || body.groupId() == null ? "" : body.groupId())
+            .flatMap(service::deleteGroup)
+            .flatMap(data -> ServerResponse.ok()
+                .contentType(MediaType.APPLICATION_JSON).bodyValue(data));
+    }
+
+    public record GroupRequest(String groupId) {}
 
     private Mono<ServerResponse> delete(ServerRequest request) {
         var name = request.pathVariable("name");
@@ -122,5 +161,12 @@ public class EvaluationAdminEndpoint implements CustomEndpoint {
         return formStore.save(EvaluationFormConfig.defaults())
             .flatMap(cfg -> ServerResponse.ok()
                 .contentType(MediaType.APPLICATION_JSON).bodyValue(cfg));
+    }
+
+    private Mono<ServerResponse> recompute(ServerRequest request) {
+        return formStore.get()
+            .flatMap(service::recompute)
+            .flatMap(result -> ServerResponse.ok()
+                .contentType(MediaType.APPLICATION_JSON).bodyValue(result));
     }
 }

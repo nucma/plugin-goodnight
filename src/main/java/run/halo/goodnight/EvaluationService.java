@@ -46,6 +46,7 @@ public class EvaluationService {
     private static final Pattern SAFE_TEXT = Pattern.compile("[\\p{Cntrl}]");
 
     private final ReactiveExtensionClient client;
+    private final EvaluationGroupStore groupStore;
 
     public record Request(
         String night,
@@ -81,8 +82,9 @@ public class EvaluationService {
             throw new IllegalArgumentException("最多选 " + conf.getMaxWords() + " 个温度词");
         }
         var comment = clean(raw.comment());
-        if (comment.isEmpty() || comment.length() > conf.getCommentMaxLength()) {
-            throw new IllegalArgumentException("请写下不超过 " + conf.getCommentMaxLength() + " 字的评价");
+        // 评语为选填：允许留空，只限制最大长度
+        if (comment.length() > conf.getCommentMaxLength()) {
+            throw new IllegalArgumentException("评价最多 " + conf.getCommentMaxLength() + " 字");
         }
         var signature = clean(raw.signature());
         if (signature.length() > 20) {
@@ -102,20 +104,66 @@ public class EvaluationService {
 
     /** 服务端计算综合分数与分项（总分恒为 100 分制，权重随后台配置选项数归一化）。 */
     public Evaluation.ScoreParts score(Request req, EvaluationFormConfig cfg) {
+        return computeScore(req.rating(), req.moments().size(), req.words().size(),
+            req.comment(), req.next(), cfg);
+    }
+
+    /** 按原始字段计算分项：提交与「重新统计」共用同一套公式，确保历史数据可随时重算。 */
+    private Evaluation.ScoreParts computeScore(Integer rating, int momentCount, int wordCount,
+                                               String comment, String next, EvaluationFormConfig cfg) {
         var conf = cfg == null ? EvaluationFormConfig.defaults() : cfg;
         var parts = new Evaluation.ScoreParts();
-        parts.setRating(req.rating() * 12.0);
-        var opt = conf.nextOption(req.next());
+        parts.setRating((rating == null ? 0 : rating) * 12.0);
+        var opt = conf.nextOption(nz(next));
         parts.setNext(opt == null ? 0.0 : opt.getScore());
-        parts.setMoments(Math.min(req.moments().size(), conf.getMaxMoments())
+        parts.setMoments(Math.min(Math.max(0, momentCount), conf.getMaxMoments())
             * (10.0 / conf.getMaxMoments()));
-        parts.setWords(Math.min(req.words().size(), conf.getMaxWords())
+        parts.setWords(Math.min(Math.max(0, wordCount), conf.getMaxWords())
             * (5.0 / conf.getMaxWords()));
-        int len = req.comment().length();
+        int len = nz(comment).length();
         int longAt = Math.max(10, Math.round(conf.getCommentMaxLength() * 0.125f));
         int midAt = Math.max(4, Math.round(conf.getCommentMaxLength() * 0.05f));
         parts.setComment(len >= longAt ? 5.0 : (len >= midAt ? 3.5 : 2.0));
         return parts;
+    }
+
+    /** 是否已达到「同一设备 / 同一 IP 最多填写 N 次」的上限（只在开启限制、上限 > 0 时生效，按当前分组计数）。 */
+    public Mono<Boolean> limitReached(EvaluationFormConfig cfg, String ip, String deviceId) {
+        var conf = cfg == null ? EvaluationFormConfig.defaults() : cfg;
+        if (!conf.isLimitEnabled() || conf.getLimitMax() <= 0) {
+            return Mono.just(false);
+        }
+        boolean byDevice = !conf.limitIsIp() && deviceId != null && !deviceId.isBlank();
+        var key = byDevice ? deviceId.trim() : nz(ip);
+        if (key.isBlank()) {
+            return Mono.just(false);
+        }
+        int max = conf.getLimitMax();
+        return groupStore.get()
+            .flatMap(gcfg -> {
+                var groupId = gcfg.currentId();
+                return listAll()
+                    .filter(e -> e.getSpec() != null && inGroup(e, groupId))
+                    .filter(e -> {
+                        var s = e.getSpec();
+                        return byDevice ? key.equals(nz(s.getDeviceId())) : key.equals(nz(s.getIp()));
+                    })
+                    .count()
+                    .map(count -> count >= max);
+            });
+    }
+
+    /** 超限时的提示文案（区分设备 / 网络）。 */
+    public String limitMessage(EvaluationFormConfig cfg, String deviceId) {
+        var conf = cfg == null ? EvaluationFormConfig.defaults() : cfg;
+        boolean byDevice = !conf.limitIsIp() && deviceId != null && !deviceId.isBlank();
+        int max = conf.getLimitMax();
+        if (max <= 0) {
+            return "当前未开启填写次数限制";
+        }
+        return byDevice
+            ? "这台设备最多填写 " + max + " 次，已达上限"
+            : "当前网络（同一 IP）最多填写 " + max + " 次，已达上限";
     }
 
     public static double composite(Evaluation.ScoreParts p) {
@@ -127,7 +175,7 @@ public class EvaluationService {
     }
 
     public Evaluation toEntity(Request req, EvaluationFormConfig cfg,
-                               String ip, String province, String city) {
+                               String ip, String province, String city, String groupId) {
         var now = Instant.now();
         var parts = score(req, cfg);
         var entity = new Evaluation();
@@ -149,6 +197,8 @@ public class EvaluationService {
         spec.setProvince(province);
         spec.setCity(city);
         spec.setDeviceId(req.deviceId());
+        spec.setGroupId(groupId == null || groupId.isBlank()
+            ? EvaluationGroupConfig.INITIAL_GROUP_ID : groupId);
         spec.setCreatedAt(TIME.format(now));
         entity.setSpec(spec);
         return entity;
@@ -166,10 +216,246 @@ public class EvaluationService {
         return client.fetch(Evaluation.class, name).flatMap(client::delete);
     }
 
-    /** 综合分数分析总览：总分/均分/分布/各维度排行/每日趋势/最近评语。 */
-    public Mono<Map<String, Object>> analytics(EvaluationFormConfig cfg) {
+    /**
+     * 重新统计：按当前表单配置（星级权重、瞬间/词语上限、意愿分值、评语长度档）重算全部评价的
+     * compositeScore 与 scoreParts 并写回。改了配置或新增数据后都可以重跑，幂等。
+     * 返回 total（总条数）/ updated（实际改动条数）/ nextUnmatched（意愿标签在当前配置里找不到的条数）。
+     */
+    public Mono<Map<String, Object>> recompute(EvaluationFormConfig cfg) {
         var conf = cfg == null ? EvaluationFormConfig.defaults() : cfg;
-        return listAll().collectList().map(all -> buildAnalytics(all, conf));
+        int[] counts = new int[3];
+        return listAll()
+            .filter(e -> e.getSpec() != null)
+            .concatMap(e -> {
+                counts[0]++;
+                var s = e.getSpec();
+                var parts = computeScore(s.getRating(),
+                    s.getMoments() == null ? 0 : s.getMoments().size(),
+                    s.getWords() == null ? 0 : s.getWords().size(),
+                    nz(s.getComment()), nz(s.getNext()), conf);
+                double score = composite(parts);
+                if (conf.nextOption(nz(s.getNext())) == null) {
+                    counts[2]++;
+                }
+                var old = s.getScoreParts();
+                boolean changed = s.getCompositeScore() == null
+                    || Math.abs(s.getCompositeScore() - score) > 1e-9
+                    || old == null
+                    || Math.abs(old.getRating() - parts.getRating()) > 1e-9
+                    || Math.abs(old.getNext() - parts.getNext()) > 1e-9
+                    || Math.abs(old.getMoments() - parts.getMoments()) > 1e-9
+                    || Math.abs(old.getWords() - parts.getWords()) > 1e-9
+                    || Math.abs(old.getComment() - parts.getComment()) > 1e-9;
+                if (!changed) {
+                    return Mono.just(true);
+                }
+                s.setScoreParts(parts);
+                s.setCompositeScore(score);
+                counts[1]++;
+                return client.update(e).thenReturn(true);
+            })
+            .then(Mono.fromSupplier(() -> {
+                var out = new LinkedHashMap<String, Object>();
+                out.put("total", counts[0]);
+                out.put("updated", counts[1]);
+                out.put("nextUnmatched", counts[2]);
+                out.put("message", counts[1] == 0
+                    ? "已按当前配置核对全部评价，分数无变化"
+                    : "已重新统计，共更新 " + counts[1] + " 条评价");
+                return out;
+            }));
+    }
+
+    /** 当前分组 id（新提交的评价记入这一组）。 */
+    public Mono<String> currentGroupId() {
+        return groupStore.get().map(EvaluationGroupConfig::currentId);
+    }
+
+    /** 分组列表：当前组 + 已封存组（含每组条数与平均综合分）。 */
+    public Mono<Map<String, Object>> groups() {
+        return groupStore.get().flatMap(gcfg -> listAll().collectList().map(all -> {
+            var counts = new LinkedHashMap<String, Integer>();
+            var sums = new LinkedHashMap<String, Double>();
+            for (var e : all) {
+                if (e == null || e.getSpec() == null) continue;
+                var gid = groupOf(e);
+                counts.merge(gid, 1, Integer::sum);
+                var c = e.getSpec().getCompositeScore();
+                sums.merge(gid, c == null ? 0.0 : c, Double::sum);
+            }
+            var sealedRows = new ArrayList<Map<String, Object>>();
+            Map<String, Object> currentRow = null;
+            var curId = gcfg.currentId();
+            for (var g : gcfg.getGroups()) {
+                var row = groupView(g, counts.getOrDefault(g.getId(), 0),
+                    sums.getOrDefault(g.getId(), 0.0));
+                if (g.getId().equals(curId)) {
+                    currentRow = row;
+                } else {
+                    sealedRows.add(row);
+                }
+            }
+            if (currentRow == null) {
+                currentRow = groupView(gcfg.current(), counts.getOrDefault(curId, 0),
+                    sums.getOrDefault(curId, 0.0));
+            }
+            var out = new LinkedHashMap<String, Object>();
+            out.put("current", currentRow);
+            out.put("sealed", sealedRows);
+            return out;
+        }));
+    }
+
+    /**
+     * 封存当前组：把当前组标记为已封存并追加新的一组，之后的评价属于新的一组，
+     * 统计与填写次数都从新组重新开始。不会删除任何数据。
+     */
+    public Mono<Map<String, Object>> seal() {
+        return groupStore.get().flatMap(gcfg -> {
+            var cur = gcfg.current();
+            if (cur == null) {
+                return Mono.just(sealResult(false, "当前分组为空", null, null, 0));
+            }
+            return listAll()
+                .filter(e -> e.getSpec() != null && inGroup(e, cur.getId()))
+                .count()
+                .flatMap(count -> {
+                    if (count <= 0) {
+                        return Mono.just(sealResult(false,
+                            "当前组「" + cur.getName() + "」还没有评价数据，无需封存", cur, null, 0));
+                    }
+                    var now = TIME.format(Instant.now());
+                    int total = count.intValue();
+                    cur.setSealedAt(now);
+                    var next = new EvaluationGroupConfig.Group();
+                    next.setId(EvaluationGroupConfig.nextId(gcfg.getGroups()));
+                    next.setName("第 " + (gcfg.getGroups().size() + 1) + " 组");
+                    next.setCreatedAt(now);
+                    next.setSealedAt("");
+                    gcfg.getGroups().add(next);
+                    return groupStore.save(gcfg).thenReturn(sealResult(true,
+                        "已封存「" + cur.getName() + "」（" + total + " 份评价），之后的评价将记入「"
+                            + next.getName() + "」，填写次数也从新组重新计算",
+                        cur, next, total));
+                });
+        });
+    }
+
+    /**
+     * 删除整组评价：已封存组连同分组记录一起移除；当前组只清空其评价、分组仍保留用于继续接收新评价。
+     * 不会影响其他分组的数据。
+     */
+    public Mono<Map<String, Object>> deleteGroup(String groupId) {
+        return groupStore.get().flatMap(gcfg -> {
+            var target = resolveGroup(gcfg, groupId);
+            EvaluationGroupConfig.Group group = null;
+            for (var g : gcfg.getGroups()) {
+                if (g != null && target.equals(g.getId())) {
+                    group = g;
+                    break;
+                }
+            }
+            if (group == null) {
+                return Mono.just(deleteGroupResult(false, "未找到该分组", 0, target));
+            }
+            final var g = group;
+            boolean isCurrent = target.equals(gcfg.currentId());
+            return listAll()
+                .filter(e -> e.getSpec() != null && inGroup(e, target))
+                .concatMap(e -> client.delete(e).thenReturn(1))
+                .count()
+                .flatMap(count -> {
+                    int n = count.intValue();
+                    if (isCurrent) {
+                        return Mono.just(deleteGroupResult(true,
+                            n == 0 ? "当前组「" + g.getName() + "」没有评价数据"
+                                : "已删除当前组「" + g.getName() + "」的 " + n + " 份评价（当前组保留，可继续填写）",
+                            n, target));
+                    }
+                    gcfg.getGroups().removeIf(x -> x != null && target.equals(x.getId()));
+                    return groupStore.save(gcfg).thenReturn(deleteGroupResult(true,
+                        n == 0 ? "已删除已封存组「" + g.getName() + "」"
+                            : "已删除已封存组「" + g.getName() + "」及其中 " + n + " 份评价",
+                        n, target));
+                });
+        });
+    }
+
+    private static Map<String, Object> deleteGroupResult(boolean ok, String message, int deleted,
+                                                         String groupId) {
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", ok);
+        out.put("message", message);
+        out.put("deleted", deleted);
+        out.put("groupId", groupId == null ? "" : groupId);
+        return out;
+    }
+
+    private static Map<String, Object> sealResult(boolean ok, String message,
+                                                  EvaluationGroupConfig.Group sealed,
+                                                  EvaluationGroupConfig.Group current, int total) {
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", ok);
+        out.put("message", message);
+        out.put("total", total);
+        out.put("sealedId", sealed == null ? "" : nz(sealed.getId()));
+        out.put("sealedName", sealed == null ? "" : nz(sealed.getName()));
+        out.put("currentId", current == null ? "" : nz(current.getId()));
+        out.put("currentName", current == null ? "" : nz(current.getName()));
+        return out;
+    }
+
+    private static Map<String, Object> groupView(EvaluationGroupConfig.Group g, int total, double sum) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("id", g == null ? EvaluationGroupConfig.INITIAL_GROUP_ID : nz(g.getId()));
+        m.put("name", g == null ? "第 1 组" : nz(g.getName()));
+        m.put("createdAt", g == null ? "" : nz(g.getCreatedAt()));
+        m.put("sealedAt", g == null ? "" : nz(g.getSealedAt()));
+        m.put("total", total);
+        m.put("avgComposite", total == 0 ? 0.0 : round1(sum / total));
+        return m;
+    }
+
+    /** 评价所属分组：历史数据（无 groupId）归入第 1 组 g1。 */
+    public static String groupOf(Evaluation e) {
+        var s = e == null ? null : e.getSpec();
+        var gid = s == null ? "" : nz(s.getGroupId()).trim();
+        return gid.isEmpty() ? EvaluationGroupConfig.INITIAL_GROUP_ID : gid;
+    }
+
+    private static boolean inGroup(Evaluation e, String groupId) {
+        return groupId != null && !groupId.isBlank() && groupId.equals(groupOf(e));
+    }
+
+    private static String resolveGroup(EvaluationGroupConfig gcfg, String requested) {
+        var req = requested == null ? "" : requested.trim();
+        if (req.isEmpty() || "current".equalsIgnoreCase(req)) {
+            return gcfg.currentId();
+        }
+        return req;
+    }
+
+    private static List<Evaluation> filterGroup(List<Evaluation> all, String groupId) {
+        var out = new ArrayList<Evaluation>();
+        if (all == null) {
+            return out;
+        }
+        for (var e : all) {
+            if (e != null && e.getSpec() != null && inGroup(e, groupId)) {
+                out.add(e);
+            }
+        }
+        return out;
+    }
+
+    /** 综合分数分析总览（指定分组，留空为当前组）：总分/均分/分布/各维度排行/每日趋势/最近评语。 */
+    public Mono<Map<String, Object>> analytics(EvaluationFormConfig cfg, String groupId) {
+        var conf = cfg == null ? EvaluationFormConfig.defaults() : cfg;
+        return groupStore.get().flatMap(gcfg -> {
+            var target = resolveGroup(gcfg, groupId);
+            return listAll().collectList()
+                .map(all -> buildAnalytics(filterGroup(all, target), conf));
+        });
     }
 
     private Map<String, Object> buildAnalytics(List<Evaluation> all, EvaluationFormConfig conf) {
@@ -293,7 +579,7 @@ public class EvaluationService {
         return out;
     }
 
-    /** 分页明细：支持按夜晚/星级/意愿筛选、评语与署名关键词检索、按时间或分数排序。 */
+    /** 分页明细（指定分组，留空为当前组）：支持按夜晚/星级/意愿筛选、评语与署名关键词检索、按时间或分数排序。 */
     public Mono<Map<String, Object>> list(Map<String, String> query) {
         int page = parseInt(query.get("page"), 1, 1, 10000);
         int size = parseInt(query.get("size"), 20, 1, 100);
@@ -303,12 +589,16 @@ public class EvaluationService {
         var ratingStr = nz(query.get("rating"));
         Integer rating = ratingStr.isBlank() ? null : parseInt(ratingStr, 0, 1, 5);
         var sort = nz(query.get("sort"));
+        var group = nz(query.get("group"));
 
-        return listAll().collectList().map(all -> {
+        return groupStore.get().flatMap(gcfg -> {
+            var target = resolveGroup(gcfg, group);
+            return listAll().collectList().map(all -> {
             var filtered = new ArrayList<Evaluation>();
             for (var e : all) {
                 var s = e.getSpec();
                 if (s == null) continue;
+                if (!inGroup(e, target)) continue;
                 if (!night.isBlank() && !night.equals(nz(s.getNight()))) continue;
                 if (!next.isBlank() && !next.equals(nz(s.getNext()))) continue;
                 if (rating != null && !rating.equals(s.getRating())) continue;
@@ -346,6 +636,7 @@ public class EvaluationService {
             out.put("size", size);
             out.put("items", rows);
             return out;
+            });
         });
     }
 
@@ -367,12 +658,15 @@ public class EvaluationService {
         row.put("province", nz(s.getProvince()));
         row.put("city", nz(s.getCity()));
         row.put("createdAt", nz(s.getCreatedAt()));
+        row.put("groupId", groupOf(e));
         return row;
     }
 
-    /** 全量导出 CSV（带 UTF-8 BOM，防公式注入）。 */
-    public Mono<String> csv() {
-        return listAll().collectList().map(all -> {
+    /** 分组全量导出 CSV（带 UTF-8 BOM，防公式注入；留空导出当前组）。 */
+    public Mono<String> exportCsv(String groupId) {
+        return groupStore.get().flatMap(gcfg -> {
+            var target = resolveGroup(gcfg, groupId);
+            return listAll().collectList().map(all -> {
             var sb = new StringBuilder("\ufeff");
             sb.append("编号,提交时间,最舍不得的一封,被接住的瞬间,温度星级,温度词,文字评价,署名,下一个五晚,综合分数,星级分,意愿分,瞬间分,词语分,评语分,省份,城市,IP\n");
             var sorted = new ArrayList<>(all);
@@ -380,6 +674,7 @@ public class EvaluationService {
             for (var e : sorted) {
                 var s = e.getSpec();
                 if (s == null) continue;
+                if (!inGroup(e, target)) continue;
                 var p = s.getScoreParts();
                 sb.append(csv(e.getMetadata() == null ? "" : e.getMetadata().getName())).append(',')
                     .append(csv(nz(s.getCreatedAt()))).append(',')
@@ -401,6 +696,7 @@ public class EvaluationService {
                     .append(csv(nz(s.getIp()))).append('\n');
             }
             return sb.toString();
+            });
         });
     }
 

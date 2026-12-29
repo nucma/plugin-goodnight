@@ -65,6 +65,9 @@ public class Evaluation extends AbstractExtension {
 
         @Schema(description = "设备标识（用于轻量去重）")
         private String deviceId;
+
+        @Schema(description = "所属评价分组（封存后新评价进入新分组；空视为第 1 组 g1）")
+        private String groupId;
     }
 
     @Data

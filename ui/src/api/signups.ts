@@ -468,9 +468,10 @@ export interface EvaluationListResult {
   items: EvaluationItem[];
 }
 
-export async function getEvaluationAnalytics(): Promise<EvaluationAnalytics> {
+export async function getEvaluationAnalytics(group?: string): Promise<EvaluationAnalytics> {
   const { data } = await axiosInstance.get<EvaluationAnalytics>(
-    `${EVALUATION_URL}/analytics`
+    `${EVALUATION_URL}/analytics`,
+    { params: group ? { group } : undefined }
   );
   return data;
 }
@@ -482,9 +483,10 @@ export async function listEvaluations(params: Record<string, string | number>): 
   return data;
 }
 
-export async function exportEvaluationsCsv(): Promise<void> {
+export async function exportEvaluationsCsv(group?: string): Promise<void> {
   const { data } = await axiosInstance.get(`${EVALUATION_URL}/-/export.csv`, {
     responseType: "blob",
+    params: group ? { group } : undefined,
   });
   const blob = new Blob([data], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
@@ -501,6 +503,57 @@ export async function deleteEvaluation(name: string): Promise<void> {
   await axiosInstance.delete(`${EVALUATION_URL}/${encodeURIComponent(name)}`);
 }
 
+export interface EvaluationGroup {
+  id: string;
+  name: string;
+  createdAt: string;
+  sealedAt: string;
+  total: number;
+  avgComposite: number;
+}
+
+export interface EvaluationGroupsResult {
+  current?: EvaluationGroup;
+  sealed: EvaluationGroup[];
+}
+
+export interface EvaluationSealResult {
+  ok: boolean;
+  message: string;
+  total: number;
+  sealedId: string;
+  sealedName: string;
+  currentId: string;
+  currentName: string;
+}
+
+export async function getEvaluationGroups(): Promise<EvaluationGroupsResult> {
+  const { data } = await axiosInstance.get<EvaluationGroupsResult>(`${EVALUATION_URL}/groups`);
+  return data;
+}
+
+export async function sealEvaluationGroup(): Promise<EvaluationSealResult> {
+  const { data } = await axiosInstance.post<EvaluationSealResult>(
+    `${EVALUATION_URL}/groups/seal`
+  );
+  return data;
+}
+
+export interface EvaluationDeleteGroupResult {
+  ok: boolean;
+  message: string;
+  deleted: number;
+  groupId: string;
+}
+
+export async function deleteEvaluationGroup(groupId: string): Promise<EvaluationDeleteGroupResult> {
+  const { data } = await axiosInstance.post<EvaluationDeleteGroupResult>(
+    `${EVALUATION_URL}/groups/delete`,
+    { groupId }
+  );
+  return data;
+}
+
 export interface EvaluationFormConfig {
   texts: Record<string, string>;
   nights: { name: string; shortName: string; line1: string; line2: string }[];
@@ -511,6 +564,23 @@ export interface EvaluationFormConfig {
   maxMoments: number;
   maxWords: number;
   commentMaxLength: number;
+  limitEnabled: boolean;
+  limitScope: "device" | "ip";
+  limitMax: number;
+}
+
+export interface EvaluationRecomputeResult {
+  total: number;
+  updated: number;
+  nextUnmatched: number;
+  message: string;
+}
+
+export async function recomputeEvaluations(): Promise<EvaluationRecomputeResult> {
+  const { data } = await axiosInstance.post<EvaluationRecomputeResult>(
+    `${EVALUATION_URL}/recompute`
+  );
+  return data;
 }
 
 export async function getEvaluationForm(): Promise<EvaluationFormConfig> {
