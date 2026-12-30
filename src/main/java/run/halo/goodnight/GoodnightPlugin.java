@@ -21,14 +21,17 @@ public class GoodnightPlugin extends BasePlugin {
     private final SchemeManager schemeManager;
     private final run.halo.app.extension.ReactiveExtensionClient extensionClient;
     private final GoodnightLetterBodyStore bodyStore;
+    private final MailboxCleanupService mailboxCleanupService;
 
     public GoodnightPlugin(PluginContext pluginContext, SchemeManager schemeManager,
                            run.halo.app.extension.ReactiveExtensionClient extensionClient,
-                           GoodnightLetterBodyStore bodyStore) {
+                           GoodnightLetterBodyStore bodyStore,
+                           MailboxCleanupService mailboxCleanupService) {
         super(pluginContext);
         this.schemeManager = schemeManager;
         this.extensionClient = extensionClient;
         this.bodyStore = bodyStore;
+        this.mailboxCleanupService = mailboxCleanupService;
     }
 
     @Override
@@ -78,6 +81,8 @@ public class GoodnightPlugin extends BasePlugin {
         });
         log.info("晚安计划插件已启动");
         migrateOversizedLetterBodies();
+        // 发信邮箱容量自动清理：每 6 小时检查一次，超 900MB 时彻底删除已删除/垃圾箱与已发送直到 200MB 以下。
+        mailboxCleanupService.start();
     }
 
     /**
@@ -110,6 +115,7 @@ public class GoodnightPlugin extends BasePlugin {
 
     @Override
     public void stop() {
+        mailboxCleanupService.stop();
         schemeManager.unregister(Scheme.buildFromType(Signup.class));
         schemeManager.unregister(Scheme.buildFromType(GoodnightSchedule.class));
         schemeManager.unregister(Scheme.buildFromType(GoodnightLetter.class));

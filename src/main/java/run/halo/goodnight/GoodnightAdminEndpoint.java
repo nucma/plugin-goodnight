@@ -2,6 +2,11 @@ package run.halo.goodnight;
 
 import static org.springdoc.webflux.core.fn.SpringdocRouteBuilder.route;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -49,6 +54,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     private final SignupReceiptMailService receiptMailService;
     private final ReactiveExtensionClient extensionClient;
     private final ExtensionClient client;
+    private final MailboxCleanupService mailboxCleanupService;
 
     @Override
     public RouterFunction<ServerResponse> endpoint() {
@@ -78,9 +84,43 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 builder -> builder.operationId("GetGoodnightTextLabels")
                     .description("前台文案项的中文说明")
                     .tag(tag))
+            // 发信邮箱容量自动清理：查看上次检查结果 / 手动触发一次检查清理
+            .GET("/mailbox/status", this::getMailboxStatus,
+                builder -> builder.operationId("GetGoodnightMailboxStatus")
+                    .description("读取各发信邮箱容量占用与自动清理记录")
+                    .tag(tag))
+            .POST("/mailbox/cleanup", this::triggerMailboxCleanup,
+                builder -> builder.operationId("TriggerGoodnightMailboxCleanup")
+                    .description("立即检查所有启用发信邮箱，超过 900MB 时彻底清理已删除/垃圾箱与已发送")
+                    .tag(tag))
+            .GET("/mailbox/messages", this::getMailboxMessages,
+                builder -> builder.operationId("GetGoodnightMailboxMessages")
+                    .description("实时只读列出已删除/垃圾箱与已发送里的邮件明细，供查看与勾选")
+                    .tag(tag))
+            .POST("/mailbox/delete", this::deleteMailboxMessages,
+                builder -> builder.operationId("DeleteGoodnightMailboxMessages")
+                    .description("按勾选的文件夹与 UID 彻底删除指定邮件（仅限已删除/已发送白名单）")
+                    .tag(tag))
+            // 大正文分片上传：避免单次请求超过 Halo 10MB 缓冲上限（第五晚 9.6MB、纯文字版 14MB）
+            .POST("/letter-bodies/-/upload/init", this::initBodyUpload,
+                builder -> builder.operationId("InitGoodnightLetterBodyUpload")
+                    .description("初始化大正文分片上传")
+                    .tag(tag))
+            .POST("/letter-bodies/-/upload/chunk", this::uploadBodyChunk,
+                builder -> builder.operationId("UploadGoodnightLetterBodyChunk")
+                    .description("上传一个正文字符分片")
+                    .tag(tag))
+            .POST("/letter-bodies/-/upload/finish", this::finishBodyUpload,
+                builder -> builder.operationId("FinishGoodnightLetterBodyUpload")
+                    .description("合并分片并写入正文外置存储，返回可保存的正文引用")
+                    .tag(tag))
             .GET("/letters", this::listLetters,
                 builder -> builder.operationId("ListGoodnightLetters")
-                    .description("列出全部定时晚安信任务")
+                    .description("列出全部定时晚安信任务（轻量元数据，大正文保留外置引用）")
+                    .tag(tag))
+            .GET("/letters/-/detail", this::getLetterDetail,
+                builder -> builder.operationId("GetGoodnightLetterDetail")
+                    .description("按需读取单条定时晚安信任务完整正文")
                     .tag(tag))
             .POST("/letters", this::createLetter,
                 builder -> builder.operationId("CreateGoodnightLetter")
@@ -191,29 +231,248 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
         }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
     }
 
-    /** 列出全部定时晚安信任务，按创建时间返回，供后台设置页渲染列表。 */
+    // ===== 大正文分片上传（绕过 Halo 单次请求 10MB 缓冲上限） =====
+
+    private Path bodyUploadRoot() {
+        Path dir = bodyStore.directory();
+        Path parent = dir == null ? null : dir.getParent();
+        if (parent == null) {
+            parent = Path.of(System.getProperty("user.home"), ".halo2");
+        }
+        return parent.resolve("goodnight-uploads");
+    }
+
+    private static String requireUploadId(String uploadId) {
+        if (uploadId == null || !uploadId.matches("[0-9a-fA-F-]{36}")) {
+            throw new IllegalArgumentException("上传会话无效");
+        }
+        return uploadId;
+    }
+
+    private static void deleteDirQuietly(Path dir) {
+        if (dir == null) return;
+        try (var stream = Files.walk(dir)) {
+            stream.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                    // 临时分片清理失败不影响主流程
+                }
+            });
+        } catch (Exception ignored) {
+            // 同上
+        }
+    }
+
+    /** 只清理 24 小时前的残留分片目录，避免中断的上传长期占盘。 */
+    private static void cleanupOldBodyUploads(Path root, Path keep) {
+        long cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000;
+        try (var stream = Files.list(root)) {
+            stream.filter(Files::isDirectory)
+                .filter(p -> !p.equals(keep))
+                .filter(p -> {
+                    try {
+                        return Files.getLastModifiedTime(p).toMillis() < cutoff;
+                    } catch (IOException e) {
+                        return false;
+                    }
+                })
+                .forEach(GoodnightAdminEndpoint::deleteDirQuietly);
+        } catch (Exception ignored) {
+            // 目录不存在或读取失败时忽略
+        }
+    }
+
+    private Mono<ServerResponse> initBodyUpload(ServerRequest request) {
+        return request.bodyToMono(ChunkInitRequest.class)
+            .flatMap(body -> Mono.fromCallable(() -> {
+                int total = body.totalChunks();
+                if (total < 1 || total > 200) {
+                    throw new IllegalArgumentException("分片数量无效");
+                }
+                String id = java.util.UUID.randomUUID().toString();
+                Path root = bodyUploadRoot();
+                Path dir = root.resolve(id);
+                Files.createDirectories(dir);
+                Files.writeString(dir.resolve("meta.txt"), String.valueOf(total), StandardCharsets.UTF_8);
+                cleanupOldBodyUploads(root, dir);
+                return new ChunkInitView(id);
+            }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()))
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view))
+            .onErrorResume(IllegalArgumentException.class, error -> ServerResponse.badRequest()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage(error.getMessage() == null ? "上传初始化失败" : error.getMessage())))
+            .onErrorResume(error -> {
+                log.warn("初始化正文分片上传失败", error);
+                return ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorMessage("上传初始化失败，请稍后重试"));
+            });
+    }
+
+    private Mono<ServerResponse> uploadBodyChunk(ServerRequest request) {
+        return request.bodyToMono(ChunkRequest.class)
+            .flatMap(body -> Mono.fromCallable(() -> {
+                String id = requireUploadId(body.uploadId());
+                int index = body.index();
+                String content = body.content() == null ? "" : body.content();
+                if (index < 0 || index > 999) {
+                    throw new IllegalArgumentException("分片序号无效");
+                }
+                if (content.length() > 1_500_000) {
+                    throw new IllegalArgumentException("单个分片过大");
+                }
+                Path dir = bodyUploadRoot().resolve(id);
+                if (!Files.isDirectory(dir)) {
+                    throw new IllegalArgumentException("上传会话不存在或已过期");
+                }
+                Path part = dir.resolve(String.format(java.util.Locale.ROOT, "%04d.part", index));
+                Path tmp = dir.resolve(part.getFileName() + ".tmp-" + java.util.UUID.randomUUID());
+                Files.writeString(tmp, content, StandardCharsets.UTF_8);
+                try {
+                    Files.move(tmp, part, StandardCopyOption.REPLACE_EXISTING);
+                } finally {
+                    Files.deleteIfExists(tmp);
+                }
+                return new ChunkAckView(true, index);
+            }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()))
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view))
+            .onErrorResume(IllegalArgumentException.class, error -> ServerResponse.badRequest()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage(error.getMessage() == null ? "分片上传失败" : error.getMessage())))
+            .onErrorResume(error -> {
+                log.warn("上传正文分片失败", error);
+                return ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorMessage("分片上传失败，请稍后重试"));
+            });
+    }
+
+    private Mono<ServerResponse> finishBodyUpload(ServerRequest request) {
+        return request.bodyToMono(ChunkFinishRequest.class)
+            .flatMap(body -> Mono.fromCallable(() -> {
+                String id = requireUploadId(body.uploadId());
+                Path dir = bodyUploadRoot().resolve(id);
+                if (!Files.isDirectory(dir)) {
+                    throw new IllegalArgumentException("上传会话不存在或已过期");
+                }
+                int total;
+                try {
+                    total = Integer.parseInt(Files.readString(dir.resolve("meta.txt"), StandardCharsets.UTF_8).trim());
+                } catch (NumberFormatException e) {
+                    throw new IllegalArgumentException("上传会话已损坏，请重新上传");
+                }
+                // 纯流式拼接分片到临时文件，全程固定 64KB 缓冲，绝不拼 StringBuilder（10M 字符正文拼 String 会产生上百 MB 临时堆对象）
+                Path merged = dir.resolve("merged-body.tmp");
+                byte[] buf = new byte[64 * 1024];
+                try (var out = new java.io.BufferedOutputStream(Files.newOutputStream(merged), 64 * 1024)) {
+                    for (int i = 0; i < total; i++) {
+                        Path part = dir.resolve(String.format(java.util.Locale.ROOT, "%04d.part", i));
+                        if (!Files.isRegularFile(part)) {
+                            throw new IllegalArgumentException("分片不完整（缺少第 " + (i + 1) + " 片），请重新上传");
+                        }
+                        try (var in = new java.io.BufferedInputStream(Files.newInputStream(part), 64 * 1024)) {
+                            int n;
+                            while ((n = in.read(buf)) != -1) {
+                                out.write(buf, 0, n);
+                            }
+                        }
+                    }
+                }
+                String sample;
+                try (var r = Files.newBufferedReader(merged, StandardCharsets.UTF_8)) {
+                    char[] head = new char[600];
+                    int len = 0;
+                    int n;
+                    while (len < head.length
+                        && (n = r.read(head, len, head.length - len)) != -1) {
+                        len += n;
+                    }
+                    sample = new String(head, 0, len);
+                }
+                Path toStore = merged;
+                if (!isHtmlContent(sample)) {
+                    Path converted = dir.resolve("parsed-body.tmp");
+                    writePlainTextHtmlFile(merged, converted);
+                    toStore = converted;
+                }
+                String stored = bodyStore.storeFile(toStore);
+                long length = countUtf16CharsFile(toStore);
+                deleteDirQuietly(dir);
+                return new ChunkFinishView(stored, (int) Math.min(Integer.MAX_VALUE, length));
+            }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()))
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view))
+            .onErrorResume(IllegalArgumentException.class, error -> ServerResponse.badRequest()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage(error.getMessage() == null ? "正文合并失败" : error.getMessage())))
+            .onErrorResume(IllegalStateException.class, error -> ServerResponse.status(500)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage(error.getMessage() == null ? "正文保存失败，请稍后重试" : error.getMessage())))
+            .onErrorResume(error -> {
+                log.warn("合并正文分片失败", error);
+                return ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorMessage("正文合并失败，请稍后重试"));
+            });
+    }
+
+    /**
+     * 列出全部定时晚安信任务（轻量版）：大正文保留 gnbody: 引用不内联还原，
+     * 避免几十个任务各几 MB 正文叠加成几十 MB 响应把列表/保存后的刷新拖到假死。
+     * 展开某条任务时前端再调 /letters/-/detail 按需拉取该条完整正文。
+     */
     private Mono<ServerResponse> listLetters(ServerRequest request) {
         return extensionClient.listAll(GoodnightLetter.class, null, null)
-            .publishOn(reactor.core.scheduler.Schedulers.boundedElastic())
-            .map(l -> toLetterView(hydrateSafe(l)))
+            .map(l -> toLetterView(l, false))
             .collectList()
             .flatMap(list -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(list));
     }
 
-    /** 后台视图：有 letters 时正文只随 letters 返回一次，避免同一份 2MB 正文重复传输。 */
-    private LetterView toLetterView(GoodnightLetter letter) {
+    /** 按需拉取单条任务完整正文（副本上还原，不改动 CRD 缓存对象）。 */
+    private Mono<ServerResponse> getLetterDetail(ServerRequest request) {
+        String name = request.queryParam("name").orElse("").trim();
+        if (name.isEmpty()) {
+            return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage("缺少任务 name"));
+        }
+        return extensionClient.fetch(GoodnightLetter.class, name)
+            .flatMap(letter -> Mono.fromCallable(() -> toLetterView(letter, true))
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()))
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(view))
+            .switchIfEmpty(ServerResponse.status(404).contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage("任务不存在")));
+    }
+
+    /** 后台视图：有 letters 时正文只随 letters 返回一次；hydrate=false 时保留 gnbody: 引用。 */
+    LetterView toLetterView(GoodnightLetter letter, boolean hydrate) {
         var spec = letter.getSpec();
         var status = letter.getStatus();
-        var letters = spec == null || spec.getLetters() == null
+        var rawLetters = spec == null || spec.getLetters() == null
             ? java.util.List.<GoodnightLetter.Letter>of() : spec.getLetters();
+        var letters = new java.util.ArrayList<GoodnightLetter.Letter>(rawLetters.size());
+        for (var item : rawLetters) {
+            if (item == null) {
+                continue;
+            }
+            var copy = new GoodnightLetter.Letter();
+            copy.setTitle(nz(item.getTitle()));
+            copy.setSubject(nz(item.getSubject()));
+            String rawBody = item.getBody();
+            copy.setBody(hydrate ? bodyStore.resolveBody(rawBody) : nz(rawBody));
+            copy.setUploadedFileName(nz(item.getUploadedFileName()));
+            copy.setSourceNickname(nz(item.getSourceNickname()));
+            copy.setSourceProvince(nz(item.getSourceProvince()));
+            copy.setSourceCity(nz(item.getSourceCity()));
+            copy.setEnabled(item.isEnabled());
+            letters.add(copy);
+        }
         return new LetterView(
             letter.getMetadata() == null ? "" : letter.getMetadata().getName(),
             spec == null ? "" : nz(spec.getTitle()),
             spec != null && spec.isEnabled(),
             spec == null ? "" : nz(spec.getSendAt()),
             spec == null ? "" : nz(spec.getMailSubject()),
-            spec == null || !letters.isEmpty() ? "" : nz(spec.getMailBody()),
+            spec == null || !letters.isEmpty() ? ""
+                : (hydrate ? bodyStore.resolveBody(spec.getMailBody()) : nz(spec.getMailBody())),
             spec != null && spec.isHtml(),
             spec == null ? "manual" : nz(spec.getBodySource()),
             spec == null ? "" : nz(spec.getUploadedFileName()),
@@ -291,11 +550,9 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     }));
                 return saved.flatMap(letter -> {
                     executor.invalidatePreviewCache();
-                    // 返回给前端的是还原后的真实正文，CRD 中保存的是瘦身后的引用
-                    return Mono.fromCallable(() -> toLetterView(hydrateSafe(letter)))
-                        .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
-                        .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                            .bodyValue(new LetterSavedView(finalName, view)));
+                    // 保存接口只回 name（几十字节），不要把几 MB 的完整正文塞进响应再下载一遍
+                    return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(new LetterCreatedView(finalName));
                 });
             });
     }
@@ -619,6 +876,37 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
      * 用户给的 .txt 有可能是从 .html 改后缀来的，只要里面有 HTML 标记就按 HTML 原样保留；
      * 纯文本才逐行转义并包成 <p>。
      */
+    private static long countUtf16CharsFile(Path path) throws java.io.IOException {
+        char[] buf = new char[32 * 1024];
+        long count = 0;
+        try (var r = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+            int n;
+            while ((n = r.read(buf)) != -1) {
+                count += n;
+            }
+        }
+        return count;
+    }
+
+    /** 流式把纯文本逐行转成 <p>...</p> HTML（与 parseUploadedBody 规则一致，不把整篇读成字符串）。 */
+    private static void writePlainTextHtmlFile(Path inPath, Path outPath) throws java.io.IOException {
+        try (var r = Files.newBufferedReader(inPath, StandardCharsets.UTF_8);
+             var w = new java.io.BufferedWriter(
+                 new java.io.OutputStreamWriter(Files.newOutputStream(outPath), StandardCharsets.UTF_8), 32 * 1024)) {
+            String line = r.readLine();
+            if (line != null && line.startsWith("\uFEFF")) {
+                line = line.substring(1);
+            }
+            while (line != null) {
+                String safe = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+                w.write("<p>");
+                w.write(safe.isEmpty() ? "<br>" : safe);
+                w.write("</p>");
+                line = r.readLine();
+            }
+        }
+    }
+
     private static String parseUploadedBody(String fileName, String raw) {
         var text = raw.startsWith("\uFEFF") ? raw.substring(1) : raw;
         if (isHtmlContent(text)) {
@@ -785,6 +1073,55 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             .flatMap(body -> mailService.sendTest(body.email(), body.school()))
             .flatMap(ok -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new OkView(Boolean.TRUE.equals(ok))));
+    }
+
+    private Mono<ServerResponse> getMailboxStatus(ServerRequest request) {
+        return mailboxCleanupService.viewAsync()
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(view));
+    }
+
+    private Mono<ServerResponse> getMailboxMessages(ServerRequest request) {
+        String accountId = request.queryParam("accountId").orElse("");
+        int limit = request.queryParam("limit")
+            .map(s -> {
+                try {
+                    return Integer.parseInt(s);
+                } catch (Exception e) {
+                    return 200;
+                }
+            })
+            .orElse(200);
+        String sort = request.queryParam("sort").orElse("oldest");
+        return mailboxCleanupService.listMessages(accountId, limit, sort)
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view));
+    }
+
+    private Mono<ServerResponse> deleteMailboxMessages(ServerRequest request) {
+        return request.bodyToMono(MailboxCleanupService.MailboxDeleteBody.class)
+            .flatMap(body -> mailboxCleanupService.deleteSelectedMessages(body.accountId(), body.items()))
+            .flatMap(result -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(result))
+            .switchIfEmpty(ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage("请求体不能为空")));
+    }
+
+    private Mono<ServerResponse> triggerMailboxCleanup(ServerRequest request) {
+        return request.bodyToMono(MailboxCleanupRequest.class)
+            .defaultIfEmpty(new MailboxCleanupRequest(null, false))
+            .onErrorReturn(new MailboxCleanupRequest(null, false))
+            .flatMap(body -> {
+                boolean force = Boolean.TRUE.equals(body.force());
+                String accountId = body.accountId() == null ? null : body.accountId().trim();
+                if (accountId != null && accountId.isEmpty()) {
+                    accountId = null;
+                }
+                var started = mailboxCleanupService.triggerAsync(force, accountId);
+                var message = started
+                    ? (force ? "已开始手动清理，完成后自动刷新" : "已开始检查，请稍候刷新状态")
+                    : "正在检查中，请稍候";
+                return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new MailboxTriggerView(started, message));
+            });
     }
 
     /** 后台：给指定已报名者单独发一封邮件（主题与正文由操作者填写）。 */
@@ -1099,11 +1436,15 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                                     java.util.Map<String, Integer> assignByEmail,
                                     java.util.Map<String, Integer> assignBySchool) {}
     public record LetterCreatedView(String name) {}
-    /** 保存任务后直接回传最新视图，后台可省去再拉一次全量列表。 */
-    public record LetterSavedView(String name, LetterView letter) {}
     public record LetterTestRequest(String email, String school, String name) {}
     public record BodyUploadRequest(String fileName, String content) {}
     public record BodyUploadView(String fileName, int length, boolean dedicatedSender) {}
+    public record ChunkInitRequest(int totalChunks, String fileName) {}
+    public record ChunkInitView(String uploadId) {}
+    public record ChunkRequest(String uploadId, int index, String content) {}
+    public record ChunkAckView(boolean ok, int index) {}
+    public record ChunkFinishRequest(String uploadId, String fileName) {}
+    public record ChunkFinishView(String body, int length) {}
     public record UploadTestView(boolean admin, boolean support) {}
     public record ChannelRequest(String mode) {}
     public record WaitlistView(String name, String email, String createdAt, String source) {}
@@ -1118,4 +1459,6 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     public record UnsubscribeRemoveRequest(String email) {}
     public record ErrorMessage(String message) {}
     public record OkView(boolean ok) {}
+    public record MailboxTriggerView(boolean started, String message) {}
+    public record MailboxCleanupRequest(String accountId, Boolean force) {}
 }

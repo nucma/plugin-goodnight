@@ -99,7 +99,7 @@ public class EvaluationFormConfig {
         Map.entry("heroLine2", "想要"),
         Map.entry("heroLine3", "听你说"),
         Map.entry("heroEn", "It's a warm day in winter."),
-        Map.entry("heroLead", "从告别，到陪伴、想念、勇气，今晚走到「新生」。\n把这五夜留在心里的温度，写进这封回信。"),
+        Map.entry("heroLead", "从告别，到陪伴、想念、勇气，今晚走到「万家」。把这五夜留在心里的温度，写进这封回信。"),
         Map.entry("cardTag", "Good Night, Every Night"),
         Map.entry("cardTitle", "晚安计划活动评价"),
         Map.entry("cardSub", "五个夜晚的回信，匿名也可以"),
@@ -161,7 +161,7 @@ public class EvaluationFormConfig {
             night("第二晚 · 陪伴", "陪伴", "夜色渐深", "把疲惫放下"),
             night("第三晚 · 想念", "想念", "明明去年才毕业", "却想了好久好久"),
             night("第四晚 · 勇气", "勇气", "黑夜为何如此寒冷", "因为黎明就要来到"),
-            night("第五晚 · 新生", "新生", "新的一年", "从好好睡觉开始")
+            night("第五晚 · 万家", "万家", "万家灯火", "一起点亮！")
         )));
         cfg.setMoments(new ArrayList<>(List.of(
             "睡前忽然安静下来", "想把它抄给朋友", "眼眶热了一下", "想起某个具体的人",

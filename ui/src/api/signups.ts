@@ -224,8 +224,17 @@ export async function sendWaitlist(input: {
 
 /** 列出全部定时晚安信任务 */
 export async function listLetters(): Promise<GoodnightLetter[]> {
-  const { data } = await axiosInstance.get(`${ADMIN_URL}/letters`);
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/letters`, { timeout: 60000 });
   return (data || []) as GoodnightLetter[];
+}
+
+/** 按需读取单条任务完整正文（列表接口只回元数据与 gnbody: 引用，避免一次拉几十 MB） */
+export async function getLetterDetail(name: string): Promise<GoodnightLetter> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/letters/-/detail`, {
+    params: { name },
+    timeout: 90000,
+  });
+  return data as GoodnightLetter;
 }
 
 /** 预览这条任务会发给谁、每人收到哪一封 */
@@ -255,6 +264,7 @@ export async function saveLetter(input: {
 }): Promise<string> {
   const { data } = await axiosInstance.post(`${ADMIN_URL}/letters`, input, {
     headers: { "Content-Type": "application/json" },
+    timeout: 60000,
   });
   return data?.name || "";
 }
@@ -274,6 +284,75 @@ export async function uploadLetterBody(name: string, fileName: string, content: 
     { headers: { "Content-Type": "application/json" } }
   );
   return data;
+}
+
+/** 大正文分片大小（字符数）：800k 字符即使全中文约 2.4MB，远低于 Halo 10MB 单请求上限。 */
+const BODY_CHUNK_CHARS = 800_000;
+
+function splitBodyChunks(content: string): string[] {
+  const chunks: string[] = [];
+  let start = 0;
+  while (start < content.length) {
+    let end = Math.min(content.length, start + BODY_CHUNK_CHARS);
+    if (end < content.length) {
+      // 不要把代理对拆到两个分片里，否则单独 JSON 序列化会产生替换字符
+      const code = content.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    }
+    chunks.push(content.slice(start, end));
+    start = end;
+  }
+  return chunks.length ? chunks : [""];
+}
+
+/**
+ * 分片上传大正文：初始化会话 → 逐片上传 → 服务端合并、解析并外置存储，
+ * 返回可直接写进 `letters[].body` 的正文值（大正文为 `gnbody:<hash>` 引用）。
+ */
+export async function uploadLetterBodyChunked(
+  fileName: string,
+  content: string,
+  onProgress?: (done: number, total: number) => void
+): Promise<string> {
+  const chunks = splitBodyChunks(content);
+  const { data: init } = await axiosInstance.post(`${ADMIN_URL}/letter-bodies/-/upload/init`, {
+    fileName,
+    totalChunks: chunks.length,
+  }, { timeout: 60000 });
+  const uploadId = init?.uploadId;
+  if (!uploadId) throw new Error("上传初始化失败");
+  for (let index = 0; index < chunks.length; index++) {
+    // 分片按 uploadId+index 原子写入服务端文件，网络超时/抖动重试安全且幂等
+    let lastError: unknown = null;
+    let ok = false;
+    for (let attempt = 1; attempt <= 3 && !ok; attempt++) {
+      try {
+        await axiosInstance.post(`${ADMIN_URL}/letter-bodies/-/upload/chunk`, {
+          uploadId,
+          index,
+          content: chunks[index],
+        }, { timeout: 60000 });
+        ok = true;
+      } catch (error) {
+        lastError = error;
+        const status = (error as { response?: { status?: number } })?.response?.status;
+        // 400/403 等确定性错误不重试，直接抛出具体原因
+        if (status && status >= 400 && status < 500 && status !== 408) throw error;
+        if (attempt < 3) await new Promise((r) => setTimeout(r, 500 * attempt));
+      }
+    }
+    if (!ok) {
+      throw lastError instanceof Error
+        ? new Error(`第 ${index + 1}/${chunks.length} 片上传失败（已自动重试）：${lastError.message}`)
+        : new Error(`第 ${index + 1}/${chunks.length} 片上传失败，请重试`);
+    }
+    onProgress?.(index + 1, chunks.length);
+  }
+  const { data: fin } = await axiosInstance.post(`${ADMIN_URL}/letter-bodies/-/upload/finish`, {
+    uploadId,
+    fileName,
+  }, { timeout: 120000 });
+  return typeof fin?.body === "string" ? fin.body : "";
 }
 
 export async function testUploadedBody(name: string): Promise<{ admin: boolean; support: boolean }> {
@@ -415,6 +494,138 @@ export async function updateSchedule(spec: ScheduleSpec, version?: number): Prom
     },
     { headers: { "Content-Type": "application/json" } }
   );
+}
+
+// ===== 发信邮箱容量自动清理 =====
+
+export interface MailboxAccountStatus {
+  accountId: string;
+  label: string;
+  username: string;
+  imapHost: string;
+  ok: boolean;
+  usedBytes: number;
+  limitBytes: number;
+  usagePercent: number;
+  quotaSupported: boolean;
+  checkedAt: string;
+  lastCleanupAt: string;
+  deletedCount: number;
+  deletedTrashCount: number;
+  deletedSentCount: number;
+  freedBytes: number;
+  message: string;
+  logs: string[];
+}
+
+export interface MailboxStatusView {
+  running: boolean;
+  currentAccount?: string;
+  thresholdBytes: number;
+  targetBytes: number;
+  lastRunAt: string;
+  accounts: MailboxAccountStatus[];
+}
+
+/** 读取各发信邮箱的容量占用与上次清理结果 */
+export async function getMailboxStatus(): Promise<MailboxStatusView> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/mailbox/status`);
+  return data as MailboxStatusView;
+}
+
+/**
+ * 触发邮箱容量检查/清理（后台异步执行，返回后轮询状态）。
+ * @param opts.accountId 只处理指定账号；不传则处理全部启用账号
+ * @param opts.force     true=忽略 900MB 阈值，占用高于 200MB 就彻底清理到 200MB 以下（手动删除）
+ */
+export async function triggerMailboxCleanup(
+  opts?: { accountId?: string; force?: boolean }
+): Promise<{ started: boolean; message: string }> {
+  const { data } = await axiosInstance.post(
+    `${ADMIN_URL}/mailbox/cleanup`,
+    { accountId: opts?.accountId || null, force: opts?.force === true },
+    { headers: { "Content-Type": "application/json" } }
+  );
+  return data as { started: boolean; message: string };
+}
+
+/** 目标文件夹里的一封邮件明细（folder + uid 精确标识） */
+export interface MailboxMessageItem {
+  uid: number;
+  uidValidity?: number | null;
+  folder: string;
+  folderLabel: string;
+  folderType: string; // trash | sent
+  subject: string;
+  from: string;
+  to: string;
+  date: string;
+  timeMillis: number;
+  sizeBytes: number;
+}
+
+export interface MailboxMessagesView {
+  accountId: string;
+  username: string;
+  ok: boolean;
+  message: string;
+  usedBytes: number;
+  limitBytes: number;
+  quotaSupported: boolean;
+  totalCount: number;
+  totalBytes: number;
+  trashCount: number;
+  trashBytes: number;
+  sentCount: number;
+  sentBytes: number;
+  returnedCount: number;
+  truncated: boolean;
+  checkedAt: string;
+  messages: MailboxMessageItem[];
+}
+
+export interface MailboxDeleteResult {
+  ok: boolean;
+  accountId: string;
+  requested: number;
+  deleted: number;
+  notFound: number;
+  rejected: number;
+  freedBytes: number;
+  usedBytesAfter: number;
+  message: string;
+  deletedAt: string;
+  logs: string[];
+}
+
+/** 实时只读拉取「已删除/垃圾箱 + 已发送」邮件列表（不会把邮件标成已读） */
+export async function getMailboxMessages(opts: {
+  accountId: string;
+  limit?: number;
+  sort?: string;
+}): Promise<MailboxMessagesView> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/mailbox/messages`, {
+    params: {
+      accountId: opts.accountId,
+      limit: opts.limit || 200,
+      sort: opts.sort || "oldest",
+    },
+    timeout: 110000,
+  });
+  return data as MailboxMessagesView;
+}
+
+/** 按勾选的 folder + uid 彻底删除指定邮件（服务端二次校验仅限垃圾箱/已发送） */
+export async function deleteMailboxMessages(
+  accountId: string,
+  items: { folder: string; uid: number; uidValidity?: number | null }[]
+): Promise<MailboxDeleteResult> {
+  const { data } = await axiosInstance.post(
+    `${ADMIN_URL}/mailbox/delete`,
+    { accountId, items },
+    { headers: { "Content-Type": "application/json" }, timeout: 290000 }
+  );
+  return data as MailboxDeleteResult;
 }
 
 // ===== 活动评价子系统（网站后台「晚安 → 活动评价」模块） =====
