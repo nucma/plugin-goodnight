@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## 0.0.55（2026-12-31）· 评价表单内嵌字体覆盖「万家」等新文案，默认配置同步第五晚「万家」
+- 【中】活动评价页第五晚改「万家」后 ZB / JL 字体子集缺「万、家、灯、火、起、点、亮、！、到、走」等字导致字形回退：`_build_fifth_night_form_v7.py` 把默认配置全部文案字符并入 `zb_chars` / `jl_chars` 重新生成 `evaluation-form.html`（ZB 303 字 / 156,448 字节，JL 444 字 / 96,536 字节，HTML 433,638 字节），线上配置所有渲染字符均已有对应字形。
+- 【小】模板与 `EvaluationFormConfig` 默认值同步第五晚「万家 / 万家灯火 / 一起点亮！」与首屏引导语「今晚走到「万家」…」，`DEFAULT_CONFIG` 补 `receiptTag / receiptTitle`；已保存的 ConfigMap 配置不覆盖、不迁移；0.0.54 分片上传等能力不变。
+
 ## 0.0.54（2026-12-31）· 大正文改分片上传，修复第五晚/大文件保存触发 10MB 上限与 nginx 502
 - 【中】新增大正文分片上传接口 `POST /letter-bodies/-/upload/init|chunk|finish`：后台保存或启停任务时，超过 30 万字符的正文自动切成约 80 万字符分片上传，服务端合并、按原逻辑解析并写入 `goodnight-bodies` 外置存储，返回 `gnbody:<hash>` 引用写回 `letters[].body`；任务保存 JSON 仅几百字节，不再受 Halo 10MB 请求缓冲上限及 nginx 502 影响。`GoodnightLetterBodyStore` 新增 `store(String)`；`roleTemplate.yaml` 管理角色补三个端点权限。
 - 【中】前端 `uploadLetterBodyChunked` + `prepareTaskSavePayload`：`saveOneLetter / toggleLetterEnabled / onUploadLetterBody` 三条保存路径统一在保存前处理大正文，同一份正文按指纹缓存正文引用，重复保存/启停不重复上传；分片合并后自动清理临时目录，24 小时前残留自动清理。
