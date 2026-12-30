@@ -528,7 +528,9 @@ function taskSavePayload(letter: GoodnightLetter, enabled: boolean) {
     sendAt: combineSendAt(letter),
     html: letter.html,
     subject: first?.title || "",
-    body: first?.body || "",
+    // 有启用信时后端会自动用首封信正文回填任务级正文；这里不再重复发一份，
+    // 否则大正文（如第四晚 6MB HTML）会在 JSON 里出现两遍，超过 Halo 10MB 请求体上限导致保存 500。
+    body: first ? "" : letter.body || "",
     bodySource: letter.bodySource || (letter.uploadedFileName ? "upload" : "manual"),
     uploadedFileName: letter.uploadedFileName || "",
     dedicatedSender: !!letter.dedicatedSender,
