@@ -86,7 +86,7 @@ rules:
     verbs: [ "get" ]
   # 配置读取：GET /settings、GET /settings/text-labels、GET /mailbox/status
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "settings", "settings/text-labels", "mailbox/status", "letters", "letters/preview", "waitlist", "unsubscribes", "stats", "stats/-/failures.csv", "failures", "failures/resend",
+    resources: [ "settings", "settings/text-labels", "mailbox/status", "mailbox/messages", "letters", "letters/-/detail", "letters/preview", "waitlist", "unsubscribes", "stats", "stats/-/failures.csv", "failures", "failures/resend",
                  "evaluation/analytics", "evaluation/list", "evaluation/-/export.csv", "evaluation/form", "evaluation/groups" ]
     verbs: [ "get" ]
   # 单条任务测试发信：POST /letters/{name}/test
@@ -131,7 +131,7 @@ rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "letters/upload-body", "letters/upload-channel", "letters/send-now", "waitlist/-/send",
                  "letter-bodies/-/upload/init", "letter-bodies/-/upload/chunk", "letter-bodies/-/upload/finish",
-                 "mailbox/cleanup" ]
+                 "mailbox/cleanup", "mailbox/delete" ]
     verbs: [ "create" ]
   # 发信失败补发：POST /failures/resend、POST /failures/cancel
   - apiGroups: [ "goodnight.plugin.halo.run" ]

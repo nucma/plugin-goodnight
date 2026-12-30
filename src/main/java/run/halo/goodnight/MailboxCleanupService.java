@@ -10,6 +10,7 @@ import jakarta.mail.Quota;
 import jakarta.mail.QuotaAwareStore;
 import jakarta.mail.Session;
 import jakarta.mail.Store;
+import jakarta.mail.UIDFolder;
 import java.time.Duration;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
@@ -30,6 +31,8 @@ import org.eclipse.angus.mail.imap.IMAPFolder;
 import org.eclipse.angus.mail.imap.IMAPStore;
 import org.springframework.stereotype.Component;
 import reactor.core.Disposable;
+import run.halo.app.extension.ReactiveExtensionClient;
+import run.halo.app.extension.Secret;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -38,7 +41,8 @@ import reactor.core.scheduler.Schedulers;
  * 发信邮箱容量自动清理。
  *
  * <p>QQ 等邮箱总容量约 1 GB，满了之后无法再发信。这里每 6 小时通过 IMAP 检查一次
- * 所有启用的发信邮箱：占用超过 {@link #THRESHOLD_BYTES}（900 MB）时，按时间从旧到新
+ * Halo 系统邮箱（Secret {@code notifier-setting-secret}，不受独立 SMTP 开关限制）以及启用的
+ * 独立发信邮箱：占用超过 {@link #THRESHOLD_BYTES}（900 MB）时，按时间从旧到新
  * 彻底删除「已删除/垃圾箱」里的邮件，不够再删「已发送」里的邮件，直到占用降到
  * {@link #TARGET_BYTES}（200 MB）以下。收件箱、草稿箱一律不动。</p>
  *
@@ -95,6 +99,7 @@ public class MailboxCleanupService {
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Shanghai"));
 
     private final GoodnightSettingStore settingStore;
+    private final ReactiveExtensionClient client;
 
     private final Map<String, AccountStatus> statuses = new ConcurrentHashMap<>();
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -147,6 +152,68 @@ public class MailboxCleanupService {
     ) {
     }
 
+    /** 目标文件夹里的一封邮件明细（uid + folder + uidValidity 精确标识，供勾选删除防误删用）。 */
+    public record MailboxMessageItem(
+        long uid,
+        Long uidValidity,
+        String folder,
+        String folderLabel,
+        String folderType,
+        String subject,
+        String from,
+        String to,
+        String date,
+        long timeMillis,
+        long sizeBytes
+    ) {
+    }
+
+    /** 某邮箱「已删除/垃圾箱 + 已发送」实时扫描结果。 */
+    public record MailboxMessagesView(
+        String accountId,
+        String username,
+        boolean ok,
+        String message,
+        long usedBytes,
+        long limitBytes,
+        boolean quotaSupported,
+        int totalCount,
+        long totalBytes,
+        int trashCount,
+        long trashBytes,
+        int sentCount,
+        long sentBytes,
+        int returnedCount,
+        boolean truncated,
+        String checkedAt,
+        List<MailboxMessageItem> messages
+    ) {
+    }
+
+    /** 勾选删除的单个目标：folder 全名 + IMAP UID（uidValidity 可选，传入时服务端核对索引未变才删）。 */
+    public record MailboxDeleteKey(String folder, Long uid, Long uidValidity) {
+    }
+
+    /** 自选删除请求体。 */
+    public record MailboxDeleteBody(String accountId, List<MailboxDeleteKey> items) {
+    }
+
+    /** 自选删除执行结果。 */
+    public record MailboxDeleteResult(
+        boolean ok,
+        String accountId,
+        int requested,
+        int deleted,
+        int notFound,
+        int rejected,
+        long freedBytes,
+        long usedBytesAfter,
+        String message,
+        String deletedAt,
+        List<String> logs
+    ) {
+    }
+
     /** 启动定时检查（插件 start 时调用；重复调用会先停掉旧任务）。 */
     public void start() {
         stop();
@@ -175,10 +242,49 @@ public class MailboxCleanupService {
 
     /** 后台读取当前状态（不触发网络检查，只读上次结果）。 */
     public StatusView view() {
-        var list = statuses.values().stream()
+        var list = new ArrayList<>(statuses.values().stream()
             .sorted(Comparator.comparing(s -> s.label() == null ? "" : s.label()))
-            .toList();
+            .toList());
         return new StatusView(running.get(), currentAccountLabel, THRESHOLD_BYTES, TARGET_BYTES, lastRunAt, list);
+    }
+
+    /** 后台读取当前状态：若 Halo 系统邮箱已配置但还没检查过，补一行「未检查」占位，保证手动按钮可见。 */
+    public Mono<StatusView> viewAsync() {
+        return haloSystemAccount()
+            .defaultIfEmpty(new GoodnightSetting.MailAccount())
+            .map(haloAcc -> {
+                var view = view();
+                if (isBlank(haloAcc.getUsername())) {
+                    return view;
+                }
+                boolean exists = view.accounts().stream()
+                    .anyMatch(s -> haloAcc.getUsername().trim().equalsIgnoreCase(s.username()));
+                if (exists) {
+                    return view;
+                }
+                var placeholder = new AccountStatus(
+                    HaloMailService.SYSTEM_ACCOUNT_ID, displayLabel(haloAcc), haloAcc.getUsername().trim(),
+                    resolveImapHost(haloAcc.getHost()), true, 0, DEFAULT_LIMIT_BYTES, 0, false,
+                    "", "", 0, 0, 0, 0,
+                    "尚未检查：读取的是 Halo「系统 → 邮件」里的邮箱配置，可直接点右侧「清理到 200MB」手动清理",
+                    List.of());
+                var merged = new ArrayList<AccountStatus>();
+                merged.add(placeholder);
+                merged.addAll(view.accounts());
+                return new StatusView(view.running(), view.currentAccount(), view.thresholdBytes(),
+                    view.targetBytes(), view.lastRunAt(), merged);
+            });
+    }
+
+    /** 读取 Halo「系统 → 邮件」里配置的系统邮箱（Secret notifier-setting-secret），未配置/读取失败返回空。 */
+    private Mono<GoodnightSetting.MailAccount> haloSystemAccount() {
+        return client.fetch(Secret.class, HaloMailService.SECRET_NAME)
+            .flatMap(secret -> Mono.justOrEmpty(
+                HaloMailService.parseSystemAccount(HaloMailService.rawConfig(secret))))
+            .onErrorResume(error -> {
+                log.warn("读取 Halo 系统邮箱配置失败: {}", error.toString());
+                return Mono.empty();
+            });
     }
 
     /** 后台手动触发一次检查清理（超过 900MB 才清）；已在执行时返回 false。 */
@@ -214,12 +320,27 @@ public class MailboxCleanupService {
         }
         final boolean forceClean = force;
         int kind = forceClean ? KIND_FORCE : KIND_CHECK;
-        return settingStore.get()
-            .flatMap(cfg -> {
+        return Mono.zip(settingStore.get(), haloSystemAccount()
+                .map(java.util.Optional::of)
+                .defaultIfEmpty(java.util.Optional.empty()))
+            .flatMap(tuple -> {
+                var cfg = tuple.getT1();
+                var haloAcc = tuple.getT2().orElse(null);
                 boolean single = accountId != null && !accountId.isBlank();
                 if (single) {
                     // 手动清理单个账号：不受 SMTP 总开关影响（方便随时测试），但把找不到/停用/未填全的原因直接显示出来
                     var targetId = accountId.trim();
+                    boolean isHaloTarget = targetId.equals(HaloMailService.SYSTEM_ACCOUNT_ID)
+                        || (haloAcc != null && targetId.equalsIgnoreCase(haloAcc.getUsername().trim()));
+                    if (isHaloTarget) {
+                        if (haloAcc == null) {
+                            statuses.put(HaloMailService.SYSTEM_ACCOUNT_ID,
+                                errorStatus(HaloMailService.SYSTEM_ACCOUNT_ID, "Halo 系统邮箱", "",
+                                    "Halo「系统 → 邮件」里还没有可用的邮箱配置（未开启或未填完整），请先到 Halo 系统设置里填写 SMTP"));
+                            return Mono.empty();
+                        }
+                        return runAccounts(List.of(haloAcc), kind);
+                    }
                     var all = cfg.getMailAccounts() == null
                         ? List.<GoodnightSetting.MailAccount>of() : cfg.getMailAccounts();
                     var found = all.stream()
@@ -245,15 +366,27 @@ public class MailboxCleanupService {
                     }
                     return runAccounts(List.of(acc), kind);
                 }
-                var accounts = SmtpMailService.usableAccounts(cfg.getMailAccounts());
-                if (!cfg.isSmtpEnabled() || accounts.isEmpty()) {
-                    return Mono.empty();
+                // 定时/全量手动检查：Halo 系统邮箱始终参与（不依赖 GN 独立 SMTP 开关）；
+                // GN 独立邮箱在 smtpEnabled 开启且配置完整时参与；同一邮箱地址去重避免重复登录清理。
+                var batch = new ArrayList<GoodnightSetting.MailAccount>();
+                var seenEmails = new java.util.HashSet<String>();
+                if (haloAcc != null) {
+                    batch.add(haloAcc);
+                    seenEmails.add(haloAcc.getUsername().trim().toLowerCase(Locale.ROOT));
                 }
-                var keys = accounts.stream()
+                if (cfg.isSmtpEnabled()) {
+                    for (var acc : SmtpMailService.usableAccounts(cfg.getMailAccounts())) {
+                        if (acc.getUsername() != null
+                            && seenEmails.add(acc.getUsername().trim().toLowerCase(Locale.ROOT))) {
+                            batch.add(acc);
+                        }
+                    }
+                }
+                var keys = batch.stream()
                     .map(MailboxCleanupService::accountKey)
                     .collect(Collectors.toSet());
                 statuses.keySet().retainAll(keys);
-                return runAccounts(accounts, kind);
+                return runAccounts(batch, kind);
             })
             .doFinally(signal -> {
                 running.set(false);
@@ -289,6 +422,695 @@ public class MailboxCleanupService {
 
     private static boolean isBlank(String value) {
         return value == null || value.isBlank();
+    }
+
+    // ===== 邮件明细只读查看与自选删除 =====
+
+    private static final int DETAIL_DEFAULT_LIMIT = 200;
+    private static final int DETAIL_MAX_LIMIT = 500;
+    private static final int DETAIL_DELETE_MAX = 500;
+    private static final DateTimeFormatter DETAIL_DATE_FORMATTER =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.of("Asia/Shanghai"));
+
+    private static final class ScanStats {
+        int totalCount;
+        long totalBytes;
+        int trashCount;
+        long trashBytes;
+        int sentCount;
+        long sentBytes;
+    }
+
+    /** 在插件类加载器下执行阻塞 IMAP 任务并返回结果（ServiceLoader 按 TCCL 加载，必须切 TCCL）。 */
+    private static <T> T callWithPluginLoader(java.util.concurrent.Callable<T> task) throws Exception {
+        var ref = new java.util.concurrent.atomic.AtomicReference<T>();
+        SmtpMailService.withPluginLoader(() -> ref.set(task.call()));
+        return ref.get();
+    }
+
+    /** 解析手动查看/选删的目标账号：Halo 系统邮箱（halo-system / 邮箱地址）或 GN 独立邮箱；空则取第一个可用账号。 */
+    private Mono<GoodnightSetting.MailAccount> resolveForDetail(String accountId) {
+        return Mono.zip(settingStore.get(), haloSystemAccount()
+                .map(java.util.Optional::of)
+                .defaultIfEmpty(java.util.Optional.empty()))
+            .flatMap(tuple -> {
+                var cfg = tuple.getT1();
+                var haloAcc = tuple.getT2().orElse(null);
+                var target = accountId == null ? "" : accountId.trim();
+                if (isBlank(target)) {
+                    if (haloAcc != null) {
+                        return Mono.just(haloAcc);
+                    }
+                    var enabled = SmtpMailService.usableAccounts(cfg.getMailAccounts());
+                    if (!enabled.isEmpty()) {
+                        return Mono.just(enabled.get(0));
+                    }
+                    return Mono.error(new IllegalStateException("请先指定邮箱账号（当前没有配置完整的邮箱）"));
+                }
+                if (target.equals(HaloMailService.SYSTEM_ACCOUNT_ID)
+                    || (haloAcc != null && target.equalsIgnoreCase(haloAcc.getUsername().trim()))) {
+                    return haloAcc != null
+                        ? Mono.just(haloAcc)
+                        : Mono.error(new IllegalStateException("Halo「系统 → 邮件」里还没有可用的邮箱配置"));
+                }
+                var all = cfg.getMailAccounts() == null
+                    ? List.<GoodnightSetting.MailAccount>of() : cfg.getMailAccounts();
+                var found = all.stream()
+                    .filter(a -> a != null && (target.equals(accountKey(a)) || target.equals(a.getId())
+                        || target.equals(a.getUsername())))
+                    .findFirst();
+                if (found.isEmpty()) {
+                    return Mono.error(new IllegalStateException("没有找到这个邮箱账号（请确认设置已保存）"));
+                }
+                var acc = found.get();
+                if (isBlank(acc.getHost()) || isBlank(acc.getUsername()) || isBlank(acc.getPassword())) {
+                    return Mono.error(new IllegalStateException("该邮箱的地址、邮箱账号或授权码未填写完整"));
+                }
+                return Mono.just(acc);
+            });
+    }
+
+    /** 实时从服务器只读扫描「已删除/垃圾箱 + 已发送」邮件明细；READ_ONLY 打开，不会标已读或改动邮件。 */
+    public Mono<MailboxMessagesView> listMessages(String accountId, int limit, String sort) {
+        int capped = limit <= 0 ? DETAIL_DEFAULT_LIMIT : Math.max(20, Math.min(DETAIL_MAX_LIMIT, limit));
+        return resolveForDetail(accountId)
+            .flatMap(acc -> Mono.fromCallable(() -> {
+                try {
+                    return callWithPluginLoader(() -> listMessagesInner(acc, capped, sort, -1, null));
+                } catch (Throwable error) {
+                    log.warn("读取邮件明细失败（{}）: {}", maskEmail(acc.getUsername()), error.toString());
+                    return errorMessagesView(acc, error);
+                }
+            }).subscribeOn(Schedulers.boundedElastic())
+                .timeout(Duration.ofSeconds(100))
+                .onErrorResume(error -> Mono.just(errorMessagesView(acc, error))));
+    }
+
+    /** 包内测试入口：可指定端口与是否 SSL（避免测试依赖本机 143/993 特权端口）。 */
+    MailboxMessagesView listMessagesSync(GoodnightSetting.MailAccount acc, int limit, String sort,
+                                         int portOverride, Boolean sslOverride) {
+        int capped = Math.max(1, Math.min(DETAIL_MAX_LIMIT, limit));
+        try {
+            return callWithPluginLoader(() -> listMessagesInner(acc, capped, sort, portOverride, sslOverride));
+        } catch (Throwable error) {
+            return errorMessagesView(acc, error);
+        }
+    }
+
+    private MailboxMessagesView listMessagesInner(GoodnightSetting.MailAccount acc, int limit,
+                                                  String sort, int portOverride, Boolean sslOverride)
+        throws Exception {
+        boolean ssl = sslOverride != null ? sslOverride : acc.isSsl();
+        String host = resolveImapHost(acc.getHost());
+        int port = portOverride > 0 ? portOverride : (ssl ? 993 : 143);
+        Store store = openImapStore(acc, host, port, ssl);
+        try {
+            var quota = readQuota(store);
+            boolean quotaSupported = quota.used >= 0;
+            long usedAll = quotaSupported ? quota.used : sumFolders(store);
+            long limitBytes = quota.limit > 0 ? quota.limit : DEFAULT_LIMIT_BYTES;
+
+            var items = new ArrayList<MailboxMessageItem>();
+            var stats = new ScanStats();
+            var seenKeys = new java.util.HashSet<String>();
+            collectFolderMessages(findTargetFolders(store, true), true, items, stats, seenKeys);
+            collectFolderMessages(findTargetFolders(store, false), false, items, stats, seenKeys);
+
+            items.sort(switch (sort == null ? "oldest" : sort) {
+                case "largest" -> Comparator.comparingLong(MailboxMessageItem::sizeBytes).reversed()
+                    .thenComparingLong(MailboxMessageItem::timeMillis);
+                case "newest" -> Comparator.comparingLong(MailboxMessageItem::timeMillis).reversed();
+                default -> Comparator.comparingLong(MailboxMessageItem::timeMillis)
+                    .thenComparing(Comparator.comparingLong(MailboxMessageItem::sizeBytes).reversed());
+            });
+            int n = Math.min(limit, items.size());
+            var page = new ArrayList<>(items.subList(0, n));
+            boolean truncated = items.size() > n;
+            String message = stats.totalCount == 0
+                ? "已实时连接服务器：「已删除/垃圾箱」和「已发送」里目前没有邮件（0 封），收件箱邮件未列入。"
+                : "已实时从服务器读取：可清理文件夹共 " + stats.totalCount + " 封（合计 "
+                    + mb(stats.totalBytes) + " MB），本次列出前 " + page.size() + " 封"
+                    + (truncated ? "（未显示的可在删除这批后点「重新拉取」继续看）。" : "（全部已列出）。");
+
+            return new MailboxMessagesView(
+                acc.getId(), acc.getUsername(), true, message, usedAll, limitBytes, quotaSupported,
+                stats.totalCount, stats.totalBytes, stats.trashCount, stats.trashBytes,
+                stats.sentCount, stats.sentBytes, page.size(), truncated, now(), page);
+        } finally {
+            try {
+                store.close();
+            } catch (Exception ignored) {
+                // 关闭失败不影响结果
+            }
+        }
+    }
+
+    private void collectFolderMessages(List<Folder> folders, boolean trash,
+                                       List<MailboxMessageItem> out, ScanStats stats,
+                                       java.util.Set<String> seenKeys) {
+        for (var folder : folders) {
+            boolean opened = false;
+            try {
+                folder.open(Folder.READ_ONLY);
+                opened = true;
+                var messages = folder.getMessages();
+                if (messages == null || messages.length == 0) {
+                    continue;
+                }
+                var profile = new FetchProfile();
+                profile.add(FetchProfile.Item.ENVELOPE);
+                profile.add(FetchProfile.Item.SIZE);
+                profile.add(org.eclipse.angus.mail.imap.IMAPFolder.FetchProfileItem.INTERNALDATE);
+                Long uidValidity = null;
+                if (folder instanceof IMAPFolder imapFolder) {
+                    // 关键性能点：FetchProfile 显式带 UID（UIDFolder.FetchProfileItem.UID），一次批量 FETCH
+                    // 把所有邮件的 UID 缓存进内存。否则下面逐封 getUID(m) 会对未缓存 UID 逐封发 FETCH n (UID)，
+                    // 几千封的「已发送」文件夹会产生几千次网络往返，拖到超时。
+                    profile.add(UIDFolder.FetchProfileItem.UID);
+                    try {
+                        imapFolder.fetch(messages, profile);
+                    } catch (MessagingException ignored) {
+                        // 预取失败时下方逐封读取兜底
+                    }
+                    try {
+                        long uv = imapFolder.getUIDValidity();
+                        uidValidity = uv > 0 ? uv : null;
+                    } catch (Exception ignored) {
+                        // UIDVALIDITY 读不到则不传，不阻断查看
+                    }
+                }
+                String fullName = folderName(folder);
+                String label = friendlyFolderLabel(fullName);
+                String type = trash ? "trash" : "sent";
+                for (var m : messages) {
+                    try {
+                        long uid = folder instanceof IMAPFolder imapFolder
+                            ? imapFolder.getUID(m) : m.getMessageNumber();
+                        // 防重：同一 folder+uid 只进列表一次，避免前端 v-for key 重复或重复计数
+                        if (!seenKeys.add(fullName + "\n" + uid)) {
+                            continue;
+                        }
+                        long size = 0;
+                        try {
+                            size = Math.max(0, m.getSize());
+                        } catch (MessagingException ignored) {
+                            // 大小未知按 0
+                        }
+                        long time = messageTime(m);
+                        String subject;
+                        try {
+                            subject = m.getSubject();
+                        } catch (Exception ignored) {
+                            subject = "";
+                        }
+                        if (isBlank(subject)) {
+                            subject = "（无主题）";
+                        }
+                        subject = shortText(subject, 200);
+                        String from;
+                        String to;
+                        try {
+                            from = addresses(m.getFrom());
+                        } catch (Exception e) {
+                            from = "";
+                        }
+                        try {
+                            to = addresses(m.getRecipients(Message.RecipientType.TO));
+                        } catch (Exception e) {
+                            to = "";
+                        }
+                        out.add(new MailboxMessageItem(
+                            uid, uidValidity, fullName, label, type, subject, from, to,
+                            formatDetailDate(time), time, size));
+                        stats.totalCount++;
+                        stats.totalBytes += size;
+                        if (trash) {
+                            stats.trashCount++;
+                            stats.trashBytes += size;
+                        } else {
+                            stats.sentCount++;
+                            stats.sentBytes += size;
+                        }
+                    } catch (Exception itemErr) {
+                        log.warn("读取单封邮件摘要失败，跳过（{}）: {}", fullName, itemErr.toString());
+                    }
+                }
+            } catch (MessagingException error) {
+                log.warn("扫描文件夹失败（{}）: {}", folderName(folder), error.toString());
+            } finally {
+                if (opened) {
+                    try {
+                        folder.close(false);
+                    } catch (Exception ignored) {
+                        // 忽略关闭异常
+                    }
+                }
+            }
+        }
+    }
+
+    private static String formatDetailDate(long timeMillis) {
+        try {
+            return DETAIL_DATE_FORMATTER.format(java.time.Instant.ofEpochMilli(timeMillis));
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** 自选删除：只删勾选的 folder+UID，并在服务端二次校验文件夹白名单，绝不碰收件箱/草稿箱。 */
+    public Mono<MailboxDeleteResult> deleteSelectedMessages(String accountId, List<MailboxDeleteKey> keys) {
+        return resolveForDetail(accountId)
+            .flatMap(acc -> Mono.fromCallable(() -> {
+                try {
+                    return callWithPluginLoader(() -> {
+                        synchronized (lockFor(accountKey(acc))) {
+                            return deleteSelectedInner(acc, keys, -1, null);
+                        }
+                    });
+                } catch (Throwable error) {
+                    log.warn("自选删除执行异常（{}）: {}", maskEmail(acc.getUsername()), error.toString());
+                    return errorDeleteResult(acc.getId(), keys == null ? 0 : keys.size(), error);
+                }
+            }).subscribeOn(Schedulers.boundedElastic())
+                .timeout(Duration.ofSeconds(280))
+                .onErrorResume(error -> Mono.just(
+                    errorDeleteResult(acc.getId(), keys == null ? 0 : keys.size(), error))));
+    }
+
+    /** 包内测试入口：指定端口与 SSL 执行自选删除。 */
+    MailboxDeleteResult deleteSelectedSync(GoodnightSetting.MailAccount acc, List<MailboxDeleteKey> keys,
+                                           int portOverride, Boolean sslOverride) {
+        try {
+            return callWithPluginLoader(() -> {
+                synchronized (lockFor(accountKey(acc))) {
+                    return deleteSelectedInner(acc, keys, portOverride, sslOverride);
+                }
+            });
+        } catch (Throwable error) {
+            return errorDeleteResult(acc.getId(), keys == null ? 0 : keys.size(), error);
+        }
+    }
+
+    private MailboxDeleteResult deleteSelectedInner(GoodnightSetting.MailAccount acc,
+                                                    List<MailboxDeleteKey> keys,
+                                                    int portOverride, Boolean sslOverride)
+        throws Exception {
+        String key = accountKey(acc);
+        if (keys == null || keys.isEmpty()) {
+            return new MailboxDeleteResult(false, acc.getId(), 0, 0, 0, 0, 0, -1,
+                "没有勾选任何邮件，未执行删除", now(), List.of());
+        }
+        if (keys.size() > DETAIL_DELETE_MAX) {
+            return new MailboxDeleteResult(false, acc.getId(), keys.size(), 0, 0, 0, 0, -1,
+                "单次最多删除 " + DETAIL_DELETE_MAX + " 封，请分批勾选删除", now(), List.of());
+        }
+        // 去重并保持顺序
+        var distinctMap = new java.util.LinkedHashMap<String, MailboxDeleteKey>();
+        for (var k : keys) {
+            if (k != null && k.folder() != null && !k.folder().isBlank() && k.uid() != null && k.uid() > 0) {
+                distinctMap.put(k.folder() + "\n" + k.uid(), k);
+            }
+        }
+        var distinct = new ArrayList<>(distinctMap.values());
+        int invalid = keys.size() - distinct.size();
+        var byFolder = new java.util.LinkedHashMap<String, List<MailboxDeleteKey>>();
+        for (var k : distinct) {
+            byFolder.computeIfAbsent(k.folder(), f -> new ArrayList<>()).add(k);
+        }
+
+        boolean ssl = sslOverride != null ? sslOverride : acc.isSsl();
+        String host = resolveImapHost(acc.getHost());
+        int port = portOverride > 0 ? portOverride : (ssl ? 993 : 143);
+        Store store = openImapStore(acc, host, port, ssl);
+        var logs = new ArrayList<String>();
+        int deleted = 0;
+        int notFound = 0;
+        int rejected = 0;
+        int staleSkipped = 0;
+        int failed = 0;
+        long freed = 0;
+        try {
+            var q0 = readQuota(store);
+            long beforeUsed = q0.used;
+            for (var entry : byFolder.entrySet()) {
+                String folderFullName = entry.getKey();
+                List<MailboxDeleteKey> folderKeys = entry.getValue();
+                // 单文件夹隔离：某个文件夹异常/断连不丢弃其他文件夹已删成功的结果
+                var outcome = deleteInOneFolder(store, folderFullName, folderKeys, logs);
+                deleted += outcome.deleted();
+                notFound += outcome.notFound();
+                rejected += outcome.rejected();
+                staleSkipped += outcome.staleSkipped();
+                failed += outcome.failed();
+                freed += outcome.freed();
+            }
+
+            var q1 = readQuota(store);
+            long usedAfter = q1.used >= 0 ? q1.used : (beforeUsed >= 0 ? Math.max(0, beforeUsed - freed) : -1);
+            String message;
+            if (deleted == 0) {
+                if (staleSkipped > 0) {
+                    message = "所选邮件所在文件夹的服务器索引已变化，为防止误删已全部安全跳过（0 封实际删除），请点「重新从服务器拉取」刷新列表后再勾选";
+                } else if (failed > 0) {
+                    message = "本次没有确认删除成功（有 " + failed + " 封在删除过程中断或失败，请重新拉取列表核对后重试）";
+                } else if (notFound > 0) {
+                    message = "所选邮件在服务器上已不存在（0 封实际删除，可能刚被其他客户端删掉或已清理）";
+                } else {
+                    message = "本次没有删除任何邮件";
+                }
+            } else {
+                message = "已从服务器彻底删除 " + deleted + " 封，释放 " + mb(freed) + " MB";
+                if (usedAfter >= 0) {
+                    message += "；删除后邮箱总占用约 " + mb(usedAfter) + " MB";
+                }
+                if (failed > 0) {
+                    message += "（另有 " + failed + " 封未确认删除成功，请重新拉取后核对重试）";
+                }
+            }
+            if (notFound > 0) {
+                message += "（另有 " + notFound + " 封在服务器上已不存在）";
+            }
+            if (staleSkipped > 0 && deleted > 0) {
+                message += "（另有 " + staleSkipped + " 封因索引变化安全跳过，请重新拉取后再删）";
+            }
+            if (rejected > 0) {
+                message += "（安全拦截非目标文件夹 " + rejected + " 条）";
+            }
+
+            // 同步刷新上方邮箱容量状态，避免还要等 6 小时定时任务才看到占用变化
+            var prev = statuses.get(key);
+            long statusUsed = usedAfter >= 0 ? usedAfter : (prev != null ? prev.usedBytes() : 0);
+            long statusLimit = q1.limit > 0 ? q1.limit
+                : (prev != null && prev.limitBytes() > 0 ? prev.limitBytes() : DEFAULT_LIMIT_BYTES);
+            statuses.put(key, new AccountStatus(
+                acc.getId(), displayLabel(acc), acc.getUsername(), host, true,
+                statusUsed, statusLimit, percent(statusUsed, statusLimit),
+                q1.used >= 0 || prev != null && prev.quotaSupported(),
+                now(), deleted > 0 ? now() : (prev != null ? prev.lastCleanupAt() : ""),
+                deleted, 0, deleted, freed, message, List.copyOf(logs)));
+
+            return new MailboxDeleteResult(deleted > 0, acc.getId(), distinct.size() + invalid,
+                deleted, notFound, rejected, freed, usedAfter, message, now(), List.copyOf(logs));
+        } finally {
+            try {
+                store.close();
+            } catch (Exception ignored) {
+                // 忽略关闭异常
+            }
+        }
+    }
+
+    private record FolderOutcome(int deleted, int notFound, int rejected, int staleSkipped,
+                                 int failed, long freed) {
+    }
+
+    /** 在单个白名单文件夹内删除所选 UID；内部捕获异常并闭合统计（未删成也未确认消失的计入 failed）。 */
+    private FolderOutcome deleteInOneFolder(Store store, String folderFullName,
+                                            List<MailboxDeleteKey> folderKeys, List<String> logs) {
+        int folderDeleted = 0;
+        int folderNotFound = 0;
+        int folderRejected = 0;
+        int folderStale = 0;
+        long folderFreed = 0;
+        Folder folder = null;
+        boolean opened = false;
+        try {
+            folder = store.getFolder(folderFullName);
+            if (folder == null || !folder.exists()) {
+                folderNotFound += folderKeys.size();
+                logs.add("文件夹「" + folderFullName + "」在服务器上不存在，跳过 " + folderKeys.size() + " 封");
+                return new FolderOutcome(0, folderNotFound, 0, 0, 0, 0);
+            }
+            // 安全红线：服务端再次校验文件夹必须是垃圾箱/已发送白名单，杜绝伪造请求删收件箱
+            boolean allowed = (folder.getType() & Folder.HOLDS_MESSAGES) != 0
+                && (isTrashOrJunk(folder) || isSent(folder));
+            if (!allowed) {
+                folderRejected += folderKeys.size();
+                logs.add("安全拦截：文件夹「" + folderFullName + "」不属于已删除/已发送，已拒绝删除");
+                log.warn("自选删除拒绝非目标文件夹（文件夹 {}，{} 封）", folderFullName, folderKeys.size());
+                return new FolderOutcome(0, 0, folderRejected, 0, 0, 0);
+            }
+
+            folder.open(Folder.READ_WRITE);
+            opened = true;
+            var imap = folder instanceof IMAPFolder f ? f : null;
+
+            // 防误删：UID 只在同一 UIDVALIDITY 下稳定有效。若两次连接之间服务器重建了邮箱索引
+            //（UIDVALIDITY 变化），旧 UID 可能指向另一封邮件，此时整批跳过并提示重新拉取。
+            List<MailboxDeleteKey> validKeys = folderKeys;
+            Long expectedValidity = folderKeys.stream()
+                .map(MailboxDeleteKey::uidValidity)
+                .filter(v -> v != null && v > 0)
+                .findFirst().orElse(null);
+            Long actualValidity = null;
+            if (imap != null && expectedValidity != null) {
+                try {
+                    long uv = imap.getUIDValidity();
+                    if (uv > 0) {
+                        actualValidity = uv;
+                    }
+                } catch (Exception ignored) {
+                    // 服务器未提供时不阻断，仍靠文件夹白名单 + UID 定位
+                }
+            }
+            if (actualValidity != null) {
+                Long actual = actualValidity;
+                validKeys = folderKeys.stream()
+                    .filter(k -> k.uidValidity() == null || k.uidValidity() <= 0
+                        || k.uidValidity().equals(actual))
+                    .toList();
+                int staleCount = folderKeys.size() - validKeys.size();
+                if (staleCount > 0) {
+                    folderStale += staleCount;
+                    logs.add("安全保护：文件夹「" + friendlyFolderLabel(folderFullName)
+                        + "」的服务器索引已变化（UIDVALIDITY 不一致），已跳过 " + staleCount
+                        + " 封防止误删，请点「重新从服务器拉取」刷新列表后再勾选");
+                }
+            }
+
+            if (!validKeys.isEmpty()) {
+                List<Long> uids = validKeys.stream().map(MailboxDeleteKey::uid).toList();
+                // 性能优化：按 UID 数组一次批量定位所有勾选邮件（并批量预取 SIZE），
+                // 避免逐封 getMessageByUID 在多封勾选时产生多轮往返
+                var msgByUid = new java.util.LinkedHashMap<Long, Message>();
+                var fetchFailedUids = new java.util.HashSet<Long>();
+                if (imap != null) {
+                    long[] uidArr = uids.stream().mapToLong(Long::longValue).toArray();
+                    Message[] fetched = null;
+                    try {
+                        fetched = imap.getMessagesByUID(uidArr);
+                        if (fetched != null) {
+                            for (Message m : fetched) {
+                                if (m != null) {
+                                    try {
+                                        msgByUid.put(imap.getUID(m), m);
+                                    } catch (Exception ignored) {
+                                        // 跳过读不到 UID 的异常项
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Exception e) {
+                        msgByUid.clear();
+                        fetched = null;
+                    }
+                    if (fetched == null) {
+                        for (Long uid : uids) {
+                            try {
+                                Message m = imap.getMessageByUID(uid);
+                                if (m != null) {
+                                    msgByUid.put(uid, m);
+                                }
+                            } catch (Exception e) {
+                                // 读取出错不能当成「不存在」，单独记失败
+                                fetchFailedUids.add(uid);
+                                if (!folder.isOpen()) {
+                                    break;
+                                }
+                            }
+                        }
+                    } else if (!msgByUid.isEmpty()) {
+                        try {
+                            var sizeProfile = new FetchProfile();
+                            sizeProfile.add(FetchProfile.Item.SIZE);
+                            imap.fetch(msgByUid.values().toArray(new Message[0]), sizeProfile);
+                        } catch (Exception ignored) {
+                            // SIZE 预取失败时下方 getSize 再兜底
+                        }
+                    }
+                } else {
+                    for (Long uid : uids) {
+                        try {
+                            Message m = folder.getMessage(uid.intValue());
+                            if (m != null) {
+                                msgByUid.put(uid, m);
+                            }
+                        } catch (Exception e) {
+                            fetchFailedUids.add(uid);
+                        }
+                    }
+                }
+
+                var batchMsgs = new ArrayList<Message>(DELETE_BATCH);
+                long batchBytes = 0;
+                boolean batchFailed = false;
+                for (Long uid : uids) {
+                    if (batchFailed) {
+                        break;
+                    }
+                    if (fetchFailedUids.contains(uid)) {
+                        // 已在 fetchFailedUids 中，文件夹末尾统一按 failed 计算，不重复计 notFound
+                        continue;
+                    }
+                    Message m = msgByUid.get(uid);
+                    if (m == null) {
+                        folderNotFound++;
+                        continue;
+                    }
+                    long size = 0;
+                    try {
+                        size = Math.max(0, m.getSize());
+                    } catch (Exception ignored) {
+                        // 大小未知按 0
+                    }
+                    batchMsgs.add(m);
+                    batchBytes += size;
+                    if (batchMsgs.size() >= DELETE_BATCH) {
+                        int count = batchMsgs.size();
+                        long bytes = batchBytes;
+                        if (expungeBatch(folder, imap, batchMsgs, logs, folderFullName)) {
+                            folderDeleted += count;
+                            folderFreed += bytes;
+                        } else {
+                            batchBytes = 0;
+                            batchFailed = true;
+                            break;
+                        }
+                        batchBytes = 0;
+                    }
+                }
+                if (!batchFailed && !batchMsgs.isEmpty()) {
+                    int count = batchMsgs.size();
+                    long bytes = batchBytes;
+                    if (expungeBatch(folder, imap, batchMsgs, logs, folderFullName)) {
+                        folderDeleted += count;
+                        folderFreed += bytes;
+                    }
+                    batchMsgs.clear();
+                }
+            }
+        } catch (Exception folderError) {
+            logs.add("「" + friendlyFolderLabel(folderFullName) + "」删除过程中断："
+                + friendlyReason(folderError) + "（已成功的部分已生效）");
+            log.warn("自选删除文件夹处理异常（{}）: {}", folderFullName, folderError.toString());
+        } finally {
+            if (opened && folder != null) {
+                try {
+                    folder.close(false);
+                } catch (Exception ignored) {
+                    // 忽略关闭异常
+                }
+            }
+        }
+        // 闭合账：总数 - 已删 - 已确认不存在 - 安全跳过 - 拒绝 = 失败/未完成数
+        int folderFailed = Math.max(0,
+            folderKeys.size() - folderDeleted - folderNotFound - folderStale - folderRejected);
+        if (folderFailed > 0) {
+            logs.add("「" + friendlyFolderLabel(folderFullName) + "」有 " + folderFailed
+                + " 封未确认删除成功（失败或中断，未计入已删封数），请点「重新从服务器拉取」核对");
+        }
+        if (folderDeleted > 0) {
+            logs.add("「" + friendlyFolderLabel(folderFullName) + "」彻底删除 " + folderDeleted
+                + " 封，释放 " + mb(folderFreed) + " MB");
+        }
+        return new FolderOutcome(folderDeleted, folderNotFound, folderRejected, folderStale,
+            folderFailed, folderFreed);
+    }
+
+    private boolean expungeBatch(Folder folder, IMAPFolder imap, List<Message> batchMsgs,
+                                 List<String> logs, String folderFullName) {
+        var arr = batchMsgs.toArray(new Message[0]);
+        try {
+            folder.setFlags(arr, new Flags(Flags.Flag.DELETED), true);
+            if (imap != null) {
+                imap.expunge(arr);
+            } else {
+                folder.expunge();
+            }
+            return true;
+        } catch (Exception error) {
+            String msg = "在「" + folderFullName + "」删除失败：" + shortMessage(error.getMessage() == null ? error.toString() : error.getMessage());
+            logs.add(msg);
+            log.warn("自选删除批次失败（{}）: {}", folderFullName, error.toString());
+            return false;
+        } finally {
+            batchMsgs.clear();
+        }
+    }
+
+    private Store openImapStore(GoodnightSetting.MailAccount acc, String host, int port, boolean ssl)
+        throws MessagingException {
+        var protocol = ssl ? "imaps" : "imap";
+        var prefix = "mail." + protocol + ".";
+        var props = new Properties();
+        props.put(prefix + "host", host);
+        props.put(prefix + "port", String.valueOf(port));
+        props.put(prefix + "connectiontimeout", "15000");
+        props.put(prefix + "timeout", "45000");
+        if (ssl) {
+            props.put(prefix + "ssl.enable", "true");
+        } else {
+            props.put(prefix + "starttls.enable", "true");
+        }
+        var session = Session.getInstance(props);
+        Store store = session.getStore(protocol);
+        try {
+            store.connect(host, port, acc.getUsername().trim(), acc.getPassword().trim());
+            sendImapId(store);
+            return store;
+        } catch (MessagingException | RuntimeException error) {
+            try {
+                store.close();
+            } catch (Exception ignored) {
+                // 忽略关闭异常
+            }
+            throw error;
+        }
+    }
+
+    private static String addresses(jakarta.mail.Address[] addrs) {
+        if (addrs == null || addrs.length == 0) {
+            return "";
+        }
+        var sb = new StringBuilder();
+        for (var a : addrs) {
+            if (a == null) continue;
+            if (sb.length() > 0) sb.append(", ");
+            sb.append(a.toString());
+        }
+        return shortText(sb.toString(), 120);
+    }
+
+    private static String shortText(String value, int max) {
+        if (value == null) return "";
+        var clean = value.replace('\n', ' ').replace('\r', ' ').trim();
+        return clean.length() > max ? clean.substring(0, max) + "…" : clean;
+    }
+
+    private static MailboxMessagesView errorMessagesView(GoodnightSetting.MailAccount acc, Throwable error) {
+        return new MailboxMessagesView(acc.getId(), acc.getUsername(), false, friendlyError(error),
+            0, DEFAULT_LIMIT_BYTES, false, 0, 0, 0, 0, 0, 0, 0, false, now(), List.of());
+    }
+
+    static MailboxDeleteResult errorDeleteResult(String accountId, int requested, Throwable error) {
+        if (isTimeoutError(error)) {
+            return new MailboxDeleteResult(false, accountId, requested, 0, 0, 0, 0, -1,
+                "删除处理等待超时（服务器后台可能仍在完成已开始的删除），请勿立即反复重试，请先点「重新从服务器拉取」核对实际列表",
+                now(), List.of("外层等待超时不能中断底层已发出的 IMAP 指令，已删除成功的部分不会回滚。"));
+        }
+        return new MailboxDeleteResult(false, accountId, requested, 0, 0, 0, 0, -1,
+            "删除失败：" + friendlyReason(error) + "（请以点「重新从服务器拉取」后的实际列表为准）",
+            now(), List.of());
     }
 
     // ===== 配合晚安计划群发：发信前/发信中保证空间 =====
@@ -386,7 +1208,23 @@ public class MailboxCleanupService {
      */
     private AccountStatus checkAndClean(GoodnightSetting.MailAccount account, int kind, long sendBytes) {
         synchronized (lockFor(accountKey(account))) {
-            return checkAndCleanLocked(account, kind, sendBytes);
+            // jakarta.mail 的 ServiceLoader 按线程 TCCL 查找 StreamProvider / 协议 Provider。
+            // 在 boundedElastic 或定时线程上默认 TCCL 指向 Halo 主程序类加载器，会加载到主程序
+            // （或其他插件）里的 angus-mail 实现，与插件自己的 Session/Store 类型不一致，导致
+            // "jakarta.mail.util.StreamProvider: ... MailStreamProvider not a subtype"（ServiceConfigurationError，
+            // 属于 Error 而非 Exception）。整段 IMAP 会话必须切到插件类加载器执行并恢复原 TCCL。
+            var holder = new java.util.concurrent.atomic.AtomicReference<AccountStatus>();
+            try {
+                SmtpMailService.withPluginLoader(() ->
+                    holder.set(checkAndCleanLocked(account, kind, sendBytes)));
+            } catch (Throwable error) {
+                log.warn("邮箱容量检查执行异常（{} / {}）: {}",
+                    displayLabel(account), maskEmail(account.getUsername()), error.toString());
+                return failedStatus(account, error);
+            }
+            var status = holder.get();
+            return status != null ? status : failedStatus(account,
+                new IllegalStateException("邮箱容量检查未返回状态"));
         }
     }
 
@@ -708,6 +1546,7 @@ public class MailboxCleanupService {
                 profile.add(FetchProfile.Item.ENVELOPE);
                 profile.add(FetchProfile.Item.FLAGS);
                 profile.add(FetchProfile.Item.SIZE);
+                profile.add(org.eclipse.angus.mail.imap.IMAPFolder.FetchProfileItem.INTERNALDATE);
                 if (folder instanceof IMAPFolder imapFolder) {
                     try {
                         imapFolder.fetch(messages, profile);
@@ -944,21 +1783,43 @@ public class MailboxCleanupService {
     }
 
     private static String friendlyError(Throwable error) {
-        var cause = error;
-        while (cause.getCause() != null && cause.getCause() != cause) {
-            cause = cause.getCause();
-        }
-        if (error instanceof AuthenticationFailedException || cause instanceof AuthenticationFailedException) {
-            return "IMAP 登录失败：授权码错误，或邮箱未开启 IMAP 服务";
-        }
-        if (error instanceof java.util.concurrent.TimeoutException) {
+        if (isTimeoutError(error)) {
             return "检查超时：请稍后重试，或确认邮箱可正常登录 IMAP";
         }
-        var message = cause.getMessage();
-        if (message == null || message.isBlank()) {
-            message = cause.getClass().getSimpleName();
+        return "检查失败：" + shortMessage(friendlyReason(error));
+    }
+
+    /** 纯原因描述（不带「检查失败」前缀），供删除日志与删除结果拼接，避免「删除失败：检查失败：」双前缀。 */
+    static String friendlyReason(Throwable error) {
+        var cursor = error;
+        var last = error;
+        while (cursor != null) {
+            last = cursor;
+            if (cursor instanceof AuthenticationFailedException) {
+                return "IMAP 登录失败：授权码错误，或邮箱未开启 IMAP 服务";
+            }
+            if (cursor instanceof java.util.concurrent.TimeoutException) {
+                return "操作超时：服务器响应过慢";
+            }
+            cursor = cursor == cursor.getCause() ? null : cursor.getCause();
         }
-        return "检查失败：" + shortMessage(message);
+        var message = last.getMessage();
+        if (message == null || message.isBlank()) {
+            message = last.getClass().getSimpleName();
+        }
+        return shortMessage(message);
+    }
+
+    private static boolean isTimeoutError(Throwable error) {
+        var cursor = error;
+        while (cursor != null) {
+            if (cursor instanceof java.util.concurrent.TimeoutException
+                || cursor.getClass().getName().contains("Timeout")) {
+                return true;
+            }
+            cursor = cursor == cursor.getCause() ? null : cursor.getCause();
+        }
+        return false;
     }
 
     private static String shortMessage(String message) {

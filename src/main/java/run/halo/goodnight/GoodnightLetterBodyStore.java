@@ -36,7 +36,8 @@ public class GoodnightLetterBodyStore {
     static final int MAX_INLINE_CHARS = 64 * 1024;
     static final String REF_PREFIX = "gnbody:";
     private static final int REF_LENGTH = REF_PREFIX.length() + 64;
-    private static final int CACHE_CAPACITY = 32;
+    /** 内存缓存条数：10M 字符中文 HTML 在堆内约 20MB，缓存过多会把小内存服务器的 JVM 压入频繁 Full GC，故限制为 4 条。 */
+    private static final int CACHE_CAPACITY = 4;
 
     private final Path directory;
     private final Map<String, String> cache = new LinkedHashMap<>(16, 0.75f, true) {
@@ -153,6 +154,61 @@ public class GoodnightLetterBodyStore {
 
     private static boolean needsOffload(String value) {
         return value != null && value.length() > MAX_INLINE_CHARS && !isRef(value);
+    }
+
+    /**
+     * 流式存储已合并好的外置正文文件：按块计算 SHA-256 并原子移动落盘，不读入完整字符串、不写内存缓存，
+     * 避免大正文（如 10MB HTML，Java UTF-16 下约 20MB char[]）在合并阶段占用上百 MB 堆内存触发 OOM。
+     */
+    public String storeFile(Path sourceFile) {
+        if (sourceFile == null || !Files.isRegularFile(sourceFile)) {
+            return "";
+        }
+        try {
+            Files.createDirectories(directory);
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[64 * 1024];
+            try (java.io.InputStream in = new java.io.BufferedInputStream(
+                    Files.newInputStream(sourceFile), 64 * 1024)) {
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    if (n > 0) md.update(buf, 0, n);
+                }
+            }
+            StringBuilder hex = new StringBuilder(64);
+            for (byte b : md.digest()) {
+                hex.append(Character.forDigit((b >> 4) & 0xF, 16))
+                    .append(Character.forDigit(b & 0xF, 16));
+            }
+            String hash = hex.toString();
+            Path target = directory.resolve(hash + ".txt");
+            long size = Files.size(sourceFile);
+            if (!Files.isRegularFile(target) || Files.size(target) != size) {
+                Path tmp = directory.resolve(hash + ".tmp-" + java.util.UUID.randomUUID() + ".tmp");
+                try {
+                    Files.copy(sourceFile, tmp, StandardCopyOption.REPLACE_EXISTING);
+                    try {
+                        Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING);
+                    } catch (AtomicMoveNotSupportedException e) {
+                        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } finally {
+                    Files.deleteIfExists(tmp);
+                }
+            }
+            return REF_PREFIX + hash;
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("JDK 缺少 SHA-256 算法", e);
+        } catch (IOException | RuntimeException e) {
+            throw new IllegalStateException("正文外置存储写入失败，未保存：请检查服务器磁盘空间或目录权限（"
+                + directory + "）", e);
+        }
+    }
+
+    /** 只读取还原值、不改动任何 CRD 对象：供后台列表/详情组装视图时安全使用。 */
+    public String resolveBody(String bodyOrRef) {
+        return readIfRef(bodyOrRef);
     }
 
     private String readIfRef(String value) {

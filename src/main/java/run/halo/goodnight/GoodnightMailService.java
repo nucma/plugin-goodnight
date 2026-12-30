@@ -36,6 +36,8 @@ public class GoodnightMailService {
     public static final String MAIL_RAW_REASON = "goodnight-mail-raw";
     static final String RECEIPT_EMAIL_ATTR = "receiptEmail";
     static final Duration SEND_TIMEOUT = Duration.ofSeconds(15);
+    /** 补发单封外层超时：须大于「发信前清理最坏 90s + 大邮件 SMTP 150s」，让内层超时先生效，避免外层取消后底层 SMTP 仍在发导致误判重发。 */
+    static final Duration RESEND_SINGLE_TIMEOUT = Duration.ofSeconds(260);
     /** 群发节奏：每封之间随机 3–5 秒，避免固定间隔像脚本；最后一封不等待。 */
     static final long SEND_GAP_MIN_MS = 3000;
     static final long SEND_GAP_MAX_MS = 5000;
@@ -274,7 +276,7 @@ public class GoodnightMailService {
                     var html = rawHtml ? personalized : wrapHtml(title, personalized);
                     return deliverViaSmtpChannels(email, school, mailSubject, html);
                 });
-        }).timeout(Duration.ofSeconds(45)).onErrorResume(error -> Mono.just(new SmtpMailService.DeliveryResult(
+        }).timeout(RESEND_SINGLE_TIMEOUT).onErrorResume(error -> Mono.just(new SmtpMailService.DeliveryResult(
             false, error.getMessage() == null ? error.toString() : error.getMessage())));
     }
 

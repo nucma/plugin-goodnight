@@ -85,6 +85,77 @@ class GoodnightLetterCreateSyncTest {
         return captor.getValue().getSpec();
     }
 
+    @Test
+    void 列表轻量视图保留引用而详情还原且不污染原对象() throws Exception {
+        var dir = java.nio.file.Files.createTempDirectory("gn-view-body");
+        try {
+            var bodyStore = new GoodnightLetterBodyStore(dir);
+            String bigHtml = "<p>" + "晚安灯火".repeat(30_000) + "</p>"; // 约 12 万字符，超过 64KB 内联上限
+            var item = new GoodnightLetter.Letter();
+            item.setTitle("大正文");
+            item.setBody(bigHtml);
+            item.setEnabled(true);
+            var spec = new GoodnightLetter.Spec();
+            spec.setLetters(new java.util.ArrayList<>(List.of(item)));
+            var letter = new GoodnightLetter();
+            letter.setSpec(spec);
+            // offload 后 CRD 里存的是引用
+            bodyStore.offload(letter);
+            String ref = spec.getLetters().get(0).getBody();
+            assertTrue(ref.startsWith("gnbody:"));
+
+            var endpoint = new GoodnightAdminEndpoint(
+                mock(GoodnightSendExecutor.class),
+                mock(GoodnightMailService.class),
+                mock(GoodnightSettingStore.class),
+                mock(SignupReceiptMailService.class),
+                mock(ReactiveExtensionClient.class),
+                mock(ExtensionClient.class),
+                mock(MailboxCleanupService.class),
+                mock(GoodnightSignupService.class),
+                mock(GoodnightResendService.class),
+                bodyStore);
+
+            var light = endpoint.toLetterView(letter, false);
+            assertEquals(ref, light.letters().get(0).getBody(), "轻量列表必须只回引用，不能内联 MB 级正文");
+
+            var full = endpoint.toLetterView(letter, true);
+            assertEquals(bigHtml, full.letters().get(0).getBody(), "按需详情应还原真实正文");
+            assertEquals(ref, spec.getLetters().get(0).getBody(), "组装详情不得把 CRD 对象里的引用原地替换为 MB 级字符串");
+        } finally {
+            try (var walk = java.nio.file.Files.walk(dir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { java.nio.file.Files.deleteIfExists(p); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
+
+    @org.junit.jupiter.api.Test
+    void 流式storeFile哈希与原方法一致且不读入字符串缓存() throws Exception {
+        var dir = java.nio.file.Files.createTempDirectory("gn-store-file");
+        try {
+            var bodyStore = new GoodnightLetterBodyStore(dir);
+            String html = "<!DOCTYPE html><html><body>" + "万家灯火晚安".repeat(50_000) + "</body></html>";
+            String directRef = bodyStore.store(html);
+            java.nio.file.Path tmpFile = dir.resolve("merged-stream.txt");
+            java.nio.file.Files.writeString(tmpFile, html, java.nio.charset.StandardCharsets.UTF_8);
+
+            String fileRef = bodyStore.storeFile(tmpFile);
+            assertEquals(directRef, fileRef, "流式 storeFile 与原 store(String) 的哈希引用必须完全一致");
+            assertEquals(html, bodyStore.resolveBody(fileRef), "流式落盘后的正文必须逐字一致");
+
+            String missingRef = bodyStore.storeFile(dir.resolve("not-exists.txt"));
+            assertEquals("", missingRef);
+        } finally {
+            try (var walk = java.nio.file.Files.walk(dir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { java.nio.file.Files.deleteIfExists(p); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
+
     private static GoodnightLetter.Letter letter(String title, String subject, String body,
                                                  boolean enabled) {
         var l = new GoodnightLetter.Letter();

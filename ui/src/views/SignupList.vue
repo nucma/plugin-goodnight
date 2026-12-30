@@ -19,6 +19,7 @@ import {
   getTextLabels,
   listMembers,
   listLetters,
+  getLetterDetail,
   listSignups,
   mailToSignup,
   saveLetter,
@@ -48,6 +49,10 @@ import {
   previewLetter,
   getMailboxStatus,
   triggerMailboxCleanup,
+  getMailboxMessages,
+  deleteMailboxMessages,
+  type MailboxMessagesView,
+  type MailboxMessageItem,
   type MemberItem,
   type PublicConfig,
   type MailboxStatusView,
@@ -376,24 +381,80 @@ function combineSendAt(letter: GoodnightLetter): string {
   return letter.date && letter.time ? `${letter.date}T${letter.time}` : "";
 }
 
+function isBodyRef(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith("gnbody:");
+}
+
+const letterBodiesLoading = new Set<string>();
+
+/** 按需拉取单条任务的完整正文：只填本地仍是 gnbody: 引用的槽位，绝不覆盖用户已改/已加载的内容 */
+async function loadLetterBodies(letter: GoodnightLetter) {
+  const name = letter.name;
+  if (!name || letterBodiesLoading.has(name)) return;
+  const needsBody = (letter.letters || []).some((o) => isBodyRef(o?.body)) || isBodyRef(letter.body);
+  if (!needsBody) return;
+  letterBodiesLoading.add(name);
+  try {
+    const detail = await getLetterDetail(name);
+    // 从当前 letters.value 重新定位响应式对象（期间列表可能被后台刷新替换过）
+    const current = letters.value.find((l) => l.name === name) as any;
+    if (!current) return;
+    const detailLetters: any[] = (detail.letters && detail.letters.length)
+      ? detail.letters
+      : [{ title: detail.subject || "", body: detail.body || "", enabled: true, uploadedFileName: detail.uploadedFileName || "" }];
+    const localLetters: any[] = current.letters || [];
+    for (let j = 0; j < localLetters.length; j++) {
+      if (isBodyRef(localLetters[j]?.body) && detailLetters[j] && !isBodyRef(detailLetters[j].body)) {
+        localLetters[j].body = detailLetters[j].body;
+        if (localLetters[j].uploadedFileName !== undefined) {
+          localLetters[j].uploadedFileName = localLetters[j].uploadedFileName || detailLetters[j].uploadedFileName || "";
+        }
+      }
+    }
+    if (isBodyRef(current.body) && detail.body) current.body = detail.body;
+  } catch (error) {
+    console.error("加载任务正文失败", error);
+  } finally {
+    letterBodiesLoading.delete(name);
+  }
+}
+
 async function fetchLetters() {
   lettersLoading.value = true;
   try {
     const list = await listLetters();
-    letters.value = list.map((item, i) => {
+    const prevByName = new Map(letters.value.filter((l) => l.name).map((l) => [l.name, l] as const));
+    const next = list.map((item, i) => {
+      const prev = item.name ? prevByName.get(item.name) : undefined;
       const parts = splitSendAt(item.sendAt);
-      const mapped = { ...item, date: parts.date, time: parts.time, uiId: item.name || `task-${i}` };
+      const mapped: any = { ...item, date: parts.date, time: parts.time, uiId: prev?.uiId || item.name || `task-${i}` };
       /* 旧任务只有任务级正文时，转成第一封信；任务永远至少有一封，第一封始终生效 */
       if (!mapped.letters || mapped.letters.length === 0) {
         mapped.letters = [{
           title: mapped.subject || "",
-          body: mapped.body || "",
+          body: prev && !isBodyRef(prev.body) && prev.body ? prev.body : (mapped.body || ""),
           uploadedFileName: mapped.uploadedFileName || "",
           enabled: true,
         }];
+      } else if (prev?.letters) {
+        // 列表接口只回引用：本地已经加载/编辑过的正文继续沿用，避免把编辑框里的正文冲成引用
+        mapped.letters = mapped.letters.map((one: any, j: number) => {
+          const localOne = prev.letters?.[j];
+          if (one && isBodyRef(one.body) && localOne?.body && !isBodyRef(localOne.body)) {
+            return { ...one, body: localOne.body };
+          }
+          return one;
+        });
       }
       return mapped;
     });
+    letters.value = next;
+    // 已展开的任务后台补齐正文（懒加载，不阻塞按钮转圈）
+    for (const mapped of next) {
+      if (mapped.name && expandedTasks.value[ mapped.uiId || mapped.name ] === true) {
+        void loadLetterBodies(mapped);
+      }
+    }
   } catch (error) {
     console.error("加载定时发信任务失败", error);
     Toast.error("加载定时任务失败");
@@ -414,6 +475,7 @@ function toggleTask(letter: GoodnightLetter) {
   const key = taskUiKey(letter);
   expandedTasks.value[key] = !expandedTasks.value[key];
   if (expandedTasks.value[key] && letter.name) {
+    void loadLetterBodies(letter);
     void loadLetterPreview(letter);
   }
 }
@@ -559,12 +621,16 @@ function bodyFingerprint(fileName: string, body: string): string {
   return `${fileName}|${body.length}|${hash}`;
 }
 
-async function bodyValueForSave(fileName: string, body: string): Promise<string> {
+async function bodyValueForSave(
+  fileName: string,
+  body: string,
+  onProgress?: (done: number, total: number) => void
+): Promise<string> {
   if (!body || body.length <= LARGE_BODY_CHARS || body.startsWith("gnbody:")) return body;
   const key = bodyFingerprint(fileName, body);
   const cached = chunkedRefCache.get(key);
   if (cached) return cached;
-  const stored = await uploadLetterBodyChunked(fileName, body);
+  const stored = await uploadLetterBodyChunked(fileName, body, onProgress);
   if (stored) {
     if (chunkedRefCache.size >= 8) {
       const oldest = chunkedRefCache.keys().next().value;
@@ -576,16 +642,18 @@ async function bodyValueForSave(fileName: string, body: string): Promise<string>
 }
 
 /** 保存前把大正文换成服务端外置引用，其余字段与 taskSavePayload 完全一致。 */
-async function prepareTaskSavePayload(letter: GoodnightLetter, enabled: boolean) {
+async function prepareTaskSavePayload(letter: GoodnightLetter, enabled: boolean, onStage?: (s: string) => void) {
   const base = taskSavePayload(letter, enabled);
-  let body = await bodyValueForSave(base.uploadedFileName || "letter-1.html", base.body);
+  const progress = (done: number, total: number) =>
+    onStage?.(total > 1 ? `上传正文 ${done}/${total}` : "上传正文");
+  let body = await bodyValueForSave(base.uploadedFileName || "letter-1.html", base.body, progress);
   const letters: any[] = [];
   for (let i = 0; i < (base.letters || []).length; i++) {
     const one: any = base.letters[i];
     const original = one?.body || "";
     if (original.length > LARGE_BODY_CHARS && !original.startsWith("gnbody:")) {
       const fileName = one?.uploadedFileName || one?.title || `letter-${i + 1}.html`;
-      const stored = await bodyValueForSave(fileName, original);
+      const stored = await bodyValueForSave(fileName, original, progress);
       letters.push({ ...one, body: stored });
     } else {
       letters.push(one);
@@ -1070,7 +1138,8 @@ async function toggleLetterEnabled(letter: GoodnightLetter, event?: Event) {
       ...(await prepareTaskSavePayload(letter, enabled)),
     });
     Toast.success(enabled ? "任务已启用" : "任务已停用");
-    await fetchLetters();
+    // 后台轻量刷新状态标签（只回元数据，体积小），不再阻塞按钮 loading
+    void fetchLetters();
   } catch (error) {
     letter.enabled = !enabled;
     console.error("切换任务启停失败", error);
@@ -1083,31 +1152,55 @@ async function toggleLetterEnabled(letter: GoodnightLetter, event?: Event) {
   }
 }
 
+const letterSaveStage = ref<Record<string, string>>({});
+
 async function saveOneLetter(letter: GoodnightLetter) {
   if (!letter.date) {
     Toast.warning("请选择发送日期");
     return;
   }
   const key = letter.name || "new";
+  if (letterSaving.value.has(key)) return;
   const oldKey = taskUiKey(letter);
-  const wasNew = !letter.name;
   markBusy(letterSaving, key, true);
+  letterSaveStage.value = { ...letterSaveStage.value, [key]: "准备中" };
+  const setStage = (s: string) => {
+    letterSaveStage.value = { ...letterSaveStage.value, [key]: s };
+  };
   try {
-    await saveLetter({
+    setStage("上传正文");
+    const payload = await prepareTaskSavePayload(letter, letter.enabled, setStage);
+    setStage("保存中");
+    const savedName = await saveLetter({
       ...(letter.name ? { name: letter.name } : {}),
-      ...(await prepareTaskSavePayload(letter, letter.enabled)),
+      ...payload,
     });
-    Toast.success("任务已保存");
-    await fetchLetters();
-    if (letter.name) {
-      expandedTasks.value[letter.name] = wasNew || expandedTasks.value[oldKey] === true;
-      if (oldKey !== letter.name) delete expandedTasks.value[oldKey];
+    // 本地已是最新内容，直接保留展开状态与正文，不再 await 全量拉列表阻塞转圈
+    if (!letter.name && savedName) {
+      letter.name = savedName;
     }
+    if (savedName || letter.name) {
+      expandedTasks.value[oldKey] = true;
+      expandedTasks.value[letter.name] = true;
+    }
+    Toast.success("任务已保存");
+    void fetchLetters();
   } catch (error) {
     console.error("保存任务失败", error);
-    Toast.error("保存失败，请稍后重试");
+    const status = (error as { response?: { status?: number } })?.response?.status;
+    const respData = (error as { response?: { data?: { message?: string; detail?: string } } })?.response?.data;
+    const errMsg = (error as { message?: string; code?: string })?.message || "";
+    const reason = status === 413
+      ? "分片大小超出服务器限制（413），请联系管理员调大上传限制"
+      : status === 403
+        ? "没有保存权限（需晚安计划管理权限）"
+        : (respData?.message || respData?.detail || (status ? `服务器返回 ${status}` : "") || (errMsg.includes("timeout") ? "请求超时，请重试" : errMsg) || "请稍后重试");
+    Toast.error(`保存失败：${reason}`, { duration: 8000 } as any);
   } finally {
     markBusy(letterSaving, key, false);
+    const next = { ...letterSaveStage.value };
+    delete next[key];
+    letterSaveStage.value = next;
   }
 }
 
@@ -1642,13 +1735,21 @@ function confirmMailboxCleanup(accountId: string, label: string) {
 
 /** 展示行：优先用后端检查结果；还没检查过的启用账号也补一行，方便直接手动清理。 */
 const mailboxRows = computed(() => {
-  const rows = (mailboxStatus.value?.accounts || []).map((s) => ({ ...s, checked: true }));
-  const seen = new Set(rows.map((s) => s.accountId || s.username));
+  const rows = (mailboxStatus.value?.accounts || []).map((s) => ({
+    ...s,
+    checked: !!(s.checkedAt && s.checkedAt.length > 0),
+  }));
+  const seen = new Set<string>();
+  for (const s of rows) {
+    if (s.accountId) seen.add(s.accountId);
+    if (s.username) seen.add(s.username.trim().toLowerCase());
+  }
   for (const acc of settings.value?.mailAccounts || []) {
     if (!acc.enabled || !acc.username?.trim() || !acc.password?.trim()) continue;
     const key = (acc.id || acc.username || "").trim();
-    if (!key || seen.has(key)) continue;
+    if (!key || seen.has(key) || seen.has(acc.username.trim().toLowerCase())) continue;
     seen.add(key);
+    seen.add(acc.username.trim().toLowerCase());
     rows.push({
       accountId: acc.id || acc.username,
       label: acc.label || acc.username,
@@ -1672,6 +1773,213 @@ const mailboxRows = computed(() => {
   }
   return rows;
 });
+// ===== 邮件明细查看与自选删除 =====
+const detailPanelRef = ref<HTMLElement | null>(null);
+const mailboxDetailOpen = ref(false);
+const detailAccountKey = ref("");
+const mailboxMessages = ref<MailboxMessagesView | null>(null);
+const mailboxMsgLoading = ref(false);
+const mailboxMsgDeleting = ref(false);
+const mailboxMsgSort = ref<"oldest" | "largest" | "newest">("oldest");
+const mailboxMsgLimit = ref(200);
+const selectedMsgKeys = ref<string[]>([]);
+const mailboxLastDeleteText = ref("");
+const mailboxLastDeleteOk = ref(false);
+const mailboxLastDeleteLogs = ref<string[]>([]);
+const mailboxMsgLoadError = ref("");
+let detailReqSeq = 0;
+
+function msgKey(m: { folder: string; uid: number }): string {
+  return `${m.folder}\n${m.uid}`;
+}
+function formatSize(bytes: number): string {
+  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+const detailAccountLabel = computed(() => {
+  const found = mailboxRows.value.find((s) => (s.accountId || s.username) === detailAccountKey.value);
+  return found ? (found.label || found.username || detailAccountKey.value) : detailAccountKey.value;
+});
+
+function openMailboxDetail(s: { accountId?: string; username?: string }) {
+  const key = s.accountId || s.username || "";
+  if (!key) return;
+  if (mailboxDetailOpen.value && detailAccountKey.value === key) {
+    mailboxDetailOpen.value = false;
+    return;
+  }
+  if (detailAccountKey.value !== key) {
+    detailAccountKey.value = key;
+    selectedMsgKeys.value = [];
+    mailboxMessages.value = null;
+    mailboxLastDeleteText.value = "";
+    mailboxLastDeleteLogs.value = [];
+  }
+  mailboxDetailOpen.value = true;
+  void loadMailboxMessages(false);
+  nextTick(() => detailPanelRef.value?.scrollIntoView({ behavior: "smooth", block: "nearest" }));
+}
+
+function switchDetailAccount(key: string) {
+  if (!key || detailAccountKey.value === key) return;
+  detailAccountKey.value = key;
+  selectedMsgKeys.value = [];
+  mailboxLastDeleteText.value = "";
+  mailboxLastDeleteLogs.value = [];
+  void loadMailboxMessages(false);
+}
+
+async function loadMailboxMessages(keepSelection = true): Promise<boolean> {
+  if (!detailAccountKey.value) return false;
+  const seq = ++detailReqSeq;
+  mailboxMsgLoading.value = true;
+  mailboxMsgLoadError.value = "";
+  try {
+    const view = await getMailboxMessages({
+      accountId: detailAccountKey.value,
+      limit: mailboxMsgLimit.value,
+      sort: mailboxMsgSort.value,
+    });
+    if (seq !== detailReqSeq) return false;
+    mailboxMessages.value = view;
+    const present = new Set((view.messages || []).map(msgKey));
+    // 已经被服务器删掉的邮件不在新列表里，自动从勾选集合剔除，界面直接体现“真删了”
+    if (keepSelection) {
+      selectedMsgKeys.value = selectedMsgKeys.value.filter((k) => present.has(k));
+    } else {
+      selectedMsgKeys.value = [];
+    }
+    if (!view.ok) {
+      mailboxMsgLoadError.value = view.message || "服务器读取失败";
+    }
+    return !!view.ok;
+  } catch (error) {
+    if (seq !== detailReqSeq) return false;
+    const status = (error as { response?: { status?: number } })?.response?.status;
+    const msg = (error as { response?: { data?: { message?: string } } })?.response?.data?.message;
+    const reason = status === 403 ? "没有查看权限（需晚安计划查看权限）" : (msg || "网络异常或超时");
+    mailboxMsgLoadError.value = `拉取失败：${reason}。当前若仍显示列表，可能是旧缓存，请点「重新从服务器拉取」核对。`;
+    Toast.error(reason || "读取邮件明细失败，请稍后重试");
+    return false;
+  } finally {
+    if (seq === detailReqSeq) mailboxMsgLoading.value = false;
+  }
+}
+
+watch([mailboxMsgSort, mailboxMsgLimit], () => {
+  if (mailboxDetailOpen.value && detailAccountKey.value) {
+    void loadMailboxMessages(true);
+  }
+});
+
+const allVisibleSelected = computed(() => {
+  const list = mailboxMessages.value?.messages || [];
+  if (list.length === 0) return false;
+  const set = new Set(selectedMsgKeys.value);
+  return list.every((m) => set.has(msgKey(m)));
+});
+
+function toggleSelectAllVisible() {
+  const list = mailboxMessages.value?.messages || [];
+  const next = new Set(selectedMsgKeys.value);
+  if (allVisibleSelected.value) {
+    for (const m of list) next.delete(msgKey(m));
+  } else {
+    for (const m of list) next.add(msgKey(m));
+  }
+  selectedMsgKeys.value = [...next];
+}
+function isMsgChecked(m: MailboxMessageItem): boolean {
+  return selectedMsgKeys.value.includes(msgKey(m));
+}
+function toggleMsgChecked(m: MailboxMessageItem) {
+  const k = msgKey(m);
+  selectedMsgKeys.value = isMsgChecked(m)
+    ? selectedMsgKeys.value.filter((x) => x !== k)
+    : [...selectedMsgKeys.value, k];
+}
+
+function confirmDeleteSelected() {
+  const items = (mailboxMessages.value?.messages || [])
+    .filter((m) => isMsgChecked(m))
+    .map((m) => ({ folder: m.folder, uid: m.uid, uidValidity: m.uidValidity ?? null }));
+  if (items.length === 0) {
+    Toast.warning("请先勾选要删除的邮件");
+    return;
+  }
+  const sumSize = (mailboxMessages.value?.messages || [])
+    .filter((m) => isMsgChecked(m))
+    .reduce((acc, m) => acc + (m.sizeBytes || 0), 0);
+  Dialog.warning({
+    title: `彻底删除所选 ${items.length} 封邮件？`,
+    description: `将从「${detailAccountLabel.value}」的已删除/垃圾箱与已发送中彻底删除这 ${items.length} 封邮件（约 ${formatSize(sumSize)}），彻底删除后无法从服务器恢复。确认后会立即重新从服务器拉取列表核对。收件箱与草稿箱不受影响。`,
+    confirmType: "danger",
+    onConfirm: async () => {
+      await doDeleteSelected(items);
+    },
+  });
+}
+
+async function doDeleteSelected(items: { folder: string; uid: number; uidValidity?: number | null }[]) {
+  if (mailboxMsgDeleting.value) return;
+  mailboxMsgDeleting.value = true;
+  try {
+    const targetKeys = new Set(items.map((i) => `${i.folder}\n${i.uid}`));
+    const res = await deleteMailboxMessages(detailAccountKey.value, items);
+    mailboxLastDeleteLogs.value = res.logs || [];
+    selectedMsgKeys.value = [];
+    // 先把本次提交的邮件从本地显示列表移除，避免重拉期间又误勾已删邮件
+    if (res.deleted > 0 && mailboxMessages.value?.messages) {
+      mailboxMessages.value.messages = mailboxMessages.value.messages.filter((m) => !targetKeys.has(msgKey(m)));
+    }
+    // 重新从服务器只读拉取列表 + 刷新顶部容量条，再根据重拉结果如实生成核对结论
+    const reloadOk = await loadMailboxMessages(true);
+    await refreshMailboxStatus(true);
+    let text = `${res.deletedAt ? shortTime(res.deletedAt) : ""} ${res.message}`.trim();
+    if (!reloadOk) {
+      text += " 注意：自动重新拉取列表核对失败，下方列表可能仍是旧缓存，请手动点「重新从服务器拉取」核对。";
+      mailboxLastDeleteOk.value = false;
+    } else if (res.deleted > 0) {
+      const remaining = (mailboxMessages.value?.messages || []).filter((m) => targetKeys.has(msgKey(m))).length;
+      if (remaining === 0) {
+        text += " 已重新从服务器拉取核对：本次提交的邮件已全部不在列表里。";
+        mailboxLastDeleteOk.value = true;
+      } else {
+        text += ` 已重新拉取列表核对：列表中仍显示本次提交的 ${remaining} 封，请结合下方日志确认（可能索引已变化或未删成）。`;
+        mailboxLastDeleteOk.value = false;
+      }
+    } else {
+      text += " 下方列表已重新从服务器拉取（本次未发生删除）。";
+      mailboxLastDeleteOk.value = false;
+    }
+    mailboxLastDeleteText.value = text;
+    if (res.deleted > 0) {
+      Toast.success(`已彻底删除 ${res.deleted} 封（释放 ${formatSize(res.freedBytes)}）`);
+    } else {
+      Toast.warning(res.message || "本次没有删除任何邮件");
+    }
+  } catch (error) {
+    console.error("自选删除失败", error);
+    const status = (error as { response?: { status?: number } })?.response?.status;
+    const isTimeout = (error as { code?: string; message?: string })?.code === "ECONNABORTED";
+    const msg = (error as { response?: { data?: { message?: string } } })?.response?.data?.message;
+    mailboxLastDeleteOk.value = false;
+    mailboxLastDeleteLogs.value = [];
+    if (status === 403) {
+      mailboxLastDeleteText.value = "删除失败：当前登录账号没有晚安计划「管理」权限，无法彻底删除邮件，请联系管理员授权。";
+      Toast.warning("没有删除权限，请联系管理员授权");
+    } else if (isTimeout) {
+      mailboxLastDeleteText.value = "删除请求等待超时：服务器后台可能仍在完成已开始的删除，请勿立即反复重试，请先点「重新从服务器拉取」核对实际列表。";
+      Toast.warning("删除等待超时，请先重新拉取列表核对");
+    } else {
+      mailboxLastDeleteText.value = `删除请求失败：${msg || "网络异常"}（请以点「重新从服务器拉取」后的实际列表为准）`;
+      Toast.error("删除请求失败，请重新拉取列表确认");
+    }
+  } finally {
+    mailboxMsgDeleting.value = false;
+  }
+}
+
 function toggleAccountSchool(acc: MailAccount, school: string) {
   const i = acc.schools.indexOf(school);
   if (i >= 0) acc.schools.splice(i, 1);
@@ -2712,8 +3020,169 @@ async function handleSendSignupMail() {
         <!-- 发信邮箱 -->
 
         <div v-show="settingsTab === 'mail'" class="gn-form-card">
+          <div class="gn-account gn-mailbox-card">
+            <div class="gn-account-head gn-mailbox-head">
+              <strong class="gn-mailbox-title">邮箱容量自动清理（含 Halo 系统邮箱）</strong>
+              <div class="gn-spacer"></div>
+              <VButton size="sm" :disabled="mailboxLoading || mailboxTriggering"
+                @click="refreshMailboxStatus()">刷新状态</VButton>
+              <VButton size="sm" :disabled="mailboxLoading || mailboxTriggering || mailboxStatus?.running"
+                @click="runMailboxCleanup()">
+                {{ mailboxStatus?.running || mailboxTriggering ? "处理中…" : "检查并清理（超 900MB）" }}
+              </VButton>
+            </div>
+            <ul class="gn-mailbox-tips">
+              <li><b>覆盖范围</b>：自动包含 Halo「系统 → 邮件」里配置的发信邮箱，<b>不需要</b>开启下方「使用独立邮箱发信」；若同时开启了独立邮箱，也会一并检查（同一邮箱自动去重）。</li>
+              <li><b>自动清理</b>：每 6 小时检查一次。超过 900 MB 时，按旧到新彻底删除「已删除/垃圾箱」→「已发送」，降到 200 MB 以下；收件箱与草稿箱不动。</li>
+              <li><b>群发保护</b>：最后一晚 10 MB/封、上百份的大邮件，无论走 Halo 系统邮箱还是独立邮箱，发信前与发信过程中都会在约 800 MB 提前清理「已发送」，防止写满 1 GB 发不出去。</li>
+              <li><b>手动清理</b>：每行右侧「清理到 200MB」立即彻底清理该邮箱旧邮件，可用来测试（二次确认，不可恢复）。IMAP 自动连接（如 smtp.qq.com → imap.qq.com），用同一授权码，需邮箱已开启 IMAP。</li>
+            </ul>
+            <div class="gn-mailbox-list">
+              <div v-if="mailboxRows.length === 0" class="gn-help">
+                {{ mailboxLoading ? "正在读取…" : "暂无可用邮箱。请先在 Halo 后台「系统 → 邮件」里开启 SMTP 发信，或开启下方「使用独立邮箱发信」并填写邮箱账号。" }}
+              </div>
+              <div v-for="s in mailboxRows" :key="s.accountId || s.username" class="gn-mailbox-item">
+                <div class="gn-mailbox-line">
+                  <div class="gn-mailbox-id">
+                    <strong>{{ s.label || s.username }}</strong>
+                    <small>{{ s.username }}<template v-if="s.accountId === 'halo-system'"> · 来自 Halo 邮件设置</template></small>
+                  </div>
+                  <div class="gn-spacer"></div>
+                  <span v-if="mailboxIsBusy(s)" class="gn-mailbox-badge">正在检查/清理…</span>
+                  <template v-if="s.checked && s.ok">
+                    <div class="gn-mailbox-usage">
+                      <span :class="['gn-mailbox-mb', { over: s.usagePercent >= 90, warn: s.usagePercent >= 80 && s.usagePercent < 90 }]">
+                        {{ formatMb(s.usedBytes) }} <em>/ {{ formatMb(s.limitBytes) }}（{{ s.usagePercent }}%）</em>
+                      </span>
+                      <div class="gn-mailbox-bar">
+                        <i :class="{ over: s.usagePercent >= 90, warn: s.usagePercent >= 80 && s.usagePercent < 90 }"
+                          :style="{ width: Math.min(100, s.usagePercent) + '%' }"></i>
+                      </div>
+                    </div>
+                  </template>
+                  <span v-else-if="s.checked && !s.ok" class="gn-mailbox-mb err">读取失败</span>
+                  <span v-else class="gn-mailbox-mb muted">未检查</span>
+                  <VButton size="sm"
+                    :disabled="mailboxMsgLoading && mailboxDetailOpen && detailAccountKey === (s.accountId || s.username)"
+                    @click="openMailboxDetail(s)">
+                    {{ mailboxDetailOpen && detailAccountKey === (s.accountId || s.username) ? "收起明细" : "查看/选删邮件" }}
+                  </VButton>
+                  <VButton size="sm" type="danger" class="gn-mailbox-del"
+                    :title="'彻底删除「已删除/垃圾箱」和「已发送」的旧邮件到 200MB 以下（不可恢复）'"
+                    :disabled="mailboxLoading || mailboxTriggering || mailboxStatus?.running"
+                    @click="confirmMailboxCleanup(s.accountId || s.username, s.label || s.username)">
+                    清理到 200MB
+                  </VButton>
+                </div>
+                <p :class="['gn-help', 'gn-mailbox-msg', { err: !s.ok && s.checked }]">{{ s.message }}</p>
+                <div class="gn-mailbox-meta">
+                  <span v-if="s.lastCleanupAt" class="gn-mailbox-tag" :title="s.lastCleanupAt">
+                    上次清理 {{ s.deletedCount }} 封（{{ shortTime(s.lastCleanupAt) }}）
+                  </span>
+                  <span v-if="s.checkedAt" class="gn-mailbox-time">检查于 {{ shortTime(s.checkedAt) }}</span>
+                </div>
+                <ul v-if="s.logs && s.logs.length" class="gn-mailbox-logs">
+                  <li v-for="(log, i) in s.logs" :key="i">{{ log }}</li>
+                </ul>
+              </div>
+              <p v-if="mailboxStatus?.lastRunAt" class="gn-help">上次检查：{{ mailboxStatus.lastRunAt }}</p>
+            </div>
 
-          <h3 class="gn-card-title">发信方式</h3>
+            <div v-if="mailboxDetailOpen" ref="detailPanelRef" class="gn-mailbox-detail">
+              <div class="gn-mailbox-detail-head">
+                <strong>邮件明细：{{ detailAccountLabel || detailAccountKey }}</strong>
+                <span class="gn-help">（实时只读拉取，不会把邮件标为已读；只列出垃圾箱/已发送，收件箱绝不出现）</span>
+              </div>
+              <div v-if="mailboxRows.length > 1" class="gn-mailbox-switch">
+                <button v-for="r in mailboxRows" :key="r.accountId || r.username" type="button"
+                  :class="['gn-msg-pill', { active: detailAccountKey === (r.accountId || r.username) }]"
+                  @click="switchDetailAccount(r.accountId || r.username)">
+                  {{ r.label || r.username }}
+                </button>
+              </div>
+              <div class="gn-msg-toolbar">
+                <label class="gn-msg-ctrl">排序
+                  <select v-model="mailboxMsgSort" class="gn-input gn-input-sm">
+                    <option value="oldest">时间从旧到新</option>
+                    <option value="largest">单封从大到小</option>
+                    <option value="newest">时间从新到旧</option>
+                  </select>
+                </label>
+                <label class="gn-msg-ctrl">显示
+                  <select v-model.number="mailboxMsgLimit" class="gn-input gn-input-sm">
+                    <option :value="100">前 100 封</option>
+                    <option :value="200">前 200 封</option>
+                    <option :value="500">前 500 封</option>
+                  </select>
+                </label>
+                <VButton size="sm" :disabled="mailboxMsgLoading || mailboxMsgDeleting" @click="loadMailboxMessages(true)">
+                  {{ mailboxMsgLoading ? "正在拉取…" : "重新从服务器拉取" }}
+                </VButton>
+                <div class="gn-spacer"></div>
+                <VButton size="sm" type="danger"
+                  :disabled="selectedMsgKeys.length === 0 || mailboxMsgLoading || mailboxMsgDeleting"
+                  @click="confirmDeleteSelected">
+                  {{ mailboxMsgDeleting ? "正在删除…" : `彻底删除所选（${selectedMsgKeys.length}）` }}
+                </VButton>
+              </div>
+
+              <div v-if="mailboxMessages" :class="['gn-msg-summary', { err: !mailboxMessages.ok }]">
+                <template v-if="mailboxMessages.ok">
+                  <div class="gn-msg-summary-line">
+                    <span>邮箱总占用：<b>{{ formatSize(mailboxMessages.usedBytes) }}</b><template v-if="mailboxMessages.limitBytes"> / {{ formatSize(mailboxMessages.limitBytes) }}</template></span>
+                    <span>可清理文件夹合计：<b>{{ mailboxMessages.totalCount }} 封（{{ formatSize(mailboxMessages.totalBytes) }}）</b></span>
+                  </div>
+                  <div class="gn-help">
+                    其中已删除/垃圾箱 {{ mailboxMessages.trashCount }} 封、已发送 {{ mailboxMessages.sentCount }} 封；其余占用来自收件箱、草稿箱等，不在下面列表里，也不会被删。
+                  </div>
+                  <div class="gn-help">{{ mailboxMessages.message }}</div>
+                </template>
+                <div v-else class="gn-msg-err">{{ mailboxMessages.message }}</div>
+              </div>
+
+              <div v-if="mailboxLastDeleteText" :class="['gn-msg-banner', { ok: mailboxLastDeleteOk }]">
+                <div><b>{{ mailboxLastDeleteOk ? "删除结果：" : "结果提示：" }}</b>{{ mailboxLastDeleteText }}</div>
+                <ul v-if="mailboxLastDeleteLogs.length" class="gn-msg-banner-logs">
+                  <li v-for="(log, i) in mailboxLastDeleteLogs" :key="i">{{ log }}</li>
+                </ul>
+              </div>
+
+              <div v-if="mailboxMessages && mailboxMessages.ok && mailboxMessages.messages.length" class="gn-msg-selectbar">
+                <label class="gn-msg-checkall">
+                  <input type="checkbox" :checked="allVisibleSelected" @change="toggleSelectAllVisible" />
+                  <span>全选当前显示的 {{ mailboxMessages.messages.length }} 封</span>
+                </label>
+                <span class="gn-help">已勾选 {{ selectedMsgKeys.length }} 封</span>
+              </div>
+
+              <div v-if="mailboxMsgLoading && !mailboxMessages" class="gn-help gn-msg-empty">正在从服务器拉取邮件列表…</div>
+              <div v-else-if="mailboxMessages && mailboxMessages.ok && mailboxMessages.messages.length === 0"
+                class="gn-help gn-msg-empty">
+                服务器「已删除/垃圾箱」和「已发送」里现在是空的（0 封）。如果你刚刚删除了邮件，列表里没有它们了，说明已经真正删干净。
+              </div>
+
+              <div v-if="mailboxMsgLoadError && mailboxMessages && mailboxMessages.ok" class="gn-msg-err" style="margin: 6px 0">
+                {{ mailboxMsgLoadError }}
+              </div>
+
+              <div v-if="mailboxMessages && mailboxMessages.ok && mailboxMessages.messages.length" class="gn-msg-list">
+                <div v-for="m in mailboxMessages.messages" :key="msgKey(m)" :class="['gn-msg-item', { checked: isMsgChecked(m) }]" @click="toggleMsgChecked(m)">
+                  <input type="checkbox" :checked="isMsgChecked(m)" @click.stop @change="toggleMsgChecked(m)" />
+                  <div class="gn-msg-body">
+                    <div class="gn-msg-top">
+                      <span :class="['gn-msg-folder', { sent: m.folderType === 'sent' }]">{{ m.folderLabel }}</span>
+                      <span class="gn-msg-size">{{ formatSize(m.sizeBytes) }}</span>
+                      <span class="gn-msg-date">{{ m.date }}</span>
+                    </div>
+                    <div class="gn-msg-subject">{{ m.subject || "（无主题）" }}</div>
+                    <div class="gn-msg-addr">{{ m.folderType === "sent" ? "收件人：" + (m.to || "-") : "发件人：" + (m.from || "-") }}</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <h3 class="gn-card-title gn-mt">发信方式</h3>
 
           <div class="gn-field-row">
 
@@ -2945,69 +3414,6 @@ async function handleSendSignupMail() {
 
             </div>
 
-            <div class="gn-account gn-mt gn-mailbox-card">
-              <div class="gn-account-head gn-mailbox-head">
-                <strong class="gn-mailbox-title">邮箱容量自动清理</strong>
-                <div class="gn-spacer"></div>
-                <VButton size="sm" :disabled="mailboxLoading || mailboxTriggering"
-                  @click="refreshMailboxStatus()">刷新状态</VButton>
-                <VButton size="sm" :disabled="mailboxLoading || mailboxTriggering || mailboxStatus?.running"
-                  @click="runMailboxCleanup()">
-                  {{ mailboxStatus?.running || mailboxTriggering ? "处理中…" : "检查并清理（超 900MB）" }}
-                </VButton>
-              </div>
-              <ul class="gn-mailbox-tips">
-                <li><b>自动清理</b>：每 6 小时检查一次。启用邮箱超过 900 MB 时，按旧到新彻底删除「已删除/垃圾箱」→「已发送」，降到 200 MB 以下；收件箱与草稿箱不动。</li>
-                <li><b>群发保护</b>：发最后一晚这种 10 MB/封、上百份的大邮件时，发信前与发信过程中会在 800 MB 左右提前自动清理已发送，防止写满 1 GB 发不出去。</li>
-                <li><b>手动清理</b>：每行右侧「清理到 200MB」立即彻底清理该账号旧邮件，可用来测试（二次确认，不可恢复）。IMAP 自动连接（如 smtp.qq.com → imap.qq.com），用同一授权码。</li>
-              </ul>
-              <div class="gn-mailbox-list">
-                <div v-if="mailboxRows.length === 0" class="gn-help">
-                  {{ mailboxLoading ? "正在读取…" : "暂无已启用的发信邮箱。填写并保存邮箱账号后，这里会显示容量状态与手动清理入口。" }}
-                </div>
-                <div v-for="s in mailboxRows" :key="s.accountId || s.username" class="gn-mailbox-item">
-                  <div class="gn-mailbox-line">
-                    <div class="gn-mailbox-id">
-                      <strong>{{ s.label || s.username }}</strong>
-                      <small>{{ s.username }}</small>
-                    </div>
-                    <div class="gn-spacer"></div>
-                    <span v-if="mailboxIsBusy(s)" class="gn-mailbox-badge">正在检查/清理…</span>
-                    <template v-if="s.checked && s.ok">
-                      <div class="gn-mailbox-usage">
-                        <span :class="['gn-mailbox-mb', { over: s.usagePercent >= 90, warn: s.usagePercent >= 80 && s.usagePercent < 90 }]">
-                          {{ formatMb(s.usedBytes) }} <em>/ {{ formatMb(s.limitBytes) }}（{{ s.usagePercent }}%）</em>
-                        </span>
-                        <div class="gn-mailbox-bar">
-                          <i :class="{ over: s.usagePercent >= 90, warn: s.usagePercent >= 80 && s.usagePercent < 90 }"
-                            :style="{ width: Math.min(100, s.usagePercent) + '%' }"></i>
-                        </div>
-                      </div>
-                    </template>
-                    <span v-else-if="s.checked && !s.ok" class="gn-mailbox-mb err">读取失败</span>
-                    <span v-else class="gn-mailbox-mb muted">未检查</span>
-                    <VButton size="sm" type="danger" class="gn-mailbox-del"
-                      :title="'彻底删除「已删除/垃圾箱」和「已发送」的旧邮件到 200MB 以下（不可恢复）'"
-                      :disabled="mailboxLoading || mailboxTriggering || mailboxStatus?.running"
-                      @click="confirmMailboxCleanup(s.accountId || s.username, s.label || s.username)">
-                      清理到 200MB
-                    </VButton>
-                  </div>
-                  <p :class="['gn-help', 'gn-mailbox-msg', { err: !s.ok && s.checked }]">{{ s.message }}</p>
-                  <div class="gn-mailbox-meta">
-                    <span v-if="s.lastCleanupAt" class="gn-mailbox-tag" :title="s.lastCleanupAt">
-                      上次清理 {{ s.deletedCount }} 封（{{ shortTime(s.lastCleanupAt) }}）
-                    </span>
-                    <span v-if="s.checkedAt" class="gn-mailbox-time">检查于 {{ shortTime(s.checkedAt) }}</span>
-                  </div>
-                  <ul v-if="s.logs && s.logs.length" class="gn-mailbox-logs">
-                    <li v-for="(log, i) in s.logs" :key="i">{{ log }}</li>
-                  </ul>
-                </div>
-                <p v-if="mailboxStatus?.lastRunAt" class="gn-help">上次检查：{{ mailboxStatus.lastRunAt }}</p>
-              </div>
-            </div>
-
           </div>
 
           <h3 class="gn-card-title gn-mt">群发邮件内容</h3>
@@ -3182,6 +3588,9 @@ async function handleSendSignupMail() {
 
                 <div class="gn-field-row">
                   <label>正文（HTML，支持 &#123;&#123;NAME&#125;&#125; 等报名者变量）</label>
+                  <div v-if="isBodyRef(one.body)" class="gn-help" style="margin-bottom: 4px">
+                    正文较大，正在按需加载完整内容…若长时间未显示，<a style="cursor: pointer; text-decoration: underline" @click.prevent="loadLetterBodies(letter)">点击重新加载</a>（未加载时直接保存也会保留原正文）
+                  </div>
                   <textarea v-model.lazy="one.body" class="gn-textarea" rows="6"
                     placeholder="<p>亲爱的 &#123;&#123;NAME&#125;&#125;，晚安。</p>" />
                   <span class="gn-help">署名、城市等由你在 HTML/TXT 正文里自己写，后台不再单独设置。</span>
@@ -3265,7 +3674,7 @@ async function handleSendSignupMail() {
               <div class="gn-letter-buttons">
                 <VButton v-if="letter.name && !letter.sent" :loading="letterSendingNow.has(letter.name)"
                   @click="sendOneNow(letter)">立即发送</VButton>
-                <VButton type="primary" :loading="letterSaving.has(letter.name || 'new')" @click="saveOneLetter(letter)">保存任务</VButton>
+                <VButton type="primary" :loading="letterSaving.has(letter.name || 'new')" @click="saveOneLetter(letter)">{{ letterSaveStage[letter.name || 'new'] || "保存任务" }}</VButton>
                 <VButton @click="removeLetter(letter)">删除</VButton>
               </div>
             </div>
@@ -4001,6 +4410,41 @@ async function handleSendSignupMail() {
 .gn-mailbox-head { flex-wrap: wrap; }
 .gn-mailbox-title { flex: 0 0 auto; white-space: nowrap; }
 .gn-mailbox-tips { margin: 0 0 12px; padding-left: 18px; color: #6b6478; font-size: 12.5px; line-height: 1.85; }
+.gn-mailbox-detail { margin-top: 14px; border-top: 1px dashed #e3dcef; padding-top: 12px; }
+.gn-mailbox-detail-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; font-size: 13.5px; color: #3c3350; }
+.gn-mailbox-switch { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.gn-msg-pill { border: 1px solid #ddd3ec; background: #fff; color: #5c4c7a; border-radius: 999px; padding: 4px 11px; font-size: 12px; cursor: pointer; }
+.gn-msg-pill.active { background: #6d4f96; color: #fff; border-color: #6d4f96; }
+.gn-msg-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0; }
+.gn-msg-ctrl { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: #5d556b; white-space: nowrap; flex: 0 0 auto; }
+.gn-input-sm { width: auto; min-width: 118px; max-width: 140px; padding: 5px 8px; font-size: 12.5px; }
+.gn-msg-summary { background: #f8f5fc; border-radius: 8px; padding: 9px 11px; font-size: 12.5px; margin: 8px 0; display: flex; flex-direction: column; gap: 4px; }
+.gn-msg-summary-line { display: flex; flex-wrap: wrap; gap: 6px 22px; font-size: 13px; color: #3d3256; }
+.gn-msg-err { color: #b02a2a; font-size: 12.5px; }
+.gn-msg-banner { padding: 8px 11px; border-radius: 6px; font-size: 12.5px; margin: 8px 0; background: #fdf0ee; color: #b02a2a; border: 1px solid #f6d5d0; }
+.gn-msg-banner.ok { background: #effaf1; color: #23733a; border-color: #cdeed5; }
+.gn-msg-banner-logs { margin: 5px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.7; }
+.gn-msg-selectbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 4px 2px; font-size: 12.5px; }
+.gn-msg-checkall { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: #4a3f5e; }
+.gn-msg-empty { padding: 14px 4px; }
+.gn-msg-list { max-height: 460px; overflow-y: auto; border: 1px solid #ece6f4; border-radius: 8px; display: flex; flex-direction: column; background: #fff; }
+.gn-msg-item { display: flex; gap: 10px; padding: 9px 12px; border-bottom: 1px solid #f3eff8; cursor: pointer; align-items: flex-start; }
+.gn-msg-item:last-child { border-bottom: none; }
+.gn-msg-item:hover { background: #faf7fd; }
+.gn-msg-item.checked { background: #f3ecfb; }
+.gn-msg-item input[type="checkbox"] { margin-top: 3px; flex: 0 0 auto; width: 15px; height: 15px; }
+.gn-msg-body { flex: 1; min-width: 0; }
+.gn-msg-top { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; font-size: 12px; }
+.gn-msg-folder { background: #fdf1ec; color: #b5532a; border-radius: 4px; padding: 1px 6px; font-size: 11.5px; }
+.gn-msg-folder.sent { background: #eef3ff; color: #3c5bb5; }
+.gn-msg-size { font-weight: 600; color: #4a3a6a; }
+.gn-msg-date { color: #8a8494; }
+.gn-msg-subject { font-size: 13px; font-weight: 600; color: #2e2a36; margin: 3px 0 2px; word-break: break-word; }
+.gn-msg-addr { font-size: 12px; color: #7c7688; word-break: break-word; }
+@media (max-width: 640px) {
+  .gn-input-sm { min-width: 96px; }
+  .gn-msg-toolbar .gn-spacer { display: none; }
+}
 .gn-mailbox-tips b { color: #4a3a6a; font-weight: 600; }
 .gn-mailbox-list { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
 .gn-mailbox-item { padding: 12px 14px; border: 1px solid #ece4f5; border-radius: 10px; background: #fff; }
