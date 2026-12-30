@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## 0.0.53（2026-12-30）· 修复大正文保存任务报 500（正文重复提交超 10MB 请求上限）
+- 【中】修复图片版第四晚（`第四晚-勇气-浅紫版.html`，6,098,786 字节 / 5.8MB）保存任务失败：`taskSavePayload` 原先同时在任务级 `body` 与 `letters[0].body` 发送两份正文，使保存请求约 12.2MB，超过 Halo WebFlux 10,485,760 字节缓冲上限触发 `DataBufferLimitException` 返回 500；第三晚（4.5MB×2≈9.0MB）未超限所以能保存。现存在启用信时任务级 `body` 传空，由后端沿用第一封信正文，请求体减半。
+- 【小】本地验证：复现原请求 500 并抓到 `Exceeded limit on max bytes to buffer : 10485760`；修复后保存第四晚 200，CRD 正文外置为 `gnbody:` 引用、列表读回首封信正文 6,098,658 字符与源文件一致；`pnpm build` 成功，`pnpm typecheck` 仅剩历史无关告警。单份正文超过约 9.5MB（如 14.7MB 纯文字版）仍受 10MB 单次请求上限约束，另行支持分片上传才可解决。
+
 ## 0.0.52（2026-12-29）· 评价分组封存/删除、评语题放最后且选填、下拉与感谢页优化
 - 【中】评价分组：新增 `EvaluationGroupConfig` / `EvaluationGroupStore`（ConfigMap `evaluationGroups` 键，初始组 `g1`，`normalize()` 保证至少一个未封存组）与 `Evaluation.spec.groupId`；后台 `GET /evaluation/groups`、`POST /evaluation/groups/seal`（封存当前组并自动开新组）、`POST /evaluation/groups/delete`（当前组清空评价保留分组，已封存组连同记录删除），`analytics / list / export.csv` 支持 `group` 参数；填写次数上限改为按当前组统计，`limitMax=0` 表示不限制。
 - 【中】公开表单新增 `GET .../evaluation-form/status?deviceId=`，提交回执带 `groupId`；评语题（原 04）移到表单最后（题号 05）并改为选填，原意愿题提前为 04，进度条与提交校验只计 4 道必答题，后端 `validate` 允许空评语（仅校验长度上限，空评语在综合分中按短评 2 分计）；空评语时感谢页/回执隐藏引用块与“想说的话”行。
