@@ -33,8 +33,13 @@ import reactor.core.scheduler.Schedulers;
 public class SmtpMailService {
 
     static final Duration SEND_TIMEOUT = Duration.ofSeconds(25);
+    /** 大邮件（如第五晚约 10MB/封）：服务器接收与入库耗时明显更长，整体超时放宽到 150 秒。 */
+    static final Duration LARGE_SEND_TIMEOUT = Duration.ofSeconds(150);
+    /** 估算超过 2MB 视为大邮件，放宽 socket 超时（默认 10s 读/写对 10MB 邮件容易误判超时）。 */
+    static final long LARGE_MAIL_ESTIMATE_BYTES = 2L * 1024 * 1024;
 
     private final GoodnightSetting setting;
+    private final MailboxCleanupService mailboxCleanupService;
 
     /** 单封投递结果：success=是否成功，error=失败原因（成功为空串）。 */
     public record DeliveryResult(boolean success, String error) {}
@@ -60,22 +65,27 @@ public class SmtpMailService {
                 return Mono.just(false);
             }
             var account = pickAccount(cfg, accounts, school);
-            return Mono.fromCallable(() -> {
-                doSend(account, to, subject, htmlBody);
-                return true;
-            })
+            var estimateBytes = estimateMessageBytes(htmlBody);
+            var large = estimateBytes >= LARGE_MAIL_ESTIMATE_BYTES;
+            // 配合晚安计划群发：大邮件（约 10MB/封 × 上百份）会写满发件邮箱，发信前/发信中按占用提前彻底清理已发送。
+            return mailboxCleanupService.prepareSend(account, estimateBytes)
+                .then(Mono.fromCallable(() -> {
+                    doSend(account, to, subject, htmlBody, large);
+                    mailboxCleanupService.noteSent(account, estimateBytes);
+                    return true;
+                })
                 .subscribeOn(Schedulers.boundedElastic())
-                .timeout(SEND_TIMEOUT)
+                .timeout(large ? LARGE_SEND_TIMEOUT : SEND_TIMEOUT)
                 .onErrorResume(error -> {
                     log.warn("独立 SMTP 发信失败（账号 {} → {}）: {}",
                         account.getLabel(), to, error.toString());
                     return Mono.just(false);
-                });
+                }));
         });
     }
 
-    /** 过滤出配置完整且启用的账号。 */
-    private List<GoodnightSetting.MailAccount> usableAccounts(List<GoodnightSetting.MailAccount> accounts) {
+    /** 过滤出配置完整且启用的账号。包内共用：邮箱容量清理等也只看这些账号。 */
+    static List<GoodnightSetting.MailAccount> usableAccounts(List<GoodnightSetting.MailAccount> accounts) {
         if (accounts == null) {
             return List.of();
         }
@@ -116,12 +126,12 @@ public class SmtpMailService {
 
     /** 真正投递（阻塞调用，由调用方放到 boundedElastic）。 */
     private void doSend(GoodnightSetting.MailAccount account, String to,
-                        String subject, String htmlBody) throws Exception {
+                        String subject, String htmlBody, boolean large) throws Exception {
         // jakarta.mail 用线程上下文类加载器找 META-INF/services 里的 StreamProvider /
         // Activation provider。Halo 插件线程 TCCL 指向主程序加载器，看不到插件 jar 内的
         // provider 文件，会抛 "Cannot load interface jakarta.mail.util.StreamProvider"。
         // 只在投递期间切到插件自己的加载器，结束后无条件还原。
-        withPluginLoader(() -> doSendWithPluginLoader(account, to, subject, htmlBody));
+        withPluginLoader(() -> doSendWithPluginLoader(account, to, subject, htmlBody, large));
     }
 
     /** 在插件类加载器下执行，结束后无条件还原 TCCL。 */
@@ -142,14 +152,14 @@ public class SmtpMailService {
     }
 
     private void doSendWithPluginLoader(GoodnightSetting.MailAccount account, String to,
-                                        String subject, String htmlBody) throws Exception {
+                                        String subject, String htmlBody, boolean large) throws Exception {
         var props = new Properties();
         props.put("mail.smtp.auth", "true");
         props.put("mail.smtp.host", account.getHost().trim());
         props.put("mail.smtp.port", String.valueOf(account.getPort()));
         props.put("mail.smtp.connectiontimeout", "10000");
-        props.put("mail.smtp.timeout", "10000");
-        props.put("mail.smtp.writetimeout", "10000");
+        props.put("mail.smtp.timeout", large ? "60000" : "10000");
+        props.put("mail.smtp.writetimeout", large ? "60000" : "10000");
         if (account.isSsl()) {
             props.put("mail.smtp.ssl.enable", "true");
             props.put("mail.smtp.socketFactory.class", "javax.net.ssl.SSLSocketFactory");
@@ -184,6 +194,15 @@ public class SmtpMailService {
 
         Transport.send(message);
         log.info("独立 SMTP 发信成功（{} → {}）", account.getLabel(), to);
+    }
+
+    /** 估算邮件在发件箱里占用的空间：UTF-8 字节 × 1.4（传输编码 + 头部开销）+ 8KB。 */
+    static long estimateMessageBytes(String htmlBody) {
+        if (htmlBody == null || htmlBody.isEmpty()) {
+            return 0;
+        }
+        long raw = htmlBody.getBytes(StandardCharsets.UTF_8).length;
+        return (long) (raw * 1.4d) + 8192;
     }
 
     private static boolean notBlank(String value) {

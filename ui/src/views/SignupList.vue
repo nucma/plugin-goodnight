@@ -46,8 +46,11 @@ import {
   getFailureResendProgress,
   cancelFailureResend,
   previewLetter,
+  getMailboxStatus,
+  triggerMailboxCleanup,
   type MemberItem,
   type PublicConfig,
+  type MailboxStatusView,
 } from "@/api/signups";
 import GnSelect, { type Option } from "@/components/GnSelect.vue";
 import EvaluationPanel from "./EvaluationPanel.vue";
@@ -254,6 +257,7 @@ watch(tab, (value) => {
 });
 onBeforeUnmount(() => {
   clearResendPoll();
+  stopMailboxPoll();
   document.removeEventListener("click", closeSchoolDropOnOutside);
 });
 
@@ -1407,6 +1411,9 @@ watch(settingsTab, async (value) => {
     await nextTick();
     fitAllTextareas();
   }
+  if (value === "mail") {
+    void refreshMailboxStatus(true);
+  }
 });
 const settingsLoading = ref(false);
 const settingsSaving = ref(false);
@@ -1546,6 +1553,125 @@ function addAccount() {
 function removeAccount(index: number) {
   settings.value?.mailAccounts.splice(index, 1);
 }
+
+// ===== 发信邮箱容量自动清理 =====
+const mailboxStatus = ref<MailboxStatusView | null>(null);
+const mailboxLoading = ref(false);
+const mailboxTriggering = ref(false);
+let mailboxPollTimer: ReturnType<typeof setTimeout> | null = null;
+
+function formatMb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+  return (bytes / 1048576).toFixed(0) + " MB";
+}
+/** 把时间 yyyy-MM-dd HH:mm:ss 缩短为 MM-dd HH:mm，小屏不换行难看。 */
+function shortTime(text?: string): string {
+  if (!text) return "";
+  return text.length >= 16 ? text.slice(5, 16) : text;
+}
+function mailboxIsBusy(s: { label: string; accountId: string }): boolean {
+  const cur = mailboxStatus.value?.currentAccount;
+  return !!cur && (cur === s.label || cur === s.accountId);
+}
+
+function stopMailboxPoll() {
+  if (mailboxPollTimer) {
+    clearTimeout(mailboxPollTimer);
+    mailboxPollTimer = null;
+  }
+}
+
+function scheduleMailboxPoll() {
+  if (mailboxStatus.value?.running) {
+    if (mailboxPollTimer) return;
+    mailboxPollTimer = setTimeout(async () => {
+      mailboxPollTimer = null;
+      await refreshMailboxStatus(true);
+    }, 2000);
+  } else {
+    stopMailboxPoll();
+    mailboxTriggering.value = false;
+  }
+}
+
+async function refreshMailboxStatus(silent = false) {
+  if (!silent) mailboxLoading.value = true;
+  try {
+    mailboxStatus.value = await getMailboxStatus();
+  } catch (error) {
+    if (!silent) {
+      console.error("读取邮箱容量状态失败", error);
+      Toast.error("读取邮箱容量状态失败，请稍后重试");
+    }
+  } finally {
+    if (!silent) mailboxLoading.value = false;
+    scheduleMailboxPoll();
+  }
+}
+
+async function runMailboxCleanup(accountId?: string, force = false) {
+  if (mailboxTriggering.value || mailboxStatus.value?.running) return;
+  mailboxTriggering.value = true;
+  try {
+    const res = await triggerMailboxCleanup({ accountId, force });
+    if (res?.started) {
+      Toast.success(force ? "已开始手动清理，完成后自动刷新" : "已开始检查邮箱容量，完成后自动刷新");
+    } else {
+      Toast.warning(res?.message || "正在检查中，请稍候");
+      mailboxTriggering.value = false;
+    }
+    await refreshMailboxStatus(true);
+  } catch (error) {
+    console.error("触发邮箱容量检查失败", error);
+    Toast.error("触发失败，请稍后重试");
+    mailboxTriggering.value = false;
+  }
+}
+
+/** 手动清理单个邮箱：彻底删除旧邮件到 200MB 以下，不可恢复，先二次确认。 */
+function confirmMailboxCleanup(accountId: string, label: string) {
+  Dialog.warning({
+    title: "手动清理这个邮箱？",
+    description: `将彻底删除「${label || accountId}」里「已删除/垃圾箱」和「已发送」的旧邮件（按时间从旧到新），直到占用降到 200 MB 以下；收件箱和草稿箱不受影响。彻底删除不可恢复。`,
+    confirmType: "danger",
+    onConfirm: async () => {
+      await runMailboxCleanup(accountId, true);
+    },
+  });
+}
+
+/** 展示行：优先用后端检查结果；还没检查过的启用账号也补一行，方便直接手动清理。 */
+const mailboxRows = computed(() => {
+  const rows = (mailboxStatus.value?.accounts || []).map((s) => ({ ...s, checked: true }));
+  const seen = new Set(rows.map((s) => s.accountId || s.username));
+  for (const acc of settings.value?.mailAccounts || []) {
+    if (!acc.enabled || !acc.username?.trim() || !acc.password?.trim()) continue;
+    const key = (acc.id || acc.username || "").trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    rows.push({
+      accountId: acc.id || acc.username,
+      label: acc.label || acc.username,
+      username: acc.username,
+      imapHost: "",
+      ok: true,
+      usedBytes: 0,
+      limitBytes: 0,
+      usagePercent: 0,
+      quotaSupported: false,
+      checkedAt: "",
+      lastCleanupAt: "",
+      deletedCount: 0,
+      deletedTrashCount: 0,
+      deletedSentCount: 0,
+      freedBytes: 0,
+      message: "尚未检查，可点右侧「手动清理」或上方「刷新状态」",
+      logs: [],
+      checked: false,
+    });
+  }
+  return rows;
+});
 function toggleAccountSchool(acc: MailAccount, school: string) {
   const i = acc.schools.indexOf(school);
   if (i >= 0) acc.schools.splice(i, 1);
@@ -2819,6 +2945,69 @@ async function handleSendSignupMail() {
 
             </div>
 
+            <div class="gn-account gn-mt gn-mailbox-card">
+              <div class="gn-account-head gn-mailbox-head">
+                <strong class="gn-mailbox-title">邮箱容量自动清理</strong>
+                <div class="gn-spacer"></div>
+                <VButton size="sm" :disabled="mailboxLoading || mailboxTriggering"
+                  @click="refreshMailboxStatus()">刷新状态</VButton>
+                <VButton size="sm" :disabled="mailboxLoading || mailboxTriggering || mailboxStatus?.running"
+                  @click="runMailboxCleanup()">
+                  {{ mailboxStatus?.running || mailboxTriggering ? "处理中…" : "检查并清理（超 900MB）" }}
+                </VButton>
+              </div>
+              <ul class="gn-mailbox-tips">
+                <li><b>自动清理</b>：每 6 小时检查一次。启用邮箱超过 900 MB 时，按旧到新彻底删除「已删除/垃圾箱」→「已发送」，降到 200 MB 以下；收件箱与草稿箱不动。</li>
+                <li><b>群发保护</b>：发最后一晚这种 10 MB/封、上百份的大邮件时，发信前与发信过程中会在 800 MB 左右提前自动清理已发送，防止写满 1 GB 发不出去。</li>
+                <li><b>手动清理</b>：每行右侧「清理到 200MB」立即彻底清理该账号旧邮件，可用来测试（二次确认，不可恢复）。IMAP 自动连接（如 smtp.qq.com → imap.qq.com），用同一授权码。</li>
+              </ul>
+              <div class="gn-mailbox-list">
+                <div v-if="mailboxRows.length === 0" class="gn-help">
+                  {{ mailboxLoading ? "正在读取…" : "暂无已启用的发信邮箱。填写并保存邮箱账号后，这里会显示容量状态与手动清理入口。" }}
+                </div>
+                <div v-for="s in mailboxRows" :key="s.accountId || s.username" class="gn-mailbox-item">
+                  <div class="gn-mailbox-line">
+                    <div class="gn-mailbox-id">
+                      <strong>{{ s.label || s.username }}</strong>
+                      <small>{{ s.username }}</small>
+                    </div>
+                    <div class="gn-spacer"></div>
+                    <span v-if="mailboxIsBusy(s)" class="gn-mailbox-badge">正在检查/清理…</span>
+                    <template v-if="s.checked && s.ok">
+                      <div class="gn-mailbox-usage">
+                        <span :class="['gn-mailbox-mb', { over: s.usagePercent >= 90, warn: s.usagePercent >= 80 && s.usagePercent < 90 }]">
+                          {{ formatMb(s.usedBytes) }} <em>/ {{ formatMb(s.limitBytes) }}（{{ s.usagePercent }}%）</em>
+                        </span>
+                        <div class="gn-mailbox-bar">
+                          <i :class="{ over: s.usagePercent >= 90, warn: s.usagePercent >= 80 && s.usagePercent < 90 }"
+                            :style="{ width: Math.min(100, s.usagePercent) + '%' }"></i>
+                        </div>
+                      </div>
+                    </template>
+                    <span v-else-if="s.checked && !s.ok" class="gn-mailbox-mb err">读取失败</span>
+                    <span v-else class="gn-mailbox-mb muted">未检查</span>
+                    <VButton size="sm" type="danger" class="gn-mailbox-del"
+                      :title="'彻底删除「已删除/垃圾箱」和「已发送」的旧邮件到 200MB 以下（不可恢复）'"
+                      :disabled="mailboxLoading || mailboxTriggering || mailboxStatus?.running"
+                      @click="confirmMailboxCleanup(s.accountId || s.username, s.label || s.username)">
+                      清理到 200MB
+                    </VButton>
+                  </div>
+                  <p :class="['gn-help', 'gn-mailbox-msg', { err: !s.ok && s.checked }]">{{ s.message }}</p>
+                  <div class="gn-mailbox-meta">
+                    <span v-if="s.lastCleanupAt" class="gn-mailbox-tag" :title="s.lastCleanupAt">
+                      上次清理 {{ s.deletedCount }} 封（{{ shortTime(s.lastCleanupAt) }}）
+                    </span>
+                    <span v-if="s.checkedAt" class="gn-mailbox-time">检查于 {{ shortTime(s.checkedAt) }}</span>
+                  </div>
+                  <ul v-if="s.logs && s.logs.length" class="gn-mailbox-logs">
+                    <li v-for="(log, i) in s.logs" :key="i">{{ log }}</li>
+                  </ul>
+                </div>
+                <p v-if="mailboxStatus?.lastRunAt" class="gn-help">上次检查：{{ mailboxStatus.lastRunAt }}</p>
+              </div>
+            </div>
+
           </div>
 
           <h3 class="gn-card-title gn-mt">群发邮件内容</h3>
@@ -3807,6 +3996,40 @@ async function handleSendSignupMail() {
   background: #faf7fd; }
 
 .gn-account-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; color: #4a3a6a; }
+
+/* 邮箱容量自动清理 */
+.gn-mailbox-head { flex-wrap: wrap; }
+.gn-mailbox-title { flex: 0 0 auto; white-space: nowrap; }
+.gn-mailbox-tips { margin: 0 0 12px; padding-left: 18px; color: #6b6478; font-size: 12.5px; line-height: 1.85; }
+.gn-mailbox-tips b { color: #4a3a6a; font-weight: 600; }
+.gn-mailbox-list { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+.gn-mailbox-item { padding: 12px 14px; border: 1px solid #ece4f5; border-radius: 10px; background: #fff; }
+.gn-mailbox-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; color: #4a3a6a; }
+.gn-mailbox-id { display: flex; flex-direction: column; gap: 2px; min-width: 110px; }
+.gn-mailbox-id small { color: #9a8fae; font-size: 12px; font-weight: 400; }
+.gn-mailbox-usage { display: flex; flex-direction: column; gap: 4px; min-width: 175px; }
+.gn-mailbox-mb { font-weight: 600; color: #2f7d4a; font-size: 13px; }
+.gn-mailbox-mb em { font-style: normal; font-weight: 400; color: #8f8298; font-size: 12px; }
+.gn-mailbox-mb.over { color: #c0392b; }
+.gn-mailbox-mb.warn { color: #b9770e; }
+.gn-mailbox-mb.err { color: #c0392b; }
+.gn-mailbox-mb.muted { color: #9a8fae; font-weight: 400; }
+.gn-mailbox-bar { height: 5px; border-radius: 999px; background: #efe9f6; overflow: hidden; }
+.gn-mailbox-bar i { display: block; height: 100%; border-radius: 999px; background: #4caf7d; transition: width .25s; }
+.gn-mailbox-bar i.warn { background: #e6a23c; }
+.gn-mailbox-bar i.over { background: #d13e43; }
+.gn-mailbox-badge { padding: 2px 8px; border-radius: 999px; background: #eaf3ff; color: #2b6cb0; font-size: 12px; }
+.gn-mailbox-del { margin-left: auto; }
+.gn-mailbox-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
+.gn-mailbox-tag { padding: 1px 8px; border-radius: 999px; background: #f3ecfb; color: #6d4f96; font-size: 12px; }
+.gn-mailbox-time { color: #9a8fae; font-size: 12px; }
+.gn-mailbox-msg { margin: 6px 0 0; }
+.gn-mailbox-msg.err { color: #c0392b; }
+.gn-mailbox-logs { margin: 6px 0 0; padding-left: 18px; color: #6b6478; font-size: 12px; line-height: 1.7; }
+@media (max-width: 640px) {
+  .gn-mailbox-usage { flex: 1 1 100%; order: 3; min-width: 0; }
+  .gn-mailbox-del { order: 2; }
+}
 
 
 

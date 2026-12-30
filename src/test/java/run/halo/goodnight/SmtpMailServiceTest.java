@@ -9,6 +9,17 @@ import org.junit.jupiter.api.Test;
 class SmtpMailServiceTest {
 
     @Test
+    void 估算邮件占用大小包含编码与头部余量() {
+        assertTrue(SmtpMailService.estimateMessageBytes("") == 0);
+        assertTrue(SmtpMailService.estimateMessageBytes(null) == 0);
+        var body = "<p>晚安</p>".repeat(100_000);
+        long raw = body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        long estimate = SmtpMailService.estimateMessageBytes(body);
+        assertTrue(estimate > raw, "估算值应大于原始 UTF-8 字节数（含 1.4 倍编码/头部余量）");
+        assertTrue(estimate >= (long) (raw * 1.4) + 8192);
+    }
+
+    @Test
     void 投递期间切插件加载器且结束还原TCCL() throws Exception {
         var thread = Thread.currentThread();
         var original = thread.getContextClassLoader();

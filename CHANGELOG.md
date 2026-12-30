@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.0.56（2026-12-31）· 发信邮箱容量自动清理、手动清理与群发大邮件容量保护
+- 【大】新增 `MailboxCleanupService`：对所有启用且配置完整的独立 SMTP 发信邮箱，通过 IMAP 定时（启动 60 秒后首次、之后每 6 小时）检查容量；优先读 `QuotaAwareStore` 的 STORAGE 配额（KB × 1024），不支持时回退遍历文件夹按 `FetchProfile.Item.SIZE` 求和（默认上限 1GB）。占用超过 900 MB 时按时间从旧到新在「已删除/垃圾箱」类（`\Trash`/`\Junk` 属性或标准名）与「已发送」类（`\Sent` 或标准名）文件夹里打 `\Deleted` 标记并立即 `expunge` 彻底删除，直到降到 200 MB 以下；收件箱与草稿箱不动。只匹配标准文件夹名（含层级末段）避免误删自建文件夹；按时间预计算排序；每 50 封一批删除，单账号单次上限 4000 封；每账号独立锁串行，避免并发操作同一邮箱。`GoodnightPlugin.start()/stop()` 负责启动与释放定时任务。
+- 【中】配合晚安计划群发的大邮件容量保护：`SmtpMailService.sendOne` 在发信前调用 `prepareSend`、成功后 `noteSent` 累加估算占用（估算 <256KB 的小邮件跳过）；当预计加上本封达到 800 MB（`SEND_CLEAN_TRIGGER_BYTES`）时提前连 IMAP 读真实占用并清理到 200 MB 以下再发下一封，解决 10 MB × 150 份超 1 GB 邮箱容量的问题。IMAP 失败退避 10 分钟、检查整体超时 90 秒且不阻断发信；清理结果回写后台状态。
+- 【中】SMTP 大邮件超时放宽：估算 ≥2MB 的邮件 `mail.smtp.timeout` / `mail.smtp.writetimeout` 从 10 秒放宽到 60 秒，整体投递超时从 25 秒放宽到 150 秒（`LARGE_SEND_TIMEOUT`），降低 10 MB 大正文被误判超时失败、需人工补发的概率。
+- 【中】后台「设置 → 发信邮箱」新增「邮箱容量自动清理」卡片与接口：新增 `GET /mailbox/status`、`POST /mailbox/cleanup`（支持 `{accountId, force}`，手动单账号不受 `smtpEnabled` 开关限制；账号不存在/停用/字段不全时在列表显示明确原因）；`StatusView` 带 `running/currentAccount/thresholdBytes/targetBytes/lastRunAt/accounts`。前端展示进度条、上次清理封数与明细日志、正在处理账号标识，每行「清理到 200MB」带二次确认并 2 秒轮询刷新；`roleTemplate.yaml` 补 view 角色 `mailbox/status` get、manage 角色 `mailbox/cleanup` create 权限。
+- 【小】测试与构建：新增 `MailboxCleanupServiceTest` 与 `SmtpMailServiceTest` 估算用例；`./gradlew build` 与全量测试通过，`pnpm typecheck` 仅剩历史无关告警；本地 Halo 部署验证插件启动与接口返回，后台界面 PC/移动端截图检查通过（本地无真实邮箱授权码，未做真实 IMAP 删除实测）。
+
 ## 0.0.55（2026-12-31）· 评价表单内嵌字体覆盖「万家」等新文案，默认配置同步第五晚「万家」
 - 【中】活动评价页第五晚改「万家」后 ZB / JL 字体子集缺「万、家、灯、火、起、点、亮、！、到、走」等字导致字形回退：`_build_fifth_night_form_v7.py` 把默认配置全部文案字符并入 `zb_chars` / `jl_chars` 重新生成 `evaluation-form.html`（ZB 303 字 / 156,448 字节，JL 444 字 / 96,536 字节，HTML 433,638 字节），线上配置所有渲染字符均已有对应字形。
 - 【小】模板与 `EvaluationFormConfig` 默认值同步第五晚「万家 / 万家灯火 / 一起点亮！」与首屏引导语「今晚走到「万家」…」，`DEFAULT_CONFIG` 补 `receiptTag / receiptTitle`；已保存的 ConfigMap 配置不覆盖、不迁移；0.0.54 分片上传等能力不变。

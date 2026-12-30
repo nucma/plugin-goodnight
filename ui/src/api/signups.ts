@@ -462,6 +462,59 @@ export async function updateSchedule(spec: ScheduleSpec, version?: number): Prom
   );
 }
 
+// ===== 发信邮箱容量自动清理 =====
+
+export interface MailboxAccountStatus {
+  accountId: string;
+  label: string;
+  username: string;
+  imapHost: string;
+  ok: boolean;
+  usedBytes: number;
+  limitBytes: number;
+  usagePercent: number;
+  quotaSupported: boolean;
+  checkedAt: string;
+  lastCleanupAt: string;
+  deletedCount: number;
+  deletedTrashCount: number;
+  deletedSentCount: number;
+  freedBytes: number;
+  message: string;
+  logs: string[];
+}
+
+export interface MailboxStatusView {
+  running: boolean;
+  currentAccount?: string;
+  thresholdBytes: number;
+  targetBytes: number;
+  lastRunAt: string;
+  accounts: MailboxAccountStatus[];
+}
+
+/** 读取各发信邮箱的容量占用与上次清理结果 */
+export async function getMailboxStatus(): Promise<MailboxStatusView> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/mailbox/status`);
+  return data as MailboxStatusView;
+}
+
+/**
+ * 触发邮箱容量检查/清理（后台异步执行，返回后轮询状态）。
+ * @param opts.accountId 只处理指定账号；不传则处理全部启用账号
+ * @param opts.force     true=忽略 900MB 阈值，占用高于 200MB 就彻底清理到 200MB 以下（手动删除）
+ */
+export async function triggerMailboxCleanup(
+  opts?: { accountId?: string; force?: boolean }
+): Promise<{ started: boolean; message: string }> {
+  const { data } = await axiosInstance.post(
+    `${ADMIN_URL}/mailbox/cleanup`,
+    { accountId: opts?.accountId || null, force: opts?.force === true },
+    { headers: { "Content-Type": "application/json" } }
+  );
+  return data as { started: boolean; message: string };
+}
+
 // ===== 活动评价子系统（网站后台「晚安 → 活动评价」模块） =====
 
 const EVALUATION_URL = `${ADMIN_URL}/evaluation`;

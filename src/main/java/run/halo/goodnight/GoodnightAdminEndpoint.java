@@ -54,6 +54,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     private final SignupReceiptMailService receiptMailService;
     private final ReactiveExtensionClient extensionClient;
     private final ExtensionClient client;
+    private final MailboxCleanupService mailboxCleanupService;
 
     @Override
     public RouterFunction<ServerResponse> endpoint() {
@@ -82,6 +83,15 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             .GET("/settings/text-labels", this::getTextLabels,
                 builder -> builder.operationId("GetGoodnightTextLabels")
                     .description("前台文案项的中文说明")
+                    .tag(tag))
+            // 发信邮箱容量自动清理：查看上次检查结果 / 手动触发一次检查清理
+            .GET("/mailbox/status", this::getMailboxStatus,
+                builder -> builder.operationId("GetGoodnightMailboxStatus")
+                    .description("读取各发信邮箱容量占用与自动清理记录")
+                    .tag(tag))
+            .POST("/mailbox/cleanup", this::triggerMailboxCleanup,
+                builder -> builder.operationId("TriggerGoodnightMailboxCleanup")
+                    .description("立即检查所有启用发信邮箱，超过 900MB 时彻底清理已删除/垃圾箱与已发送")
                     .tag(tag))
             // 大正文分片上传：避免单次请求超过 Halo 10MB 缓冲上限（第五晚 9.6MB、纯文字版 14MB）
             .POST("/letter-bodies/-/upload/init", this::initBodyUpload,
@@ -962,6 +972,30 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 .bodyValue(new OkView(Boolean.TRUE.equals(ok))));
     }
 
+    private Mono<ServerResponse> getMailboxStatus(ServerRequest request) {
+        return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+            .bodyValue(mailboxCleanupService.view());
+    }
+
+    private Mono<ServerResponse> triggerMailboxCleanup(ServerRequest request) {
+        return request.bodyToMono(MailboxCleanupRequest.class)
+            .defaultIfEmpty(new MailboxCleanupRequest(null, false))
+            .onErrorReturn(new MailboxCleanupRequest(null, false))
+            .flatMap(body -> {
+                boolean force = Boolean.TRUE.equals(body.force());
+                String accountId = body.accountId() == null ? null : body.accountId().trim();
+                if (accountId != null && accountId.isEmpty()) {
+                    accountId = null;
+                }
+                var started = mailboxCleanupService.triggerAsync(force, accountId);
+                var message = started
+                    ? (force ? "已开始手动清理，完成后自动刷新" : "已开始检查，请稍候刷新状态")
+                    : "正在检查中，请稍候";
+                return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new MailboxTriggerView(started, message));
+            });
+    }
+
     /** 后台：给指定已报名者单独发一封邮件（主题与正文由操作者填写）。 */
     private Mono<ServerResponse> mailToSignup(ServerRequest request) {
         return request.bodyToMono(SignupMailRequest.class)
@@ -1299,4 +1333,6 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     public record UnsubscribeRemoveRequest(String email) {}
     public record ErrorMessage(String message) {}
     public record OkView(boolean ok) {}
+    public record MailboxTriggerView(boolean started, String message) {}
+    public record MailboxCleanupRequest(String accountId, Boolean force) {}
 }
