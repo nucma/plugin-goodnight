@@ -25,6 +25,7 @@ import {
   saveSettings,
   sendLetterNow,
   uploadLetterBody,
+  uploadLetterBodyChunked,
   testUploadedBody,
   setUploadedChannel,
   testLetter,
@@ -541,6 +542,54 @@ function taskSavePayload(letter: GoodnightLetter, enabled: boolean) {
   };
 }
 
+/** 超过该字符数的正文走分片上传，避免单个保存请求超过 Halo 10MB 缓冲上限。 */
+const LARGE_BODY_CHARS = 300_000;
+/** 同一份大正文在本次页面会话里只上传一次，启停开关/重复保存直接复用正文引用。 */
+const chunkedRefCache = new Map<string, string>();
+
+function bodyFingerprint(fileName: string, body: string): string {
+  let hash = 5381;
+  for (let i = 0; i < body.length; i++) {
+    hash = ((hash << 5) + hash + body.charCodeAt(i)) | 0;
+  }
+  return `${fileName}|${body.length}|${hash}`;
+}
+
+async function bodyValueForSave(fileName: string, body: string): Promise<string> {
+  if (!body || body.length <= LARGE_BODY_CHARS || body.startsWith("gnbody:")) return body;
+  const key = bodyFingerprint(fileName, body);
+  const cached = chunkedRefCache.get(key);
+  if (cached) return cached;
+  const stored = await uploadLetterBodyChunked(fileName, body);
+  if (stored) {
+    if (chunkedRefCache.size >= 8) {
+      const oldest = chunkedRefCache.keys().next().value;
+      if (oldest) chunkedRefCache.delete(oldest);
+    }
+    chunkedRefCache.set(key, stored);
+  }
+  return stored || body;
+}
+
+/** 保存前把大正文换成服务端外置引用，其余字段与 taskSavePayload 完全一致。 */
+async function prepareTaskSavePayload(letter: GoodnightLetter, enabled: boolean) {
+  const base = taskSavePayload(letter, enabled);
+  let body = await bodyValueForSave(base.uploadedFileName || "letter-1.html", base.body);
+  const letters: any[] = [];
+  for (let i = 0; i < (base.letters || []).length; i++) {
+    const one: any = base.letters[i];
+    const original = one?.body || "";
+    if (original.length > LARGE_BODY_CHARS && !original.startsWith("gnbody:")) {
+      const fileName = one?.uploadedFileName || one?.title || `letter-${i + 1}.html`;
+      const stored = await bodyValueForSave(fileName, original);
+      letters.push({ ...one, body: stored });
+    } else {
+      letters.push(one);
+    }
+  }
+  return { ...base, body, letters };
+}
+
 function letterLabel(letter: GoodnightLetter, idx: number): string {
   const one = letter.letters?.[idx];
   return `第 ${idx + 1} 封${one?.title ? ' · ' + one.title : ''}`;
@@ -1014,7 +1063,7 @@ async function toggleLetterEnabled(letter: GoodnightLetter, event?: Event) {
   try {
     await saveLetter({
       name: letter.name,
-      ...taskSavePayload(letter, enabled),
+      ...(await prepareTaskSavePayload(letter, enabled)),
     });
     Toast.success(enabled ? "任务已启用" : "任务已停用");
     await fetchLetters();
@@ -1042,7 +1091,7 @@ async function saveOneLetter(letter: GoodnightLetter) {
   try {
     await saveLetter({
       ...(letter.name ? { name: letter.name } : {}),
-      ...taskSavePayload(letter, letter.enabled),
+      ...(await prepareTaskSavePayload(letter, letter.enabled)),
     });
     Toast.success("任务已保存");
     await fetchLetters();
@@ -1161,7 +1210,7 @@ async function onUploadLetterBody(event: Event, letter: GoodnightLetter) {
       if (!letter.letters || letter.letters.length === 0) {
         letter.letters = [{ title: "", body: letter.body || "", uploadedFileName: "", enabled: true }];
       }
-      const createdPayload = taskSavePayload(letter, false);
+      const createdPayload = await prepareTaskSavePayload(letter, false);
       createdPayload.title = letter.title || "未命名任务";
       const createdName = await saveLetter(createdPayload);
       if (!createdName) throw new Error("任务创建失败");

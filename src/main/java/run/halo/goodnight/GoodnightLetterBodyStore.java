@@ -130,6 +130,14 @@ public class GoodnightLetterBodyStore {
         return changed;
     }
 
+    /** 把一段正文写入外置存储并返回可存进 CRD 的值（大正文返回 gnbody: 引用，小正文原样返回）。 */
+    public String store(String body) {
+        if (body == null || body.length() <= MAX_INLINE_CHARS) {
+            return body == null ? "" : body;
+        }
+        return writeRef(body);
+    }
+
     /** 把 gnbody: 引用还原为真实正文（原地修改并返回同一实例；幂等）。 */
     public GoodnightLetter hydrate(GoodnightLetter letter) {
         if (letter == null || letter.getSpec() == null) return letter;

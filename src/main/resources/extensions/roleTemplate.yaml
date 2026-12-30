@@ -127,9 +127,10 @@ rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "mail/test" ]
     verbs: [ "create" ]
-  # 上传正文 / 选择回落通道 / 单条定时信立即发送
+  # 上传正文 / 选择回落通道 / 单条定时信立即发送 / 大正文分片上传
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "letters/upload-body", "letters/upload-channel", "letters/send-now", "waitlist/-/send" ]
+    resources: [ "letters/upload-body", "letters/upload-channel", "letters/send-now", "waitlist/-/send",
+                 "letter-bodies/-/upload/init", "letter-bodies/-/upload/chunk", "letter-bodies/-/upload/finish" ]
     verbs: [ "create" ]
   # 发信失败补发：POST /failures/resend、POST /failures/cancel
   - apiGroups: [ "goodnight.plugin.halo.run" ]

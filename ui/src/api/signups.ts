@@ -276,6 +276,51 @@ export async function uploadLetterBody(name: string, fileName: string, content: 
   return data;
 }
 
+/** 大正文分片大小（字符数）：800k 字符即使全中文约 2.4MB，远低于 Halo 10MB 单请求上限。 */
+const BODY_CHUNK_CHARS = 800_000;
+
+function splitBodyChunks(content: string): string[] {
+  const chunks: string[] = [];
+  let start = 0;
+  while (start < content.length) {
+    let end = Math.min(content.length, start + BODY_CHUNK_CHARS);
+    if (end < content.length) {
+      // 不要把代理对拆到两个分片里，否则单独 JSON 序列化会产生替换字符
+      const code = content.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    }
+    chunks.push(content.slice(start, end));
+    start = end;
+  }
+  return chunks.length ? chunks : [""];
+}
+
+/**
+ * 分片上传大正文：初始化会话 → 逐片上传 → 服务端合并、解析并外置存储，
+ * 返回可直接写进 `letters[].body` 的正文值（大正文为 `gnbody:<hash>` 引用）。
+ */
+export async function uploadLetterBodyChunked(fileName: string, content: string): Promise<string> {
+  const chunks = splitBodyChunks(content);
+  const { data: init } = await axiosInstance.post(`${ADMIN_URL}/letter-bodies/-/upload/init`, {
+    fileName,
+    totalChunks: chunks.length,
+  });
+  const uploadId = init?.uploadId;
+  if (!uploadId) throw new Error("上传初始化失败");
+  for (let index = 0; index < chunks.length; index++) {
+    await axiosInstance.post(`${ADMIN_URL}/letter-bodies/-/upload/chunk`, {
+      uploadId,
+      index,
+      content: chunks[index],
+    });
+  }
+  const { data: fin } = await axiosInstance.post(`${ADMIN_URL}/letter-bodies/-/upload/finish`, {
+    uploadId,
+    fileName,
+  });
+  return typeof fin?.body === "string" ? fin.body : "";
+}
+
 export async function testUploadedBody(name: string): Promise<{ admin: boolean; support: boolean }> {
   const { data } = await axiosInstance.post(
     `${ADMIN_URL}/letters/${encodeURIComponent(name)}/upload-test`,

@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## 0.0.54（2026-12-31）· 大正文改分片上传，修复第五晚/大文件保存触发 10MB 上限与 nginx 502
+- 【中】新增大正文分片上传接口 `POST /letter-bodies/-/upload/init|chunk|finish`：后台保存或启停任务时，超过 30 万字符的正文自动切成约 80 万字符分片上传，服务端合并、按原逻辑解析并写入 `goodnight-bodies` 外置存储，返回 `gnbody:<hash>` 引用写回 `letters[].body`；任务保存 JSON 仅几百字节，不再受 Halo 10MB 请求缓冲上限及 nginx 502 影响。`GoodnightLetterBodyStore` 新增 `store(String)`；`roleTemplate.yaml` 管理角色补三个端点权限。
+- 【中】前端 `uploadLetterBodyChunked` + `prepareTaskSavePayload`：`saveOneLetter / toggleLetterEnabled / onUploadLetterBody` 三条保存路径统一在保存前处理大正文，同一份正文按指纹缓存正文引用，重复保存/启停不重复上传；分片合并后自动清理临时目录，24 小时前残留自动清理。
+- 【小】本地验证：第五晚星夜版 10,080,179 字符 → 13 片（单片约 800KB）合并耗时约 1 秒，任务保存请求 521 字节，回读正文与源文件逐字符一致；第四晚纯文字版 14,734,749 字符 → 19 片成功；`./gradlew build` 成功，`pnpm typecheck` 仅剩历史无关告警。
+
 ## 0.0.53（2026-12-30）· 修复大正文保存任务报 500（正文重复提交超 10MB 请求上限）
 - 【中】修复图片版第四晚（`第四晚-勇气-浅紫版.html`，6,098,786 字节 / 5.8MB）保存任务失败：`taskSavePayload` 原先同时在任务级 `body` 与 `letters[0].body` 发送两份正文，使保存请求约 12.2MB，超过 Halo WebFlux 10,485,760 字节缓冲上限触发 `DataBufferLimitException` 返回 500；第三晚（4.5MB×2≈9.0MB）未超限所以能保存。现存在启用信时任务级 `body` 传空，由后端沿用第一封信正文，请求体减半。
 - 【小】本地验证：复现原请求 500 并抓到 `Exceeded limit on max bytes to buffer : 10485760`；修复后保存第四晚 200，CRD 正文外置为 `gnbody:` 引用、列表读回首封信正文 6,098,658 字符与源文件一致；`pnpm build` 成功，`pnpm typecheck` 仅剩历史无关告警。单份正文超过约 9.5MB（如 14.7MB 纯文字版）仍受 10MB 单次请求上限约束，另行支持分片上传才可解决。
