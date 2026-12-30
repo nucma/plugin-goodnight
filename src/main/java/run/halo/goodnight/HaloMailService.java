@@ -38,12 +38,15 @@ import run.halo.app.extension.Secret;
 @RequiredArgsConstructor
 public class HaloMailService {
 
-    private static final String SECRET_NAME = "notifier-setting-secret";
-    private static final String CONFIG_KEY = "default-email-notifier.json";
+    static final String SECRET_NAME = "notifier-setting-secret";
+    static final String CONFIG_KEY = "default-email-notifier.json";
+    /** 容量清理里 Halo 系统邮箱的固定账号 id（不依赖 GN 独立 SMTP 开关）。 */
+    public static final String SYSTEM_ACCOUNT_ID = "halo-system";
     private static final Duration SEND_TIMEOUT = Duration.ofSeconds(25);
+    private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private final ReactiveExtensionClient client;
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final MailboxCleanupService mailboxCleanupService;
 
     /**
      * @return true=已由插件通过 Halo 的邮箱配置发出；false=配置不可用或投递失败，
@@ -58,7 +61,7 @@ public class HaloMailService {
                 }
                 JsonNode cfg;
                 try {
-                    cfg = objectMapper.readTree(raw);
+                    cfg = MAPPER.readTree(raw);
                 } catch (Exception e) {
                     log.warn("解析 Halo 邮件配置失败: {}", e.toString());
                     return Mono.just(false);
@@ -77,18 +80,24 @@ public class HaloMailService {
                     return Mono.just(false);
                 }
                 var address = isBlank(from) ? user : from;
-                return Mono.fromCallable(() -> {
+                var cleanupAccount = systemAccountOf(host, user, password);
+                var estimateBytes = SmtpMailService.estimateMessageBytes(htmlBody);
+                var large = estimateBytes >= SmtpMailService.LARGE_MAIL_ESTIMATE_BYTES;
+                // 走 Halo 系统邮箱群发（如最后一晚 10MB/封 × 上百封）同样做发信前/发信中容量保护
+                return mailboxCleanupService.prepareSend(cleanupAccount, estimateBytes)
+                    .then(Mono.fromCallable(() -> {
                         SmtpMailService.withPluginLoader(() ->
                             doSend(host, port, user, password, address, display,
-                                encryption, to, subject, htmlBody));
+                                encryption, to, subject, htmlBody, large));
+                        mailboxCleanupService.noteSent(cleanupAccount, estimateBytes);
                         return true;
                     })
                     .subscribeOn(Schedulers.boundedElastic())
-                    .timeout(SEND_TIMEOUT)
+                    .timeout(large ? SmtpMailService.LARGE_SEND_TIMEOUT : SEND_TIMEOUT)
                     .onErrorResume(error -> {
                         log.warn("使用 Halo 邮箱配置发信失败: {}", error.toString());
                         return Mono.just(false);
-                    });
+                    }));
             })
             .defaultIfEmpty(false);
     }
@@ -103,7 +112,7 @@ public class HaloMailService {
                 var raw = rawConfig(secret);
                 if (raw == null || raw.isBlank()) return false;
                 try {
-                    JsonNode cfg = objectMapper.readTree(raw);
+                    JsonNode cfg = MAPPER.readTree(raw);
                     JsonNode root = cfg.path("enabled").asBoolean(true) ? cfg : cfg.path("email");
                     JsonNode sender = root.path("sender");
                     return !isBlank(text(sender, "host")) && !isBlank(text(sender, "username"))
@@ -117,7 +126,42 @@ public class HaloMailService {
             .defaultIfEmpty(false);
     }
 
-    private static String rawConfig(Secret secret) {
+    /** 从 Halo 邮件 Secret 的 JSON 解析出用于容量清理的账号（ssl=true 表示 IMAP 走 993 SSL）。 */
+    static GoodnightSetting.MailAccount parseSystemAccount(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            JsonNode cfg = MAPPER.readTree(raw);
+            JsonNode root = cfg.path("enabled").asBoolean(true) ? cfg : cfg.path("email");
+            JsonNode sender = root.path("sender");
+            var host = text(sender, "host");
+            var user = text(sender, "username");
+            var password = text(sender, "password");
+            var port = sender.path("port").asInt(0);
+            if (isBlank(host) || isBlank(user) || isBlank(password) || port <= 0
+                || !sender.path("enable").asBoolean(true)) {
+                return null;
+            }
+            return systemAccountOf(host, user, password);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 构造仅用于 IMAP 容量检查/清理的系统邮箱账号（ssl=true 表示 IMAP 993 SSL，不影响 SMTP 加密方式）。 */
+    static GoodnightSetting.MailAccount systemAccountOf(String host, String user, String password) {
+        var acc = new GoodnightSetting.MailAccount();
+        acc.setId(SYSTEM_ACCOUNT_ID);
+        acc.setLabel("Halo 系统邮箱");
+        acc.setHost(host);
+        acc.setUsername(user);
+        acc.setPassword(password);
+        acc.setSsl(true);
+        return acc;
+    }
+
+    static String rawConfig(Secret secret) {
         if (secret.getStringData() != null) {
             var value = secret.getStringData().get(CONFIG_KEY);
             if (value != null) {
@@ -141,14 +185,14 @@ public class HaloMailService {
 
     private static void doSend(String host, int port, String user, String password,
                                String from, String display, String encryption,
-                               String to, String subject, String htmlBody) throws Exception {
+                               String to, String subject, String htmlBody, boolean large) throws Exception {
         var props = new Properties();
         props.put("mail.smtp.auth", "true");
         props.put("mail.smtp.host", host);
         props.put("mail.smtp.port", String.valueOf(port));
-        props.put("mail.smtp.connectiontimeout", "10000");
-        props.put("mail.smtp.timeout", "10000");
-        props.put("mail.smtp.writetimeout", "10000");
+        props.put("mail.smtp.connectiontimeout", large ? "15000" : "10000");
+        props.put("mail.smtp.timeout", large ? "60000" : "10000");
+        props.put("mail.smtp.writetimeout", large ? "60000" : "10000");
         if ("SSL".equalsIgnoreCase(encryption)) {
             props.put("mail.smtp.ssl.enable", "true");
             props.put("mail.smtp.socketFactory.class", "javax.net.ssl.SSLSocketFactory");

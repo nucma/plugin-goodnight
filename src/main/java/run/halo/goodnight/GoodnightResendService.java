@@ -554,7 +554,7 @@ public class GoodnightResendService {
                 }
                 onCurrent.accept(item.email());
                 Mono<SmtpMailService.DeliveryResult> sendMono = Mono.defer(() -> sender.apply(item))
-                    .timeout(Duration.ofSeconds(60))
+                    .timeout(GoodnightMailService.RESEND_SINGLE_TIMEOUT)
                     .onErrorResume(err -> Mono.just(new SmtpMailService.DeliveryResult(
                         false, err.getMessage() == null ? err.toString() : err.getMessage())));
                 return sendMono.flatMap(result -> {
