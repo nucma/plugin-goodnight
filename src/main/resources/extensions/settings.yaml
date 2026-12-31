@@ -11,9 +11,14 @@ spec:
       label: 晚安
       formSchema:
         - $el: div
-          attrs:
-            class: gn-settings-guide
           children: 晚安计划的全部设置（报名、邮件、模板、文案、定时发信、背景音乐）已统一放在左侧栏「晚安」页面。本页无需填写，也不会保存任何配置。背景音乐与切歌在「外观 → 主题 → 主题设置 → 页面 → 晚安音乐」中配置。
-        - $el: style
-          children: |-
-            .gn-settings-guide{line-height:1.9;padding:16px 20px;border:1px solid var(--border-color,#e5e7eb);border-radius:8px;background:var(--bg-secondary,#f8f8f8);color:var(--text-color-normal,#374151);font-size:13px}
+    # 抽卡翻信并入本插件后，设置统一在左侧栏「抽卡」页面管理；本组仅作入口说明，不写配置。
+    - group: cardflip
+      label: 抽卡翻信
+      formSchema:
+        - $el: div
+          children: 抽卡翻信的每日抽卡次数、重复抽卡开关、前台「重置存档」开关、累计抽卡计数与清零、前台文案已统一放在左侧栏「抽卡」页面管理。
+        - $el: a
+          attrs:
+            href: /console/cardflip
+          children: 前往「抽卡」管理页 →

@@ -21,6 +21,7 @@ import reactor.core.publisher.Mono;
 import run.halo.app.extension.ExtensionClient;
 import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
+import org.springframework.data.domain.Sort;
 
 /** 0.0.49 线上故障修复回归测试：大正文外置防 OOM、错时防重、OOM 不抛框架、手动勾选全部池补发。 */
 class GoodnightBodyStoreAndRecoveryTest {
@@ -129,9 +130,9 @@ class GoodnightBodyStoreAndRecoveryTest {
         assertTrue(l.getSpec().getMailBody().startsWith("gnbody:"));
 
         var reactive = mock(ReactiveExtensionClient.class);
-        when(reactive.listAll(eq(Signup.class), isNull(), isNull()))
+        when(reactive.listAll(eq(Signup.class), isNull(), eq(Sort.unsorted())))
             .thenReturn(Flux.just(signup("s1", "a@qq.com", "PENDING")));
-        when(reactive.listAll(eq(GoodnightLetter.class), isNull(), isNull())).thenReturn(Flux.empty());
+        when(reactive.listAll(eq(GoodnightLetter.class), isNull(), eq(Sort.unsorted()))).thenReturn(Flux.empty());
         var client = mock(ExtensionClient.class);
         var signup = signup("s1", "a@qq.com", "PENDING");
         when(client.fetch(eq(Signup.class), eq("s1"))).thenReturn(Optional.of(signup));
@@ -205,10 +206,10 @@ class GoodnightBodyStoreAndRecoveryTest {
     }
 
     @Test
-    void 卡死sending超过90分钟自动恢复并停用() {
+    void 卡死sending超过8小时自动恢复并停用() {
         var l = letter("stuck-1", "2026-12-27T20:00");
         l.getStatus().setSending(true);
-        l.getStatus().setSendingSince(Instant.now().minusSeconds(2 * 3600).toString());
+        l.getStatus().setSendingSince(Instant.now().minusSeconds(9 * 3600).toString());
         var client = mock(ExtensionClient.class);
         when(client.fetch(GoodnightLetter.class, "stuck-1")).thenReturn(Optional.of(l));
         var executor = mock(GoodnightSendExecutor.class);
@@ -241,9 +242,9 @@ class GoodnightBodyStoreAndRecoveryTest {
         okRecord.setSpec(rs);
 
         var reactive = mock(ReactiveExtensionClient.class);
-        when(reactive.listAll(eq(Signup.class), isNull(), isNull())).thenReturn(Flux.just(a, b, unsub));
-        when(reactive.listAll(eq(SendRecord.class), isNull(), isNull())).thenReturn(Flux.just(okRecord));
-        when(reactive.listAll(eq(GoodnightLetter.class), isNull(), isNull())).thenReturn(Flux.empty());
+        when(reactive.listAll(eq(Signup.class), isNull(), eq(Sort.unsorted()))).thenReturn(Flux.just(a, b, unsub));
+        when(reactive.listAll(eq(SendRecord.class), isNull(), eq(Sort.unsorted()))).thenReturn(Flux.just(okRecord));
+        when(reactive.listAll(eq(GoodnightLetter.class), isNull(), eq(Sort.unsorted()))).thenReturn(Flux.empty());
         var client = mock(ExtensionClient.class);
         when(client.fetch(Signup.class, "s-a")).thenReturn(Optional.of(a));
 

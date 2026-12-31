@@ -22,16 +22,25 @@ public class GoodnightPlugin extends BasePlugin {
     private final run.halo.app.extension.ReactiveExtensionClient extensionClient;
     private final GoodnightLetterBodyStore bodyStore;
     private final MailboxCleanupService mailboxCleanupService;
+    private final run.halo.cardflip.CardFlipSettingsMigration cardFlipSettingsMigration;
+    private final GoodnightResendService resendService;
+    /** 启动时异步任务的句柄，stop 时必须取消，避免停用后仍写库/发信。 */
+    private volatile reactor.core.Disposable migrationTask;
+    private volatile reactor.core.Disposable bodyMigrationTask;
 
     public GoodnightPlugin(PluginContext pluginContext, SchemeManager schemeManager,
                            run.halo.app.extension.ReactiveExtensionClient extensionClient,
                            GoodnightLetterBodyStore bodyStore,
-                           MailboxCleanupService mailboxCleanupService) {
+                           MailboxCleanupService mailboxCleanupService,
+                           run.halo.cardflip.CardFlipSettingsMigration cardFlipSettingsMigration,
+                           GoodnightResendService resendService) {
         super(pluginContext);
         this.schemeManager = schemeManager;
         this.extensionClient = extensionClient;
         this.bodyStore = bodyStore;
         this.mailboxCleanupService = mailboxCleanupService;
+        this.cardFlipSettingsMigration = cardFlipSettingsMigration;
+        this.resendService = resendService;
     }
 
     @Override
@@ -80,6 +89,15 @@ public class GoodnightPlugin extends BasePlugin {
                 .indexFunc(e -> e.getSpec() == null ? null : trimToNull(e.getSpec().getCreatedAt())));
         });
         log.info("晚安计划插件已启动");
+        // 抽卡设置迁移：旧 plugin-cardflip-configmap → 本插件 ConfigMap 的 cardflip_* 分组。
+        // 独立订阅、失败只记日志，绝不影响晚安计划启动与发信。
+        var previousMigration = migrationTask;
+        if (previousMigration != null && !previousMigration.isDisposed()) {
+            previousMigration.dispose();
+        }
+        migrationTask = cardFlipSettingsMigration.migrateOnce().subscribe(
+            ignored -> { },
+            err -> log.warn("抽卡设置迁移失败（不影响晚安主流程）: {}", err.toString()));
         migrateOversizedLetterBodies();
         // 发信邮箱容量自动清理：每 6 小时检查一次，超 900MB 时彻底删除已删除/垃圾箱与已发送直到 200MB 以下。
         mailboxCleanupService.start();
@@ -92,7 +110,11 @@ public class GoodnightPlugin extends BasePlugin {
     private void migrateOversizedLetterBodies() {
         var opts = run.halo.app.extension.ListOptions.builder().build();
         var sort = org.springframework.data.domain.Sort.unsorted();
-        reactor.core.publisher.Mono.delay(java.time.Duration.ofSeconds(12))
+        var previousBodyTask = bodyMigrationTask;
+        if (previousBodyTask != null && !previousBodyTask.isDisposed()) {
+            previousBodyTask.dispose();
+        }
+        bodyMigrationTask = reactor.core.publisher.Mono.delay(java.time.Duration.ofSeconds(12))
             .thenMany(reactor.core.publisher.Flux.defer(() ->
                 extensionClient.listAll(GoodnightLetter.class, opts, sort)))
             .concatMap(letter -> reactor.core.publisher.Mono.fromCallable(() -> bodyStore.offload(letter))
@@ -115,6 +137,18 @@ public class GoodnightPlugin extends BasePlugin {
 
     @Override
     public void stop() {
+        // 先取消所有后台异步任务，再注销 Scheme：停用后不得继续迁移写库或补发邮件
+        var m = migrationTask;
+        migrationTask = null;
+        if (m != null && !m.isDisposed()) m.dispose();
+        var b = bodyMigrationTask;
+        bodyMigrationTask = null;
+        if (b != null && !b.isDisposed()) b.dispose();
+        try {
+            resendService.shutdown();
+        } catch (Exception e) {
+            log.warn("停止补发任务失败: {}", e.toString());
+        }
         mailboxCleanupService.stop();
         schemeManager.unregister(Scheme.buildFromType(Signup.class));
         schemeManager.unregister(Scheme.buildFromType(GoodnightSchedule.class));

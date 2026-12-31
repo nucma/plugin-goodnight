@@ -15,6 +15,7 @@ import reactor.core.publisher.Mono;
 import run.halo.app.extension.ExtensionClient;
 import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
+import org.springframework.data.domain.Sort;
 
 /** 发信失败补发：间隔、去重退订口径、熔断、取消、防重入单测（全程 Mock，不触网）。 */
 class GoodnightResendServiceTest {
@@ -28,7 +29,7 @@ class GoodnightResendServiceTest {
     private final GoodnightSendLock sendLock = new GoodnightSendLock();
 
     private GoodnightResendService service() {
-        lenient().when(reactive.listAll(eq(GoodnightLetter.class), isNull(), isNull()))
+        lenient().when(reactive.listAll(eq(GoodnightLetter.class), isNull(), eq(Sort.unsorted())))
             .thenReturn(Flux.empty());
         return new GoodnightResendService(reactive, client, mail, unsubscribe,
             distribution, setting, sendLock, bodyStore());
@@ -177,14 +178,14 @@ class GoodnightResendServiceTest {
 
     @Test
     void 失败名单按邮箱去重排除退订与后续已成功投递者() {
-        when(reactive.listAll(eq(Signup.class), isNull(), isNull())).thenReturn(Flux.just(
+        when(reactive.listAll(eq(Signup.class), isNull(), eq(Sort.unsorted()))).thenReturn(Flux.just(
             signup("a", "A@qq.com", "FAILED"),          // FAILED → 入选（小写归一）
             signup("b", "b@qq.com", "SENT"),            // 状态虽被后续覆盖但最新投递失败 → 入选
             signup("c", "c@qq.com", "FAILED"),          // 失败后又有更晚成功记录 → 排除
             signup("d", "d@qq.com", "SENT"),            // 最新成功 → 排除
             signup("u", "u@qq.com", "FAILED")           // 已退订 → 排除
         ));
-        when(reactive.listAll(eq(SendRecord.class), isNull(), isNull())).thenReturn(Flux.just(
+        when(reactive.listAll(eq(SendRecord.class), isNull(), eq(Sort.unsorted()))).thenReturn(Flux.just(
             record("b@qq.com", false, "2026-12-26T12:00:00Z", "第二晚"),
             record("c@qq.com", false, "2026-12-26T12:00:00Z", ""),
             record("c@qq.com", true, "2026-12-26T13:00:00Z", ""),
@@ -206,8 +207,8 @@ class GoodnightResendServiceTest {
     void start异步补发全流程真实间隔且成功回写状态与主题记录() throws Exception {
         var s1 = signup("s-1", "u1@qq.com", "FAILED");
         var s2 = signup("s-2", "u2@qq.com", "FAILED");
-        when(reactive.listAll(eq(Signup.class), isNull(), isNull())).thenReturn(Flux.just(s1, s2));
-        when(reactive.listAll(eq(SendRecord.class), isNull(), isNull())).thenReturn(Flux.empty());
+        when(reactive.listAll(eq(Signup.class), isNull(), eq(Sort.unsorted()))).thenReturn(Flux.just(s1, s2));
+        when(reactive.listAll(eq(SendRecord.class), isNull(), eq(Sort.unsorted()))).thenReturn(Flux.empty());
         when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(Set.of()));
         when(mail.hasDirectMailChannel()).thenReturn(Mono.just(true));
         when(client.fetch(Signup.class, "s-1")).thenReturn(java.util.Optional.of(s1));
@@ -251,8 +252,8 @@ class GoodnightResendServiceTest {
         var s2 = signup("r2", "r2@qq.com", "FAILED");
         var s3 = signup("r3", "r3@qq.com", "SENT");
         var s4 = signup("r4", "r4@qq.com", "FAILED");
-        when(reactive.listAll(eq(Signup.class), isNull(), isNull())).thenReturn(Flux.just(s1, s2, s3, s4));
-        when(reactive.listAll(eq(SendRecord.class), isNull(), isNull())).thenReturn(Flux.just(
+        when(reactive.listAll(eq(Signup.class), isNull(), eq(Sort.unsorted()))).thenReturn(Flux.just(s1, s2, s3, s4));
+        when(reactive.listAll(eq(SendRecord.class), isNull(), eq(Sort.unsorted()))).thenReturn(Flux.just(
             record("r2@qq.com", false, "2026-12-26T12:00:00Z", "信B"),
             record("r4@qq.com", false, "2026-12-26T12:00:01Z", "信B")
         ));
@@ -275,7 +276,7 @@ class GoodnightResendServiceTest {
         spec.setLetters(List.of(la, lb));
         letter.setSpec(spec);
 
-        when(reactive.listAll(eq(GoodnightLetter.class), isNull(), isNull())).thenReturn(Flux.just(letter));
+        when(reactive.listAll(eq(GoodnightLetter.class), isNull(), eq(Sort.unsorted()))).thenReturn(Flux.just(letter));
         when(client.fetch(GoodnightLetter.class, "letter-round")).thenReturn(java.util.Optional.of(letter));
         var dist = new ExchangeDistributionService();
         when(distribution.build(anyList(), any())).thenAnswer(inv -> dist.build(inv.getArgument(0), inv.getArgument(1)));
@@ -302,7 +303,7 @@ class GoodnightResendServiceTest {
 
     @Test
     void 全局发信锁被占用时补发拒绝且释放后可继续() {
-        sendLock.tryAcquire();
+        var holderToken = sendLock.acquire();
         try {
             when(mail.hasDirectMailChannel()).thenReturn(Mono.just(false));
             var req = new GoodnightResendService.ResendRequest("custom", null, "主题", "<p>hi</p>", true, null);
@@ -310,8 +311,10 @@ class GoodnightResendServiceTest {
             var error = assertThrows(IllegalStateException.class, () -> service.start(req).block());
             assertTrue(error.getMessage().contains("已有发信任务"));
             assertFalse(service.isRunning(), "全局锁冲突后不能残留 running 标记");
+            assertTrue(sendLock.isBusy(), "被拒绝的补发绝不能释放别人持有的全局发信锁");
+            assertEquals(holderToken, sendLock.currentToken(), "锁仍由原持有者持有");
         } finally {
-            sendLock.release();
+            assertTrue(sendLock.release(holderToken));
         }
         // 释放全局锁后再试：应能拿到锁、进入 SMTP 校验（这里报 SMTP 未配置而非锁占用）
         var req = new GoodnightResendService.ResendRequest("custom", null, "主题", "<p>hi</p>", true, null);

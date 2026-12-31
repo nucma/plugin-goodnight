@@ -71,9 +71,17 @@ public class SignupReceiptMailService {
             return Mono.just(false);
         }
         return smtpMailService.sendOne(email, subject, html, school)
-            .flatMap(bySmtp -> Boolean.TRUE.equals(bySmtp)
-                ? Mono.just(true)
-                : haloMailService.send(email, subject, html))
+            .flatMap(smtpOutcome -> {
+                if (smtpOutcome.delivered()) {
+                    return Mono.just(true);
+                }
+                // 结果未知不换 Halo 通道重发，避免回执收到两份
+                if (!smtpOutcome.fallbackAllowed()) {
+                    return Mono.just(false);
+                }
+                return haloMailService.send(email, subject, html)
+                    .map(MailOutcome::delivered);
+            })
             .onErrorReturn(false);
     }
 

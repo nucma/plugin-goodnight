@@ -12,6 +12,7 @@ import java.util.Random;
 import java.util.Set;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 /**
  * 多封分发：一条任务里写多封信，每位收件人只收一封。
@@ -35,12 +36,17 @@ public class ExchangeDistributionService {
 
     private record LetterEntry(String subject, String body, String key) {}
 
-    /** 从任务配置生成分发计划（纯内存，无需访问存储）。 */
+    /** 从任务配置生成分发计划（纯内存，无需访问存储；CPU 计算切到 boundedElastic）。 */
     public Mono<Plan> build(List<Signup> recipients, GoodnightLetter.Spec spec) {
+        return Mono.fromCallable(() -> buildSync(recipients, spec))
+            .subscribeOn(Schedulers.boundedElastic());
+    }
+
+    private Plan buildSync(List<Signup> recipients, GoodnightLetter.Spec spec) {
         var byEmail = new LinkedHashMap<String, Plan.LetterSnapshot>();
         var letters = enabledLetters(spec);
         if (letters.isEmpty()) {
-            return Mono.just(new Plan(byEmail));
+            return new Plan(byEmail);
         }
         var emailMap = spec.getAssignByEmail() == null ? Map.<String, Integer>of() : spec.getAssignByEmail();
         var schoolMap = spec.getAssignBySchool() == null ? Map.<String, Integer>of() : spec.getAssignBySchool();
@@ -69,7 +75,7 @@ public class ExchangeDistributionService {
             }
             byEmail.put(email, snapshot(chosen, spec.getMailSubject()));
         }
-        return Mono.just(new Plan(byEmail));
+        return new Plan(byEmail);
     }
 
     /**
@@ -78,14 +84,20 @@ public class ExchangeDistributionService {
      */
     public Mono<Plan> buildShuffled(List<Signup> recipients, List<GoodnightLetter> tasks,
                                     GoodnightLetter current, String defaultSubject) {
+        return Mono.fromCallable(() -> buildShuffledSync(recipients, tasks, current, defaultSubject))
+            .subscribeOn(Schedulers.boundedElastic());
+    }
+
+    private Plan buildShuffledSync(List<Signup> recipients, List<GoodnightLetter> tasks,
+                                   GoodnightLetter current, String defaultSubject) {
         var entries = letterPool(tasks, defaultSubject);
         var byEmail = new LinkedHashMap<String, Plan.LetterSnapshot>();
         if (entries.isEmpty()) {
-            return Mono.just(new Plan(byEmail));
+            return new Plan(byEmail);
         }
         int nightIndex = nightIndex(tasks, current);
         if (nightIndex < 0) {
-            return Mono.just(new Plan(byEmail));
+            return new Plan(byEmail);
         }
         // 预先把每封信的正文压成无空白串、并标记是否含 {{WISH}} 占位符：
         // 旧实现对每个收件人 × 每封信都重新 compact 一遍 2MB 正文，人数一多保存/预览极慢。
@@ -125,7 +137,7 @@ public class ExchangeDistributionService {
             var chosen = entries.get(chosenIdx);
             byEmail.put(email, new Plan.LetterSnapshot(chosen.subject(), chosen.body(), nightIndex));
         }
-        return Mono.just(new Plan(byEmail));
+        return new Plan(byEmail);
     }
 
     private static List<LetterEntry> letterPool(List<GoodnightLetter> tasks, String defaultSubject) {
@@ -138,7 +150,8 @@ public class ExchangeDistributionService {
             }
             for (var letter : enabledLetters(spec)) {
                 var snap = snapshot(letter, defaultSubject);
-                var key = snap.subject() + '\u0000' + snap.body();
+                // 用摘要做去重键，避免把整份正文拼接成 key 产生多份大字符串拷贝
+                var key = digestKey(snap.subject(), snap.body());
                 if (seen.add(key)) {
                     out.add(new LetterEntry(snap.subject(), snap.body(), key));
                 }
@@ -157,6 +170,26 @@ public class ExchangeDistributionService {
             }
         }
         return -1;
+    }
+
+    /** 按分段 UTF-8 字节流式计算 SHA-256，不拼接完整正文副本。 */
+    private static String digestKey(String subject, String body) {
+        try {
+            var md = java.security.MessageDigest.getInstance("SHA-256");
+            md.update(String.valueOf(subject).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            md.update((byte) 0);
+            if (body != null) {
+                int chunk = 8192;
+                for (int i = 0; i < body.length(); i += chunk) {
+                    md.update(body.substring(i, Math.min(body.length(), i + chunk))
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+            }
+            return java.util.HexFormat.of().formatHex(md.digest());
+        } catch (Exception e) {
+            return String.valueOf(subject) + '|' + (body == null ? 0 : body.hashCode()) + '|'
+                + (body == null ? 0 : body.length());
+        }
     }
 
     private static List<Integer> shuffledOrder(int size, String email) {

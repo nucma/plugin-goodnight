@@ -4,18 +4,21 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import run.halo.app.extension.ExtensionClient;
 import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
 import run.halo.mcpserver.api.McpToolDefinition;
 import run.halo.mcpserver.api.McpToolProvider;
 import run.halo.mcpserver.api.McpToolResult;
+import org.springframework.data.domain.Sort;
 
 /**
  * 晚安计划写操作 MCP 工具。
  *
- * <p>全部为对外发送或数据变更类动作，标注为「非只读、可能有副作用」。实际能否调用由
- * MCP Server 的访问密钥逐工具白名单把关；本 Provider 的 permission 回调直接放行，
- * 因为领域权限已由密钥授权覆盖。</p>
+ * <p>全部为对外发送或数据变更类动作，标注为「非只读、可能有副作用」。调用者必须拥有
+ * 「晚安计划管理」角色（{@code role-template-goodnight-manage}），由 {@link GoodnightMcpAuth}
+ * 在 permission 回调与 handler 执行前双重校验；群发、删除、恢复退订等高危操作还要求显式
+ * 传 {@code confirm=CONFIRM} 二次确认。</p>
  */
 final class GoodnightMcpWriteToolProvider implements McpToolProvider {
 
@@ -24,17 +27,24 @@ final class GoodnightMcpWriteToolProvider implements McpToolProvider {
     private final GoodnightMailService mailService;
     private final SignupReceiptMailService receiptMailService;
     private final GoodnightLetterBodyStore bodyStore;
+    private final GoodnightManualSendService manualSendService;
+    private final GoodnightMcpAuth auth;
 
     GoodnightMcpWriteToolProvider(ReactiveExtensionClient client,
                                   GoodnightSendExecutor sendExecutor,
                                   GoodnightMailService mailService,
                                   SignupReceiptMailService receiptMailService,
-                                  GoodnightLetterBodyStore bodyStore) {
+                                  GoodnightLetterBodyStore bodyStore,
+                                  ExtensionClient extensionClient,
+                                  GoodnightResendService resendService,
+                                  GoodnightMcpAuth auth) {
         this.client = client;
         this.sendExecutor = sendExecutor;
         this.mailService = mailService;
         this.receiptMailService = receiptMailService;
         this.bodyStore = bodyStore;
+        this.manualSendService = new GoodnightManualSendService(extensionClient, bodyStore, sendExecutor, resendService);
+        this.auth = auth;
     }
 
     @Override
@@ -48,7 +58,18 @@ final class GoodnightMcpWriteToolProvider implements McpToolProvider {
             deleteSignup(),
             deleteWaitlist(),
             restoreUnsubscribe()
-        );
+        ).map(def -> McpToolSupport.guarded(def, auth::canManage,
+            "当前 MCP 访问密钥对应账号缺少晚安计划管理权限（role-template-goodnight-manage）"));
+    }
+
+    /** 高危操作二次确认：必须显式传 confirm=CONFIRM，防止模型误触发不可逆群发/删除。 */
+    private static boolean confirmed(Map<String, Object> args) {
+        return "CONFIRM".equals(McpToolSupport.str(args, "confirm"));
+    }
+
+    private static McpToolResult needConfirm(String action) {
+        return McpToolSupport.error("CONFIRMATION_REQUIRED",
+            "This is a high-risk action (" + action + "). Re-run with argument confirm=CONFIRM to proceed.");
     }
 
     private McpToolDefinition testMail() {
@@ -56,11 +77,12 @@ final class GoodnightMcpWriteToolProvider implements McpToolProvider {
             "test_mail",
             "Send a test email to an address to verify the mail channel. Sends a real email.",
             "发送测试邮件",
-            McpToolSupport.stringSchema("email"),
+            McpToolSupport.stringSchema("email", "confirm"),
             false)
             .handler(inv -> {
                 var email = McpToolSupport.str(inv.arguments(), "email");
                 if (email.isEmpty()) return Mono.just(McpToolSupport.error("INVALID_ARGUMENT", "email is required"));
+                if (!confirmed(inv.arguments())) return Mono.just(needConfirm("sending a test email"));
                 return mailService.sendTest(email, null)
                     .flatMap(ok -> Boolean.TRUE.equals(ok)
                         ? Mono.just(McpToolSupport.okResult("sent", true, "email", email))
@@ -74,7 +96,7 @@ final class GoodnightMcpWriteToolProvider implements McpToolProvider {
             "mail_to_signup",
             "Send a custom HTML email to one signup by name. Sends a real email; use with care.",
             "给报名者发信",
-            McpToolSupport.stringSchema("signup_name", "subject", "html"),
+            McpToolSupport.stringSchema("signup_name", "subject", "html", "confirm"),
             false)
             .handler(inv -> {
                 var name = McpToolSupport.str(inv.arguments(), "signup_name");
@@ -83,6 +105,7 @@ final class GoodnightMcpWriteToolProvider implements McpToolProvider {
                 if (name.isEmpty() || html.isEmpty()) {
                     return Mono.just(McpToolSupport.error("INVALID_ARGUMENT", "signup_name and html are required"));
                 }
+                if (!confirmed(inv.arguments())) return Mono.just(needConfirm("sending mail to a signup"));
                 return client.fetch(Signup.class, name)
                     .flatMap(s -> {
                         var email = s.getSpec() == null ? "" : McpToolSupport.nz(s.getSpec().getEmail());
@@ -90,7 +113,8 @@ final class GoodnightMcpWriteToolProvider implements McpToolProvider {
                         return receiptMailService.sendRaw(email,
                             s.getSpec() == null ? null : s.getSpec().getSchool(), subject, html)
                             .flatMap(ok -> Boolean.TRUE.equals(ok)
-                                ? Mono.just(McpToolSupport.okResult("sent", true, "email", email))
+                                ? Mono.just(McpToolSupport.okResult("sent", true,
+                                    "email", McpToolSupport.maskEmail(email)))
                                 : Mono.<McpToolResult>just(McpToolSupport.error("SEND_FAILED", "delivery failed")));
                     })
                     .switchIfEmpty(Mono.just(McpToolSupport.error("NOT_FOUND", "signup not found")));
@@ -103,12 +127,13 @@ final class GoodnightMcpWriteToolProvider implements McpToolProvider {
             "send_to_all",
             "Broadcast a real email to ALL current signups (HTML body). Irreversible; requires explicit key authorization.",
             "群发给全部报名者",
-            McpToolSupport.stringSchema("subject", "html"),
+            McpToolSupport.stringSchema("subject", "html", "confirm"),
             false)
             .handler(inv -> {
                 var subject = McpToolSupport.str(inv.arguments(), "subject");
                 var html = McpToolSupport.str(inv.arguments(), "html");
                 if (html.isEmpty()) return Mono.just(McpToolSupport.error("INVALID_ARGUMENT", "html is required"));
+                if (!confirmed(inv.arguments())) return Mono.just(needConfirm("broadcast to all signups"));
                 return sendExecutor.sendToAll(subject, html, true)
                     .map(r -> McpToolSupport.okResult("sent", r.sent(), "failed", r.failed(), "total", r.total()));
             })
@@ -120,15 +145,20 @@ final class GoodnightMcpWriteToolProvider implements McpToolProvider {
             "send_letter_now",
             "Immediately send an existing scheduled letter by name. Sends real emails; the letter is auto-disabled after sending.",
             "立即发送指定晚安信",
-            McpToolSupport.stringSchema("name"),
+            McpToolSupport.stringSchema("name", "confirm"),
             false)
             .handler(inv -> {
                 var name = McpToolSupport.str(inv.arguments(), "name");
                 if (name.isEmpty()) return Mono.just(McpToolSupport.error("INVALID_ARGUMENT", "name is required"));
-                return client.fetch(GoodnightLetter.class, name)
-                    .flatMap(letter -> sendExecutor.sendLetter(letter)
-                        .map(r -> McpToolSupport.okResult("sent", r.sent(), "failed", r.failed(), "total", r.total())))
-                    .switchIfEmpty(Mono.just(McpToolSupport.error("NOT_FOUND", "letter not found")));
+                if (!confirmed(inv.arguments())) return Mono.just(needConfirm("sending a scheduled letter now"));
+                // 与后台「立即发送」共用占用-发送-写回流程：并发/重复调用会被拒绝，发完标记已发送并取消定时
+                return manualSendService.sendNow(name)
+                    .map(r -> McpToolSupport.okResult("sent", r.sent(), "failed", r.failed(), "total", r.total()))
+                    .onErrorResume(IllegalArgumentException.class,
+                        e -> Mono.just(McpToolSupport.error("NOT_FOUND", "letter not found")))
+                    .onErrorResume(IllegalStateException.class,
+                        e -> Mono.just(McpToolSupport.error("CONFLICT",
+                            McpToolSupport.nz(e.getMessage()).isEmpty() ? "letter is currently being sent" : e.getMessage())));
             })
             .build();
     }
@@ -199,11 +229,12 @@ final class GoodnightMcpWriteToolProvider implements McpToolProvider {
             "delete_signup",
             "Delete a signup by name. Destructive and irreversible.",
             "删除报名记录",
-            McpToolSupport.stringSchema("name"),
+            McpToolSupport.stringSchema("name", "confirm"),
             false)
             .handler(inv -> {
                 var name = McpToolSupport.str(inv.arguments(), "name");
                 if (name.isEmpty()) return Mono.just(McpToolSupport.error("INVALID_ARGUMENT", "name is required"));
+                if (!confirmed(inv.arguments())) return Mono.just(needConfirm("deleting a signup"));
                 return client.fetch(Signup.class, name)
                     .flatMap(s -> client.delete(s).thenReturn(McpToolSupport.okResult("deleted", true, "name", name)))
                     .switchIfEmpty(Mono.just(McpToolSupport.error("NOT_FOUND", "signup not found")));
@@ -216,11 +247,12 @@ final class GoodnightMcpWriteToolProvider implements McpToolProvider {
             "delete_waitlist",
             "Delete a waitlist entry by name. Destructive and irreversible.",
             "删除等候名单条目",
-            McpToolSupport.stringSchema("name"),
+            McpToolSupport.stringSchema("name", "confirm"),
             false)
             .handler(inv -> {
                 var name = McpToolSupport.str(inv.arguments(), "name");
                 if (name.isEmpty()) return Mono.just(McpToolSupport.error("INVALID_ARGUMENT", "name is required"));
+                if (!confirmed(inv.arguments())) return Mono.just(needConfirm("deleting a waitlist entry"));
                 return client.fetch(GoodnightWaitlist.class, name)
                     .flatMap(w -> client.delete(w).thenReturn(McpToolSupport.okResult("deleted", true, "name", name)))
                     .switchIfEmpty(Mono.just(McpToolSupport.error("NOT_FOUND", "waitlist entry not found")));
@@ -233,21 +265,24 @@ final class GoodnightMcpWriteToolProvider implements McpToolProvider {
             "restore_unsubscribe",
             "Restore an email that unsubscribed, so it can receive goodnight mail again.",
             "恢复退订邮箱",
-            McpToolSupport.stringSchema("email"),
+            McpToolSupport.stringSchema("email", "confirm"),
             false)
             .handler(inv -> {
                 var email = McpToolSupport.str(inv.arguments(), "email");
                 if (email.isEmpty()) return Mono.just(McpToolSupport.error("INVALID_ARGUMENT", "email is required"));
+                if (!confirmed(inv.arguments())) return Mono.just(needConfirm("restoring an unsubscribed email"));
                 var lower = email.toLowerCase(java.util.Locale.ROOT);
-                return client.listAll(Unsubscribe.class, null, null).collectList()
+                return client.listAll(Unsubscribe.class, null, Sort.unsorted()).collectList()
                     .flatMap(all -> {
                         var hit = all.stream()
                             .filter(u -> u.getSpec() != null && lower.equals(
                                 McpToolSupport.nz(u.getSpec().getEmail()).toLowerCase(java.util.Locale.ROOT)))
                             .findFirst();
                         return hit.isPresent()
-                            ? client.delete(hit.get()).thenReturn(McpToolSupport.okResult("restored", true, "email", email))
-                            : Mono.just(McpToolSupport.okResult("restored", false, "email", email,
+                            ? client.delete(hit.get()).thenReturn(McpToolSupport.okResult("restored", true,
+                                "email", McpToolSupport.maskEmail(email)))
+                            : Mono.just(McpToolSupport.okResult("restored", false,
+                                "email", McpToolSupport.maskEmail(email),
                                 "note", "email was not on the unsubscribe list"));
                     });
             })

@@ -60,6 +60,12 @@ rules:
     resources: [ "plugins/evaluation-form", "plugins/evaluation-form/page", "plugins/evaluation-form/status" ]
     resourceNames: [ "PluginGoodnight" ]
     verbs: [ "get" ]
+  # 抽卡翻信公开接口（POST /plugins/PluginGoodnight/records、/plugins/PluginGoodnight/my-card）
+  # 匿名可调用，服务端按 IP 限流、校验卡池与每日额度
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/records", "plugins/my-card" ]
+    resourceNames: [ "PluginGoodnight" ]
+    verbs: [ "create" ]
 ---
 apiVersion: v1alpha1
 kind: Role
@@ -76,27 +82,11 @@ rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "signups", "goodnightschedules", "goodnightletters", "sendrecords", "unsubscribes", "goodnightwaitlists", "evaluations" ]
     verbs: [ "get", "list" ]
-  # 候补名单导出：GET /waitlist/-/export.csv
+  # 配置读取（仅公开文案/状态；完整设置含 SMTP 凭据与签名密钥，归 manage）
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "waitlist/-/export.csv" ]
+    resources: [ "settings/text-labels", "mailbox/status", "letters", "letters/-/detail", "letters/preview", "waitlist", "unsubscribes", "stats", "failures", "failures/resend",
+                 "evaluation/analytics", "evaluation/list", "evaluation/form", "evaluation/groups" ]
     verbs: [ "get" ]
-  # 导出报名的动作端点：GET /signups/-/export.csv
-  - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "signups/-/export.csv" ]
-    verbs: [ "get" ]
-  # 配置读取：GET /settings、GET /settings/text-labels、GET /mailbox/status
-  - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "settings", "settings/text-labels", "mailbox/status", "mailbox/messages", "letters", "letters/-/detail", "letters/preview", "waitlist", "unsubscribes", "stats", "stats/-/failures.csv", "failures", "failures/resend",
-                 "evaluation/analytics", "evaluation/list", "evaluation/-/export.csv", "evaluation/form", "evaluation/groups" ]
-    verbs: [ "get" ]
-  # 单条任务测试发信：POST /letters/{name}/test
-  - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "letters/test" ]
-    verbs: [ "create" ]
-  # 上传正文后试发到 admin/support：POST /letters/{name}/upload-test
-  - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "letters/upload-test" ]
-    verbs: [ "create" ]
 ---
 apiVersion: v1alpha1
 kind: Role
@@ -123,9 +113,13 @@ rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "goodnightletters", "letters", "unsubscribes", "unsubscribes/-/restore" ]
     verbs: [ "create", "delete" ]
-  # 测试邮件动作端点
+  # 完整设置读取与 PII 导出（含 SMTP 密码/退订密钥、报名邮箱）仅限 manage
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "mail/test" ]
+    resources: [ "settings", "signups/-/export.csv", "waitlist/-/export.csv", "stats/-/failures.csv", "evaluation/-/export.csv", "mailbox/messages" ]
+    verbs: [ "get" ]
+  # 测试发信动作（含任意收件邮箱）仅限 manage
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "mail/test", "letters/test", "letters/upload-test" ]
     verbs: [ "create" ]
   # 上传正文 / 选择回落通道 / 单条定时信立即发送 / 大正文分片上传 / 立即检查邮箱容量
   - apiGroups: [ "goodnight.plugin.halo.run" ]
@@ -152,3 +146,13 @@ rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "evaluation/form/reset", "evaluation/groups/seal", "evaluation/groups/delete", "evaluation/recompute" ]
     verbs: [ "create" ]
+  # 抽卡翻信后台管理（api.cardflip.halo.run，仅管理员）
+  - apiGroups: [ "api.cardflip.halo.run" ]
+    resources: [ "draw-stats" ]
+    verbs: [ "get", "delete" ]
+  - apiGroups: [ "api.cardflip.halo.run" ]
+    resources: [ "settings" ]
+    verbs: [ "get", "update" ]
+  - apiGroups: [ "api.cardflip.halo.run" ]
+    resources: [ "allow-reset-archive" ]
+    verbs: [ "update" ]

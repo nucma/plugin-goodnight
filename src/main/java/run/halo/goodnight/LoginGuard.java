@@ -44,8 +44,29 @@ public class LoginGuard {
      * 记录一次失败，返回本次失败后是否处于锁定状态。
      * 锁定期内的失败不累加；锁定已过期后再失败则重新起算窗口。
      */
+    /** 内存表上限：超过后清理已过期/过窗口的记录，防止伪造 IP 撑爆内存。 */
+    private static final int MAX_TRACKED_IPS = 2000;
+
+    private void pruneIfNeeded(Instant now) {
+        if (attempts.size() <= MAX_TRACKED_IPS) {
+            return;
+        }
+        attempts.entrySet().removeIf(entry -> {
+            var a = entry.getValue();
+            if (a == null) return true;
+            boolean lockExpired = a.lockedUntil() == null || !a.lockedUntil().isAfter(now);
+            boolean windowExpired = a.lastAt() == null
+                || Duration.between(a.lastAt(), now).compareTo(WINDOW) > 0;
+            return lockExpired && windowExpired;
+        });
+        if (attempts.size() > MAX_TRACKED_IPS) {
+            attempts.clear();
+        }
+    }
+
     public boolean recordFailure(String ip) {
         var now = Instant.now();
+        pruneIfNeeded(now);
         var attempt = attempts.compute(ip, (key, old) -> {
             if (old == null
                 || old.lastAt() == null

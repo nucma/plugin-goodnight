@@ -32,8 +32,8 @@ class VerificationCodeServiceTest {
         // 独立 SMTP 第一次抛错、第二次成功；Halo 邮箱配置层不可用
         when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
             .thenReturn(Mono.error(new RuntimeException("SMTP down")))
-            .thenReturn(Mono.just(true));
-        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(false));
+            .thenReturn(Mono.just(MailOutcome.SENT));
+        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(MailOutcome.NOT_CONFIGURED));
         var service = service(smtp, haloMail);
 
         assertEquals(VerificationCodeService.SendOutcome.FAILED,
@@ -47,7 +47,7 @@ class VerificationCodeServiceTest {
     void 验证码写进邮件标题() {
         var smtp = mock(SmtpMailService.class);
         when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
-            .thenReturn(Mono.just(true));
+            .thenReturn(Mono.just(MailOutcome.SENT));
         var service = service(smtp);
 
         assertEquals(VerificationCodeService.SendOutcome.SENT,
@@ -67,8 +67,8 @@ class VerificationCodeServiceTest {
         var haloMail = mock(HaloMailService.class);
         var center = mock(NotificationCenter.class);
         var emitter = mock(NotificationReasonEmitter.class);
-        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(false));
-        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(true));
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(MailOutcome.NOT_CONFIGURED));
+        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(MailOutcome.SENT));
         var service = new VerificationCodeService(center, emitter, smtp, haloMail);
 
         assertEquals(VerificationCodeService.SendOutcome.SENT,
@@ -85,7 +85,7 @@ class VerificationCodeServiceTest {
     void 限流内重复发码返回THROTTLED() {
         var smtp = mock(SmtpMailService.class);
         when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
-            .thenReturn(Mono.just(true));
+            .thenReturn(Mono.just(MailOutcome.SENT));
         var service = service(smtp);
         assertEquals(VerificationCodeService.SendOutcome.SENT, service.sendCode("x@qq.com").block());
         assertEquals(VerificationCodeService.SendOutcome.THROTTLED,
@@ -110,7 +110,7 @@ class VerificationCodeServiceTest {
     void 快速发码立即返回限流与明确失败() {
         var smtp = mock(SmtpMailService.class);
         var halo = mock(HaloMailService.class);
-        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(true));
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(MailOutcome.SENT));
         var service = service(smtp, halo);
         assertEquals(VerificationCodeService.SendOutcome.SENT,
             service.sendCodeFast("fast@qq.com", null, null).block());
@@ -119,7 +119,7 @@ class VerificationCodeServiceTest {
 
         when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
             .thenReturn(Mono.error(new RuntimeException("smtp down")));
-        when(halo.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(false));
+        when(halo.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(MailOutcome.NOT_CONFIGURED));
         assertEquals(VerificationCodeService.SendOutcome.FAILED,
             service.sendCodeFast("bad@qq.com", null, null).block(), "投递明确失败应快速返回 FAILED");
     }
@@ -137,7 +137,7 @@ class VerificationCodeServiceTest {
     @Test
     void 只读查询不消费验证码而修改会消费() {
         var smtp = mock(SmtpMailService.class);
-        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(true));
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(MailOutcome.SENT));
         var service = service(smtp);
         var email = "check-then-update@qq.com";
         assertEquals(VerificationCodeService.SendOutcome.SENT, service.sendCode(email).block());
@@ -176,7 +176,7 @@ class VerificationCodeServiceTest {
         var haloMail = mock(HaloMailService.class);
         when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
             .thenReturn(Mono.error(new RuntimeException("SMTP down")));
-        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(false));
+        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(MailOutcome.NOT_CONFIGURED));
         var service = service(smtp, haloMail);
         var email = "keep-old@qq.com";
         // 之前已发出、仍在有效期内的旧码
@@ -245,7 +245,7 @@ class VerificationCodeServiceTest {
     @Test
     void 同一邮箱并发发码只有一个请求抢到占位() throws Exception {
         var smtp = mock(SmtpMailService.class);
-        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(true));
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(MailOutcome.SENT));
         var service = service(smtp);
         var pool = java.util.concurrent.Executors.newFixedThreadPool(8);
         try {
@@ -284,7 +284,7 @@ class VerificationCodeServiceTest {
     @Test
     void 被限流的请求不顺延冷却时间戳() throws Exception {
         var smtp = mock(SmtpMailService.class);
-        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(true));
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(MailOutcome.SENT));
         var service = service(smtp);
         var email = "keep-slot@qq.com";
 

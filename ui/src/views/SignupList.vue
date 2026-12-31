@@ -1281,6 +1281,10 @@ async function onTaskLetterUpload(event: Event, letter: GoodnightLetter, one: an
     Toast.warning('只支持 .html / .htm / .txt 文件');
     return;
   }
+  if (file.size > 20 * 1024 * 1024) {
+    Toast.warning('文件超过 20MB 上限');
+    return;
+  }
   try {
     const raw = await file.text();
     one.body = parseLetterFile(file.name, raw);
@@ -1299,6 +1303,15 @@ async function onUploadLetterBody(event: Event, letter: GoodnightLetter) {
   const file = input.files?.[0];
   input.value = "";
   if (!file) return;
+  const lower = file.name.toLowerCase();
+  if (!lower.endsWith(".html") && !lower.endsWith(".htm") && !lower.endsWith(".txt")) {
+    Toast.warning("只支持 .html / .htm / .txt 文件");
+    return;
+  }
+  if (file.size > 20 * 1024 * 1024) {
+    Toast.warning("文件超过 20MB 上限");
+    return;
+  }
   const busyKey = letter.name || letter.uiId || "new";
   markBusy(uploadBusy, busyKey, true);
   try {
@@ -1321,18 +1334,23 @@ async function onUploadLetterBody(event: Event, letter: GoodnightLetter) {
     markBusy(uploadBusy, busyKey, false);
     return;
   }
-  const lower = file.name.toLowerCase();
-  if (!lower.endsWith(".html") && !lower.endsWith(".htm") && !lower.endsWith(".txt")) {
-    Toast.warning("只支持 .html / .htm / .txt 文件");
-    return;
-  }
   try {
     const content = await file.text();
     const uploaded = await uploadLetterBody(letter.name, file.name, content);
+    const uploadName = (uploaded && uploaded.fileName) || file.name;
+    // 后端保存时用「第一封启用的信」回填任务级正文：上传内容必须同步写进那封信，
+    // 否则保存 payload 里 letters 仍是旧正文，上传结果会被旧正文覆盖。
+    if (!letter.letters || letter.letters.length === 0) {
+      letter.letters = [{ title: letter.title || "", body: content, uploadedFileName: uploadName, enabled: true }];
+    } else {
+      const target = letter.letters.find((l: any) => l && l.enabled) || letter.letters[0];
+      target.body = content;
+      target.uploadedFileName = uploadName;
+    }
     letter.body = content;
     letter.html = true;
     letter.bodySource = "upload";
-    letter.uploadedFileName = uploaded.fileName;
+    letter.uploadedFileName = uploadName;
     letter.dedicatedSender = true;
     Toast.success(`已解析「${file.name}」，正在试发到 admin/support`);
     const result = await testUploadedBody(letter.name);
@@ -3436,7 +3454,7 @@ async function handleSendSignupMail() {
             </div>
             <div class="gn-field-row">
               <label>签名密钥（改后旧链接失效）</label>
-              <input v-model="settings.unsubscribeSecret" class="gn-input" placeholder="留空用内置密钥" />
+              <input v-model="settings.unsubscribeSecret" class="gn-input" placeholder="留空自动生成随机密钥（存 Halo Secret）" />
             </div>
           </div>
           <div class="gn-field-row">

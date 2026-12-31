@@ -71,11 +71,35 @@ public final class ClientIpUtils {
         return "unknown";
     }
 
+    /**
+     * 仅默认信任本机回环/链路本地反代；私网对端不再一律信任（避免反代未覆盖转发头时
+     * 内网来源伪造 XFF）。若反代位于其它固定地址，可通过 -Dgoodnight.trustedProxies=10.0.0.1,192.168.1.0/24
+     * 或环境变量 GOODNIGHT_TRUSTED_PROXIES 显式放行前缀。
+     */
     private static boolean isTrustedProxy(InetSocketAddress remoteAddress) {
         InetAddress address = remoteAddress.getAddress();
-        return address.isAnyLocalAddress() || address.isLoopbackAddress()
-            || address.isLinkLocalAddress() || address.isSiteLocalAddress()
-            || (address.getAddress().length == 16 && (address.getAddress()[0] & 0xfe) == 0xfc);
+        if (address.isLoopbackAddress() || address.isLinkLocalAddress() || address.isAnyLocalAddress()) {
+            return true;
+        }
+        String configured = System.getProperty("goodnight.trustedProxies");
+        if (configured == null || configured.isBlank()) {
+            configured = System.getenv("GOODNIGHT_TRUSTED_PROXIES");
+        }
+        if (configured == null || configured.isBlank()) {
+            return false;
+        }
+        String host = address.getHostAddress();
+        for (var raw : configured.split(",")) {
+            var prefix = raw.trim();
+            if (prefix.isEmpty()) continue;
+            if (prefix.endsWith("*")) {
+                if (host.startsWith(prefix.substring(0, prefix.length() - 1))) return true;
+            } else if (host.equals(prefix) || host.startsWith(prefix.endsWith(".") ? prefix
+                : prefix + ".")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String firstForwardedIp(String value) {
@@ -106,6 +130,7 @@ public final class ClientIpUtils {
         if (value.contains("%") || value.contains(":::")) {
             return null;
         }
+        // IPv6 必须真正解析并按规范形式归一（压缩零段/大小写），拒绝 aa:bb 之类的假地址
         for (int i = 0; i < value.length(); i++) {
             char c = value.charAt(i);
             boolean allowed = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
@@ -117,7 +142,15 @@ public final class ClientIpUtils {
         if (value.indexOf(':') < 2) {
             return null;
         }
-        return value.toLowerCase(Locale.ROOT);
+        try {
+            InetAddress parsed = InetAddress.getByName("[" + value + "]");
+            if (!(parsed instanceof java.net.Inet6Address)) {
+                return null;
+            }
+            return parsed.getHostAddress().toLowerCase(Locale.ROOT);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private static String normalizeIpv4(String value) {

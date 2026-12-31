@@ -1,0 +1,2994 @@
+@font-face {
+  font-family: "JinLing";
+  src: url("./fonts/jinling-gb.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+:root {
+  --pack-color: #5b21b6;
+  --pack-highlight: #c4a6ff;
+  --pack-shadow: #1a0f33;
+  /* 主题紫 + 金边（全站主题色） */
+  --purple-1: #8b5cf6;
+  --purple-2: #6d28d9;
+  --purple-3: #4c1d95;
+  --gold-line: #eccb82;
+  --gold-line-soft: rgba(236, 203, 130, 0.58);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --spring-css: linear(
+    0, 0.055, 0.193, 0.378, 0.577, 0.767, 0.93, 1.056, 1.142, 1.19, 1.205,
+    1.195, 1.167, 1.13, 1.089, 1.05, 1.016, 0.99, 0.972, 0.961, 0.958,
+    0.96, 0.965, 0.973, 0.981, 0.989, 0.996, 1.002, 1.006, 1.008, 1
+  );
+
+  /* 卡包比例 0.69:1，内部卡牌比例 5:7 且略窄于袋宽 */
+  --pack-h: min(410px, 52vh, 52svh, 110vw);
+  --pack-w: calc(var(--pack-h) * 0.69);
+  --card-w: calc(var(--pack-w) * 0.84);
+  --card-h: calc(var(--card-w) * 1.4);
+  --crimp-h: calc(var(--pack-h) * 0.068);
+  --pack-depth: 16px;
+
+  /* SimpleMkt 品牌设计视觉变量 */
+  --smkt-green: #6d28d9;
+  --smkt-green-hover: #5b21b6;
+  --smkt-green-luminous: #a78bfa;
+  --focus-ring: #a78bfa;
+  --cf-font-ui: "Inter Variable", Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --cf-font-display: "Noto Serif SC", "Songti SC", STSong, serif;
+  --cf-font-mono: "Berkeley Mono", "JetBrains Mono", "Fira Code", "SFMono-Regular", Consolas, monospace;
+
+  /* 默认：紫色暗色展厅 */
+  --stage-bg: #0d0819;
+  --stage-vignette-bg:
+    radial-gradient(62% 52% at 50% 48%, transparent 32%, rgba(12, 7, 25, 0.6) 100%),
+    linear-gradient(180deg, rgba(12, 7, 25, 0.52) 0%, transparent 22%, transparent 74%, rgba(12, 7, 25, 0.72) 100%);
+  --spotlight-bg:
+    conic-gradient(
+      from 162deg at 50% -16%,
+      transparent 0deg,
+      rgba(139, 92, 246, 0.06) 13deg,
+      rgba(244, 240, 255, 0.12) 19deg,
+      rgba(139, 92, 246, 0.06) 25deg,
+      transparent 38deg
+    ),
+    radial-gradient(46% 36% at 50% 42%, rgba(210, 195, 255, 0.1), transparent 76%);
+  --ground-shadow-bg:
+    radial-gradient(closest-side, rgba(0, 0, 0, 0.82), rgba(0, 0, 0, 0.36) 56%, transparent);
+  --grain-opacity: 0.028;
+
+  --chrome-surface: rgba(20, 14, 36, 0.78);
+  --chrome-border: rgba(255, 255, 255, 0.12);
+  --chrome-specular: rgba(255, 255, 255, 0.16);
+  --chrome-sep: rgba(255, 255, 255, 0.1);
+  --chrome-ink: #f5f3fb;
+  --chrome-muted: rgba(226, 220, 240, 0.62);
+  --chrome-hover: rgba(255, 255, 255, 0.065);
+  --chrome-shadow:
+    0 20px 44px -12px rgba(0, 0, 0, 0.68),
+    0 4px 12px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 var(--chrome-specular);
+
+  --cta-primary-bg: linear-gradient(180deg, #8b5cf6 0%, #6d28d9 100%);
+  --cta-primary-ink: #ffffff;
+  --cta-primary-border: #eccb82;
+  --cta-secondary-bg: rgba(255, 255, 255, 0.08);
+  --cta-secondary-ink: #f5f3fb;
+  --cta-secondary-border: rgba(255, 255, 255, 0.15);
+
+  --holo-rainbow: repeating-linear-gradient(
+    112deg,
+    #ff75a8 0%,
+    #ffd166 5%,
+    #9eff87 10%,
+    #66e3ff 15%,
+    #9c8aff 20%,
+    #ff75a8 25%
+  );
+  --holo-glitter: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='156' height='156'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.82' seed='11' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 14 0 0 0 -8.5'/></filter><rect width='156' height='156' filter='url(%23n)'/></svg>");
+  --stage-noise: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='g'><feTurbulence type='fractalNoise' baseFrequency='0.78' numOctaves='2' stitchTiles='stitch'/></filter><rect width='180' height='180' filter='url(%23g)'/></svg>");
+}
+
+/* 白昼展台（紫色浅色主题） */
+html[data-studio-light="day"] {
+  --focus-ring: #6d28d9;
+  --stage-bg: #f2eefb;
+  --stage-vignette-bg:
+    radial-gradient(70% 58% at 50% 46%, rgba(255, 255, 255, 0.24) 0%, rgba(235, 230, 244, 0.44) 100%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.45) 0%, transparent 20%, transparent 76%, rgba(226, 220, 240, 0.55) 100%);
+  --spotlight-bg:
+    radial-gradient(56% 40% at 50% 24%, rgba(255, 255, 255, 0.72), transparent 76%);
+  --ground-shadow-bg:
+    radial-gradient(closest-side, rgba(40, 28, 62, 0.32), rgba(40, 28, 62, 0.1) 58%, transparent);
+  --grain-opacity: 0.018;
+
+  --chrome-surface: rgba(255, 255, 255, 0.86);
+  --chrome-border: #D8D8D6;
+  --chrome-specular: rgba(255, 255, 255, 0.94);
+  --chrome-sep: #EBEBEA;
+  --chrome-ink: #141414;
+  --chrome-muted: #6B6B6B;
+  --chrome-hover: #F3F4F3;
+  --chrome-shadow:
+    0 16px 36px -12px rgba(40, 28, 62, 0.14),
+    0 2px 8px rgba(40, 28, 62, 0.05),
+    inset 0 1px 0 var(--chrome-specular);
+
+  --cta-primary-bg: linear-gradient(180deg, #8b5cf6 0%, #6d28d9 100%);
+  --cta-primary-ink: #ffffff;
+  --cta-primary-border: #eccb82;
+  --cta-secondary-bg: #F3F4F3;
+  --cta-secondary-ink: #141414;
+  --cta-secondary-border: #D8D8D6;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+html {
+  overscroll-behavior: none;
+  touch-action: manipulation;
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  overflow: hidden;
+  background: var(--stage-bg);
+  color: var(--chrome-ink);
+  font-family: var(--cf-font-ui);
+  -webkit-font-smoothing: antialiased;
+  transition: background 0.35s var(--ease-out), color 0.25s var(--ease-out);
+}
+
+i {
+  font-style: normal;
+}
+
+button {
+  font: inherit;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ---------- 全站 header（同 goodnight 页头，透明底；仅首页陈列台显示） ---------- */
+.site-header {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 32;
+  padding: 14px 24px 0;
+  pointer-events: none;
+}
+.site-header-inner {
+  max-width: 1040px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  pointer-events: auto;
+}
+/* 静态兜底默认隐藏：真实 header 由运行时注入（fetch "/" 后替换），避免加载瞬间先闪一下旧的；
+   仅注入失败时通过 .site-header--fallback 显示这套兜底 */
+.site-header .site-header-inner {
+  visibility: hidden;
+}
+.site-header--fallback .site-header-inner {
+  visibility: visible;
+}
+/* header 是运行时异步注入的：不做过渡会「突然弹出」。注入时先隐藏，下一帧淡入 */
+.site-header--fading-in {
+  opacity: 0;
+  transition: opacity 0.45s ease;
+}
+.site-header {
+  opacity: 1;
+  transition: opacity 0.45s ease;
+}
+.sh-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  text-decoration: none;
+  color: #f4f2fb;
+}
+.sh-brand .sh-logo { border-radius: 7px; background: #fff; }
+.sh-brand b { font: 700 16px/1.2 "PingFang SC", "Microsoft YaHei", sans-serif; letter-spacing: 0.02em; }
+.sh-brand u { text-decoration: none; font: 600 11px/1 "SF Pro Display", system-ui, sans-serif; letter-spacing: 0.18em; color: var(--gold-line); }
+.sh-nav { display: flex; align-items: center; gap: 22px; }
+.sh-nav a {
+  text-decoration: none;
+  color: rgba(244, 242, 251, 0.78);
+  font: 500 13.5px/1.4 "PingFang SC", "Microsoft YaHei", sans-serif;
+  letter-spacing: 0.02em;
+  transition: color 0.18s var(--ease-out);
+}
+.sh-nav a:hover { color: #ffffff; }
+.sh-cta { display: inline-flex; align-items: center; gap: 10px; }
+.sh-cta-primary,
+.sh-cta-ghost {
+  height: 34px;
+  padding: 0 15px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  font: 600 13px/1 "PingFang SC", "Microsoft YaHei", sans-serif;
+  text-decoration: none;
+  letter-spacing: 0.02em;
+  transition: transform 0.16s var(--ease-out), filter 0.18s, border-color 0.18s;
+}
+.sh-cta-primary {
+  background: var(--cta-primary-bg);
+  color: #fff;
+  border: 1px solid var(--cta-primary-border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 6px 16px -6px rgba(76, 29, 149, 0.5);
+}
+.sh-cta-ghost {
+  background: transparent;
+  color: rgba(244, 242, 251, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+.sh-cta-primary:hover { transform: translateY(-1px); filter: brightness(1.05); }
+.sh-cta-ghost:hover { border-color: rgba(255, 255, 255, 0.4); color: #fff; }
+@media (max-width: 720px) {
+  .site-header { padding: 12px 14px 0; }
+  .sh-nav { display: none; }
+  .sh-brand b { font-size: 14px; }
+  .sh-cta-ghost { display: none; }
+}
+
+/* ---------- 顶部居中 SimpleMkt 获批品牌字标 + 右上角工具簇 ---------- */
+.top-bar {
+  position: fixed;
+  top: max(16px, env(safe-area-inset-top));
+  left: 20px;
+  right: 20px;
+  min-height: 42px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  pointer-events: none;
+}
+
+.brand-stage-crest {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  translate: -50% -50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  border-radius: 6px;
+  text-decoration: none;
+  transition: opacity 0.18s var(--ease-out);
+}
+
+.brand-stage-crest:hover {
+  opacity: 0.88;
+}
+
+.brand-stage-crest:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 4px;
+}
+
+.brand-wordmark {
+  display: block;
+  height: clamp(26px, 3.3vh, 35px);
+  width: auto;
+  object-fit: contain;
+  filter: drop-shadow(0 2px 12px rgba(0, 0, 0, 0.28));
+}
+
+html[data-studio-light="day"] .brand-wordmark {
+  filter: none;
+}
+
+html[data-studio-light="dark"] .brand-wordmark-light,
+html[data-studio-light="day"] .brand-wordmark-dark {
+  display: none;
+}
+
+.utility-cluster {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  background: var(--chrome-surface);
+  border: 1px solid var(--chrome-border);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--chrome-shadow);
+}
+
+.util-btn {
+  -webkit-tap-highlight-color: transparent;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--chrome-ink);
+  font-family: var(--cf-font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: background-color 0.18s var(--ease-out), scale 0.16s var(--ease-out);
+}
+
+.util-btn.mute-btn,
+.util-btn.mode-btn {
+  width: 32px;
+  padding: 0;
+}
+
+.util-btn:active {
+  scale: 0.94;
+}
+
+.util-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* 晚安信册入口：放在右上角工具簇内、灯光切换左侧，与切换按钮同一套胶囊体系 */
+.util-btn.binder-top {
+  padding: 0 12px 0 10px;
+  gap: 7px;
+}
+
+.binder-top .binder-top-val {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
+.binder-top .binder-bar {
+  width: 20px;
+}
+
+html[data-studio-light="dark"] .icon-daylight,
+html[data-studio-light="day"] .icon-darkroom {
+  display: none;
+}
+
+.mute-btn .icon-sound-off,
+.mute-btn[aria-pressed="true"] .icon-sound-on {
+  display: none;
+}
+
+.mute-btn[aria-pressed="true"] .icon-sound-off {
+  display: block;
+}
+
+/* ---------- 高罕出货横幅 ---------- */
+.pull-banner {
+  position: fixed;
+  left: 50%;
+  top: 74px;
+  z-index: 28;
+  translate: -50% 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  max-width: calc(100vw - 28px);
+  /* 上下留白对称（原来 padding-bottom 11px + 标题行盒偏下 ⇒ 下方多出 16px 空白，胶囊看着"下面长了"；
+     修正后仍偏上 3px，再把标题的负 margin 收到 -1px 让上下基本齐平） */
+  padding: 7px 22px 7px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgba(16, 22, 19, 0.94), rgba(9, 13, 11, 0.96));
+  border: 1px solid rgba(236, 198, 108, 0.55);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: #fff6dc;
+  white-space: nowrap;
+  box-shadow:
+    0 18px 40px -10px rgba(0, 0, 0, 0.65),
+    0 0 28px -6px rgba(255, 198, 76, 0.35),
+    inset 0 1px 0 rgba(255, 240, 196, 0.35);
+  pointer-events: none;
+  animation: banner-pop 0.42s var(--spring-css);
+}
+
+.pull-banner[hidden] {
+  display: none;
+}
+
+.banner-kicker {
+  font-family: var(--cf-font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  line-height: 1.15;
+  color: #f5ca69;
+}
+
+.banner-title {
+  font-family: var(--cf-font-display);
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  /* 宋体行盒下方空白多（行盒 18px 装 14.5px 字），负 margin 把底部空隙收掉，
+     让胶囊上下留白看起来对称（原来下边比上边多 16px，胶囊"下面长了"） */
+  line-height: 1.05;
+  margin-bottom: -1px;
+  /* 主题的 --primary 是红色，本页是黑金调 ⇒ 标题用金色，不继承主题主色 */
+  color: #ffe699;
+}
+
+@keyframes banner-pop {
+  from {
+    opacity: 0;
+    scale: 0.84;
+    translate: -50% -10px;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+    translate: -50% 0;
+  }
+}
+
+/* ---------- 建筑光学玻璃三维舞台、底图与胶片微噪点 ---------- */
+.stage {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  perspective: 1400px;
+  perspective-origin: 50% 40%;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.stage-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.stage-backdrop-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 54%;
+  transition: opacity 0.42s var(--ease-out);
+}
+
+html[data-studio-light="dark"] .stage-backdrop-light,
+html[data-studio-light="day"] .stage-backdrop-dark {
+  opacity: 0;
+}
+
+html[data-studio-light="dark"] .stage-backdrop-dark {
+  opacity: 0.94;
+}
+
+html[data-studio-light="day"] .stage-backdrop-light {
+  opacity: 0.96;
+}
+
+.stage-vignette {
+  position: absolute;
+  inset: 0;
+  background: var(--stage-vignette-bg);
+}
+
+.stage-spotlight {
+  position: absolute;
+  inset: 0;
+  background: var(--spotlight-bg);
+  pointer-events: none;
+  transition: opacity 0.35s var(--ease-out);
+}
+
+.stage-grain {
+  position: absolute;
+  inset: 0;
+  background: var(--stage-noise) 0 0 / 180px 180px repeat;
+  opacity: var(--grain-opacity);
+  mix-blend-mode: overlay;
+  pointer-events: none;
+}
+
+.stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  mix-blend-mode: screen;
+}
+
+.stage.impact-ultra {
+  animation: stage-impact-sm 260ms var(--ease-out);
+}
+
+.stage.impact-ultra::after {
+  background: radial-gradient(48% 42% at 50% 48%, rgba(255, 212, 84, 0.24), rgba(139, 92, 246, 0.08) 52%, transparent 78%);
+  animation: stage-flare 440ms var(--ease-out);
+}
+
+.stage.impact-secret {
+  animation: stage-impact-lg 380ms var(--ease-out);
+}
+
+.stage.impact-secret::after {
+  background: radial-gradient(56% 48% at 50% 48%, rgba(255, 224, 128, 0.34), rgba(255, 92, 214, 0.18) 42%, rgba(92, 230, 255, 0.1) 66%, transparent 84%);
+  animation: stage-flare 580ms var(--ease-out);
+}
+
+@keyframes stage-flare {
+  0% { opacity: 0.96; }
+  100% { opacity: 0; }
+}
+
+@keyframes stage-impact-sm {
+  0%, 100% { translate: 0 0; }
+  25% { translate: -4px 3px; }
+  55% { translate: 4px -2px; }
+  80% { translate: -2px 1px; }
+}
+
+@keyframes stage-impact-lg {
+  0%, 100% { translate: 0 0; }
+  18% { translate: -7px 5px; }
+  38% { translate: 7px -4px; }
+  60% { translate: -5px -2px; }
+  82% { translate: 3px 2px; }
+}
+
+.pack-aura {
+  position: absolute;
+  left: 50%;
+  top: 47%;
+  width: calc(var(--pack-w) * 1.56);
+  height: calc(var(--pack-h) * 1.28);
+  translate: -50% -50%;
+  border-radius: 50%;
+  background: radial-gradient(closest-side, var(--peek-aura, rgba(255, 196, 56, 0.58)), transparent 74%);
+  filter: blur(22px);
+  opacity: 0;
+  scale: 0.86;
+  pointer-events: none;
+  transition: opacity 0.38s var(--ease-out), scale 0.45s var(--ease-out);
+}
+
+.pack-aura.active {
+  opacity: 0.92;
+  scale: 1.05;
+}
+
+.pack-aura.god-mode {
+  --peek-aura: rgba(255, 198, 64, 0.65);
+  opacity: 0.76;
+  scale: 1;
+  animation: aura-breathe 2.2s ease-in-out infinite;
+}
+
+@keyframes aura-breathe {
+  50% {
+    opacity: 0.98;
+    scale: 1.09;
+  }
+}
+
+.scene {
+  position: absolute;
+  inset: 0;
+  transform-style: preserve-3d;
+  pointer-events: none;
+}
+
+.scene.flat {
+  transform-style: flat;
+  perspective: 1400px;
+  perspective-origin: 50% 40%;
+}
+
+.grab-zone,
+.card {
+  pointer-events: auto;
+}
+
+.pack,
+.card {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform-style: preserve-3d;
+  will-change: transform;
+}
+
+/* 图鉴弹窗点开的放大检视卡：挂在 body 上（陈列台状态下 .stage 整体隐藏），
+   自己做居中定位 + 3D 透视 */
+.showcase-card {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  margin: calc(var(--card-h) / -2) 0 0 calc(var(--card-w) / -2);
+  transform-style: preserve-3d;
+  z-index: 45;
+  cursor: pointer;
+}
+
+.pack {
+  width: var(--pack-w);
+  height: var(--pack-h);
+  margin: calc(var(--pack-h) / -2) 0 0 calc(var(--pack-w) / -2);
+}
+
+.ground-shadow {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: calc(var(--pack-w) * 1.02);
+  height: calc(var(--pack-w) * 0.2);
+  margin: calc(var(--pack-w) * -0.1) 0 0 calc(var(--pack-w) * -0.51);
+  border-radius: 50%;
+  background: var(--ground-shadow-bg);
+  filter: blur(8px);
+  pointer-events: none;
+}
+
+/* ---------- 镀铝复合膜补充包（热压锯齿 + 激光易撕口 + 枕式金属漫反射） ---------- */
+.pouch-face {
+  position: absolute;
+  inset: 0;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  transform: translateZ(calc(var(--pack-depth) / 2));
+  --tooth-w: calc(var(--pack-w) / 28);
+  /* 欧皇全闪黑金幻彩镀膜（原版 GOD PACK 外观）：金→粉→青→金 彩层 + 暗金锯齿封边 + 黑欧泊底 */
+  background:
+    var(--foil-shade, none) 0 0 / 100% 100%,
+    /* 上下热压封口内侧立体压痕亮线（金） */
+    linear-gradient(180deg, rgba(0, 0, 0, 0.45) 0 1px, rgba(255, 232, 160, 0.5) 1px 2px, transparent 3px) 0 var(--crimp-h) / 100% 5px no-repeat,
+    linear-gradient(0deg, rgba(0, 0, 0, 0.48) 0 1px, rgba(255, 232, 160, 0.4) 1px 2px, transparent 3px) 0 calc(100% - var(--crimp-h)) / 100% 5px no-repeat,
+    /* 上下封口精密金属压纹槽（暗金竖纹） */
+    repeating-linear-gradient(90deg, rgba(0, 0, 0, 0.38) 0 1.2px, rgba(255, 226, 138, 0.32) 1.2px 2.4px, transparent 2.4px 4.6px) 0 0 / 100% var(--crimp-h) no-repeat,
+    repeating-linear-gradient(90deg, rgba(0, 0, 0, 0.38) 0 1.2px, rgba(255, 226, 138, 0.32) 1.2px 2.4px, transparent 2.4px 4.6px) 0 100% / 100% var(--crimp-h) no-repeat,
+    /* 袋身左右弧面体积边缘光与暗部转折 */
+    linear-gradient(
+      90deg,
+      rgba(0, 0, 0, 0.36) 0%,
+      rgba(255, 255, 255, 0.24) 3.4%,
+      transparent 10%,
+      transparent 88%,
+      rgba(255, 255, 255, 0.12) 94.5%,
+      rgba(0, 0, 0, 0.44) 100%
+    ) 0 50% / 100% calc(100% - 2 * var(--crimp-h)) no-repeat,
+    /* 极细拉丝镀铝膜纵纹 */
+    repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.026) 0 1px, transparent 1px 3px),
+    /* 欧皇全闪彩虹镀膜（金 → 粉 → 青 → 金） */
+    linear-gradient(128deg, rgba(255, 218, 106, 0.45) 0%, rgba(255, 108, 214, 0.25) 38%, rgba(92, 224, 255, 0.28) 68%, rgba(255, 214, 102, 0.5) 100%),
+    /* 黑欧泊深紫底 */
+    radial-gradient(80% 58% at 45% 46%, #3d3159 0%, #1c172e 58%, #0b0914 100%);
+  /* 含两侧 y=11.4% 激光 V 型易撕缺口的包装袋轮廓遮罩 */
+  mask:
+    conic-gradient(from 135deg at 50% 0, transparent, #000 1deg 89deg, transparent 90deg) 0 0 / var(--tooth-w) calc(var(--tooth-w) / 2) repeat-x,
+    url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' preserveAspectRatio='none'><path d='M0 0H100V5.6C100 8 97.6 7.6 97.6 10V10.6L95.3 11.4L97.6 12.2V90C97.6 92.4 100 92 100 94.4V100H0V94.4C0 92 2.4 92.4 2.4 90V12.2L4.7 11.4L2.4 10.6V10C2.4 7.6 0 8 0 5.6Z'/></svg>") 0 50% / 100% calc(100% - var(--tooth-w)) no-repeat,
+    conic-gradient(from -45deg at 50% 100%, transparent, #000 1deg 89deg, transparent 90deg) 0 100% / var(--tooth-w) calc(var(--tooth-w) / 2) repeat-x;
+}
+
+.pouch-face.back {
+  transform: rotateY(180deg) translateZ(calc(var(--pack-depth) / 2));
+}
+
+.pouch-face::before,
+.pouch-face::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+/* 随倾角游走的宽幅金属镜面反光带 */
+.pouch-face::before {
+  background: linear-gradient(
+    108deg,
+    transparent 16%,
+    rgba(255, 255, 255, 0.08) 28%,
+    rgba(255, 255, 255, 0.34) 36%,
+    rgba(255, 255, 255, 0.08) 44%,
+    transparent 56%
+  );
+  mask: linear-gradient(transparent 6%, #000 13% 87%, transparent 94%);
+  translate: calc(var(--glint-x, 0) * 6%) 0;
+  opacity: var(--glint-op, 0.82);
+  mix-blend-mode: soft-light;
+}
+
+.pouch-face::after {
+  background: var(--foil-shine, none) 0 0 / 100% 100%;
+  opacity: var(--shine-op, 0.88);
+  mask: linear-gradient(90deg, rgba(0, 0, 0, 0.45), #000 40% 60%, rgba(0, 0, 0, 0.45)) calc(var(--shine-pos, 50) * 1%) 0 / 250% 100%;
+}
+
+.gusset-slice {
+  position: absolute;
+}
+
+/* ---------- 袋口彩虹喷流 ---------- */
+.jet-anchor {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: var(--pack-w);
+  height: var(--pack-h);
+  margin: calc(var(--pack-h) / -2) 0 0 calc(var(--pack-w) / -2);
+  transform-style: preserve-3d;
+  pointer-events: none;
+}
+
+.light-jet {
+  position: absolute;
+  left: 0;
+  width: 100%;
+  top: calc(10.5% - var(--pack-w) * 0.6);
+  height: calc(var(--pack-w) * 0.76);
+  overflow: visible;
+  opacity: 0;
+  transform: translateZ(-6px);
+}
+
+/* ---------- 补充包工业级烫金/丝印版式 ---------- */
+/* 撕开提示：常驻在卡包顶部封口下方（撕开前即显示），撕裂条内复制同款用于撕扯过程 */
+.tear-label {
+  position: absolute;
+  left: 50%;
+  top: calc(var(--crimp-h) + 2.2%);
+  translate: -50% 0;
+  z-index: 3;
+  display: block;
+  max-width: 82%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font: 600 calc(var(--pack-w) * 0.024) / 1.4 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  letter-spacing: 0.06em;
+  color: #ffe699;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
+}
+
+.tear-guide {
+  position: absolute;
+  left: 5%;
+  right: 5%;
+  top: 11.4%;
+  height: 1px;
+  background: repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.52) 0 4px, transparent 4px 7px);
+}
+
+/* 袋面金属内框：用户要求卡包正面不叠矩形框 ⇒ 只保留内部标签/星轨的定位，去掉边框与底色 */
+.pouch-foil-frame {
+  position: absolute;
+  left: 7.5%;
+  right: 7.5%;
+  top: 20.2%;
+  bottom: calc(var(--crimp-h) + 2.8%);
+  border-radius: calc(var(--pack-w) * 0.032);
+  border: 0;
+  box-shadow: none;
+  background: none;
+  pointer-events: none;
+}
+
+.pouch-header {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6.5% 7% 0;
+}
+
+.edition-tag {
+  padding: calc(var(--pack-w) * 0.014) calc(var(--pack-w) * 0.028);
+  border-radius: 99px;
+  border: 1px solid rgba(255, 218, 118, 0.72);
+  background: rgba(34, 24, 8, 0.62);
+  font: 700 calc(var(--pack-w) * 0.027) / 1 system-ui, sans-serif;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #ffe699;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 吉祥物背后的精密星轨金属环，让角色融于包装主视觉 */
+.pouch-halo-ring {
+  position: absolute;
+  left: 50%;
+  top: 52%;
+  width: 74%;
+  aspect-ratio: 1;
+  translate: -50% -50%;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow:
+    inset 0 0 22px rgba(255, 255, 255, 0.12),
+    0 0 0 5px rgba(255, 255, 255, 0.04);
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.16) 0%, transparent 68%);
+}
+
+.pouch-footer,
+.pouch-foot-row,
+.pack-foot,
+.pack-micro-spec {
+  display: none;
+}
+
+/* 补充包背面中封鳍片与印刷信息 */
+.back-fin {
+  position: absolute;
+  left: 44.5%;
+  width: 11%;
+  top: 0;
+  bottom: 0;
+  z-index: 2;
+  background:
+    repeating-linear-gradient(rgba(0, 0, 0, 0.16) 0 1px, transparent 1px 4px),
+    linear-gradient(90deg, rgba(0, 0, 0, 0.36), rgba(255, 255, 255, 0.22) 45%, rgba(0, 0, 0, 0.28));
+}
+
+.back-print-box {
+  position: absolute;
+  left: 10%;
+  right: 10%;
+  top: 22%;
+  padding: 8% 6%;
+  border-radius: calc(var(--pack-w) * 0.028);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(6, 10, 24, 0.22);
+  text-align: center;
+}
+
+.back-mark {
+  display: block;
+  font-size: calc(var(--pack-w) * 0.088);
+  margin-bottom: calc(var(--pack-w) * 0.035);
+}
+
+.back-blurb {
+  margin: 0 0 calc(var(--pack-w) * 0.04);
+  font: 500 calc(var(--pack-w) * 0.038) / 1.55 system-ui, sans-serif;
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.back-spec {
+  display: block;
+  font: 600 calc(var(--pack-w) * 0.022) / 1.2 system-ui, sans-serif;
+  letter-spacing: 0.14em;
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.back-barcode {
+  position: absolute;
+  left: 28%;
+  right: 28%;
+  bottom: calc(var(--crimp-h) + 6%);
+  height: 9.2%;
+  padding: 5px 8px;
+  border-radius: 3px;
+  background:
+    repeating-linear-gradient(
+      90deg,
+      #101218 0 2px, transparent 2px 3px,
+      #101218 3px 4px, transparent 4px 7px,
+      #101218 7px 10px, transparent 10px 12px
+    ) content-box,
+    rgba(255, 255, 255, 0.94);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+/* ---------- 角色表情绑定层 ---------- */
+.mascot-slot {
+  position: absolute;
+  left: 11%;
+  width: 78%;
+  top: 29.5%;
+  aspect-ratio: 1;
+  transition: scale 0.35s var(--spring-css);
+}
+
+.char-body,
+.char-drop-shadow {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.mascot-slot .char-body {
+  filter: hue-rotate(calc(var(--hue-shift, 0) * 1deg));
+}
+
+.char-drop-shadow {
+  translate: 0 4%;
+  filter: brightness(0) blur(calc(var(--pack-w) * 0.026));
+  opacity: 0.42;
+}
+
+.rig-eye {
+  position: absolute;
+  aspect-ratio: 1 / 1.18;
+  transition: opacity 0.09s, scale 0.14s var(--ease-out);
+}
+
+.rig-pupil {
+  display: block;
+  width: 100%;
+  height: 100%;
+  transition: scale 0.2s var(--ease-out);
+}
+
+.rig-mouth {
+  position: absolute;
+  transition: opacity 0.08s, scale 0.2s var(--ease-out);
+}
+
+.rig-joy {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  scale: 0.86;
+  transition: opacity 0.1s, scale 0.32s var(--spring-css);
+  pointer-events: none;
+}
+
+.card.revealed.hovered .rig-joy {
+  opacity: 1;
+  scale: 1;
+}
+
+.card.revealed.hovered .rig-eye,
+.card.revealed.hovered .rig-mouth {
+  opacity: 0;
+  scale: 0.7;
+}
+
+.rig-ouch {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  scale: 0.84;
+  transition: opacity 0.08s, scale 0.24s var(--spring-css);
+  pointer-events: none;
+}
+
+.rig-sweat {
+  position: absolute;
+  opacity: 0;
+  scale: 0.7;
+  translate: 0 -42%;
+  transition: opacity 0.18s, scale 0.3s var(--spring-css), translate 0.48s var(--ease-out);
+  pointer-events: none;
+}
+
+.pack.tearing .mascot-slot {
+  scale: 1.06 0.92;
+  animation: wince-shake 90ms steps(2) infinite;
+}
+
+.pack.tearing .rig-eye,
+.pack.tearing .rig-mouth {
+  opacity: 0;
+  scale: 1 0.1;
+}
+
+.pack.tearing .rig-ouch {
+  opacity: 1;
+  scale: 1;
+}
+
+.pack.wincing .rig-sweat {
+  opacity: 1;
+  scale: 1;
+  translate: 0 0;
+}
+
+.pack.tugging .mascot-slot {
+  scale: 0.95 1.07;
+}
+
+@keyframes wince-shake {
+  50% {
+    translate: 1.2px -0.8px;
+  }
+}
+
+/* ---------- 12 段卷曲封条与金属撕裂断茬 ---------- */
+.tear-flap {
+  position: absolute;
+  inset: 0;
+  transform-style: preserve-3d;
+  visibility: hidden;
+}
+
+.tear-flap.visible {
+  visibility: visible;
+}
+
+.strip-segment {
+  position: absolute;
+  inset: 0;
+  transform-style: preserve-3d;
+  transform-origin: 0 0;
+}
+
+.strip-segment .front {
+  transform: translateZ(0.45px);
+}
+
+.pouch-face.foil-lining {
+  transform: rotateY(180deg) translateZ(0.45px);
+  background: linear-gradient(
+    97deg,
+    #dde4f0,
+    #ffffff 13%,
+    #c3cde0 27%,
+    #ffffff 45%,
+    #d5deed 59%,
+    #ffffff 77%,
+    #c9d4e6
+  );
+}
+
+.pouch-face.foil-lining::before,
+.pouch-face.foil-lining::after {
+  display: none;
+}
+
+.curl-shade {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  background: #080a16;
+  opacity: 0;
+}
+
+.lip-shadow {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  filter: drop-shadow(0 1.5px 1.4px rgba(0, 0, 0, 0.48));
+}
+
+.foil-lip {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  clip-path: polygon(0 0);
+  background: linear-gradient(
+    100deg,
+    #f3f6fb,
+    #ffffff 14%,
+    #b8c2d6 28%,
+    #ffffff 43%,
+    #c5cfe2 58%,
+    #fcfdff 73%,
+    #b2bdd1 87%,
+    #eef1f7
+  );
+}
+
+.grab-zone {
+  position: absolute;
+  inset: -24px -16px -8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 14px;
+  background: none;
+  appearance: none;
+  cursor: grab;
+  touch-action: none;
+  transform: translateZ(calc(var(--pack-depth) / 2 + 1px));
+  -webkit-tap-highlight-color: transparent;
+}
+
+.grab-zone:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 8px;
+}
+
+.pack.tearing .grab-zone,
+.pack.tugging .grab-zone {
+  cursor: grabbing;
+}
+
+/* ---------- 双面 3D 典藏卡牌（精密星轨卡背 + 分区全息金属卡框） ---------- */
+.card {
+  width: var(--card-w);
+  height: var(--card-h);
+  margin: calc(var(--card-h) / -2) 0 0 calc(var(--card-w) / -2);
+  touch-action: none;
+  cursor: pointer;
+  --px: 50;
+  --py: 50;
+  --hyp: 0;
+  --aura-color: transparent;
+}
+
+.card:focus {
+  outline: none;
+}
+
+.card:focus-visible .card-face,
+.card:focus-visible .card-back {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 3px;
+}
+
+.card-face,
+.card-back,
+.card-edge {
+  position: absolute;
+  inset: 0;
+  border-radius: calc(var(--card-w) * 0.052);
+}
+
+.card-edge {
+  background: var(--card-edge-color, #9b9589);
+  pointer-events: none;
+}
+
+.card-edge:nth-child(1) {
+  transform: translateZ(-1.5px);
+}
+.card-edge:nth-child(2) {
+  transform: translateZ(-3px);
+}
+.card-edge:nth-child(3) {
+  transform: translateZ(-4.5px);
+  box-shadow: 0 28px 46px -14px rgba(0, 0, 0, 0.68);
+}
+
+/* 精密星盘玑镂压纹卡背（Guilloché Collector Back） */
+.card-back {
+  transform: rotateY(180deg) translateZ(5.2px);
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  overflow: hidden;
+  container-type: inline-size;
+  color: #e4d3a8;
+  background:
+    radial-gradient(circle at 50% 47%, rgba(124, 152, 255, 0.2), transparent 58%),
+    repeating-radial-gradient(circle at 50% 47%, rgba(255, 255, 255, 0.035) 0 1px, transparent 1px 9px),
+    linear-gradient(155deg, #171c34 0%, #0b0e1d 52%, #14172b 100%);
+  border: 1.5px solid rgba(228, 211, 168, 0.28);
+  box-shadow:
+    inset 0 0 0 4px rgba(255, 255, 255, 0.03),
+    0 24px 42px -14px rgba(0, 0, 0, 0.65);
+  transition: box-shadow 0.28s var(--ease-out), border-color 0.28s var(--ease-out);
+}
+
+.card-back-guilloche {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.card-back-crest {
+  position: absolute;
+  left: 50%;
+  top: 47.2%;
+  width: 24%;
+  aspect-ratio: 1;
+  translate: -50% -50%;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1.2px solid rgba(238, 218, 168, 0.55);
+  background:
+    radial-gradient(circle at 35% 32%, rgba(255, 255, 255, 0.35), rgba(30, 38, 76, 0.85) 68%),
+    var(--holo-rainbow) 50% 50% / 240% 240%;
+  background-blend-mode: normal, soft-light;
+  box-shadow:
+    0 0 22px -2px var(--aura-color, rgba(228, 211, 168, 0.22)),
+    inset 0 0 10px rgba(255, 255, 255, 0.25);
+  transition: scale 0.3s var(--spring-css), box-shadow 0.25s;
+}
+
+.card-back-gem {
+  font-size: 8.5cqw;
+  line-height: 1;
+  color: #fff6dc;
+  text-shadow: 0 0 10px rgba(255, 230, 168, 0.65);
+}
+
+.card-back-top,
+.card-back-sub {
+  position: absolute;
+  left: 0;
+  right: 0;
+  text-align: center;
+  font: 700 3.1cqw / 1 system-ui, sans-serif;
+  letter-spacing: 0.24em;
+  text-transform: uppercase;
+  color: rgba(236, 222, 186, 0.64);
+}
+
+.card-back-top {
+  top: 11.5%;
+}
+
+.card-back-sub {
+  bottom: 11.5%;
+}
+
+/* 悬念未翻开时的稀有度边缘光环 */
+.card.settled.unrevealed:not(.rarity-common) .card-back {
+  border-color: var(--aura-color);
+  box-shadow:
+    0 0 0 1px var(--aura-color),
+    0 0 26px 3px var(--aura-color),
+    0 26px 42px -14px rgba(0, 0, 0, 0.72);
+}
+
+.card.settled.unrevealed.rarity-secret .card-back {
+  animation: secret-back-pulse 1.5s linear infinite;
+}
+
+@keyframes secret-back-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 1.5px #ff66dc, 0 0 34px 6px rgba(255, 92, 214, 0.82), 0 26px 42px -14px rgba(0, 0, 0, 0.75);
+  }
+  50% {
+    box-shadow: 0 0 0 1.5px #5ce6ff, 0 0 38px 8px rgba(92, 230, 255, 0.86), 0 26px 42px -14px rgba(0, 0, 0, 0.75);
+  }
+}
+
+.card.settled.unrevealed.hovered .card-back-crest {
+  scale: 1.14;
+  box-shadow:
+    0 0 32px 5px var(--aura-color, rgba(255, 236, 184, 0.5)),
+    inset 0 0 16px rgba(255, 255, 255, 0.55);
+}
+
+/* ---------- 典藏卡正面：双斜切金属内框 + 选择性全息 + 哑光高对比铭牌 ---------- */
+.card-face {
+  transform: translateZ(0.6px);
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  overflow: hidden;
+  isolation: isolate;
+  container-type: inline-size;
+  background: var(--card-frame-bg);
+  color: var(--card-text-color);
+}
+
+.card-full-art {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* 金属外框内侧的精细高光压线 */
+.card-inner-bevel {
+  position: absolute;
+  inset: 2.8% 3.8%;
+  z-index: 1;
+  border-radius: 3.8cqw;
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.18);
+  pointer-events: none;
+}
+
+.art-window {
+  position: absolute;
+  left: 6.4%;
+  right: 6.4%;
+  top: 4.8%;
+  height: 58.6%;
+  z-index: 1;
+  border-radius: 3.2cqw;
+  overflow: hidden;
+  background: var(--card-window-bg);
+  border: 1.2px solid rgba(255, 255, 255, 0.42);
+  box-shadow:
+    inset 0 2px 8px rgba(0, 0, 0, 0.42),
+    0 1px 0 rgba(255, 255, 255, 0.25);
+}
+
+.art-vignette {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(80% 70% at 50% 42%, transparent 52%, rgba(0, 0, 0, 0.34) 100%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, transparent 22%, rgba(0, 0, 0, 0.24) 100%);
+  pointer-events: none;
+}
+
+.art-floor-shadow {
+  position: absolute;
+  left: 24%;
+  right: 24%;
+  bottom: 6.5%;
+  height: 9%;
+  border-radius: 50%;
+  background: radial-gradient(closest-side, rgba(0, 0, 0, 0.56), transparent);
+  filter: blur(1.6px);
+  opacity: 0;
+  transition: opacity 0.4s;
+}
+
+.card.settled.front-visible .art-floor-shadow {
+  opacity: 1;
+}
+
+/* 下半部典藏哑光铭牌（z-index: 3 位于 foil-holo 之上，彻底杜绝全息炫光糊字！） */
+.card-plaque {
+  position: absolute;
+  left: 6.4%;
+  right: 6.4%;
+  top: 65.4%;
+  bottom: 4.8%;
+  z-index: 3;
+  padding: 3.4cqw 4.2cqw 3cqw;
+  border-radius: 3cqw;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  background: var(--card-plaque-bg, rgba(20, 20, 28, 0.92));
+  border: 1px solid color-mix(in srgb, currentColor 18%, rgba(255, 255, 255, 0.32));
+  box-shadow:
+    0 4px 12px -4px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.card-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2cqw;
+}
+
+.card-title {
+  font: 800 8.2cqw / 1.02 -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
+  letter-spacing: -0.025em;
+}
+
+.card-tag {
+  padding: 1.3cqw 2.4cqw;
+  border-radius: 99px;
+  border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  font: 700 3.05cqw / 1 system-ui, sans-serif;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.card-trait {
+  margin: 0;
+  font: 500 3.35cqw / 1.2 "PingFang SC", -apple-system, system-ui, sans-serif;
+  opacity: 0.72;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.card-foot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 2.1cqw;
+  border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  font: 600 3.25cqw / 1 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+.card-serial {
+  letter-spacing: 0.08em;
+  opacity: 0.64;
+}
+
+.card-rarity {
+  display: inline-flex;
+  align-items: center;
+  gap: 1.2cqw;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  opacity: 0.94;
+}
+
+.rarity-gems {
+  color: color-mix(in srgb, currentColor 70%, #d99b26);
+}
+
+.card.rarity-ultra .rarity-gems,
+.card.rarity-secret .rarity-gems {
+  color: #e09f1f;
+}
+
+.card.rarity-secret .card-plaque {
+  border-color: rgba(235, 196, 104, 0.48);
+  box-shadow:
+    0 4px 14px -4px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(255, 232, 168, 0.32);
+}
+
+/* 首次解锁 NEW 角标 & 特殊异画闪膜戳记 */
+.new-badge {
+  position: absolute;
+  left: 9%;
+  top: 7.2%;
+  z-index: 5;
+  padding: 1.3cqw 2.6cqw;
+  border-radius: 99px;
+  background: linear-gradient(135deg, #ff3d6e, #ff8a3d);
+  color: #ffffff;
+  font: 800 3.1cqw / 1 system-ui, sans-serif;
+  letter-spacing: 0.12em;
+  box-shadow: 0 3px 10px rgba(255, 61, 110, 0.55);
+}
+
+.foil-stamp {
+  position: absolute;
+  right: 9%;
+  top: 7.2%;
+  z-index: 5;
+  padding: 1.3cqw 2.5cqw;
+  border-radius: 99px;
+  background: rgba(14, 16, 28, 0.8);
+  border: 1px solid rgba(255, 232, 168, 0.55);
+  backdrop-filter: blur(4px);
+  color: #fff3c4;
+  font: 700 3.05cqw / 1 system-ui, sans-serif;
+  letter-spacing: 0.06em;
+}
+
+/* 角色立绘在正面朝前且落定后沿 Z 轴浮出卡面 */
+.char-pop {
+  position: absolute;
+  left: 11.5%;
+  width: 77%;
+  top: 5.2%;
+  aspect-ratio: 1;
+  transform: translateZ(1px);
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  opacity: 0;
+  transition: transform 0.65s var(--spring-css), opacity 0.14s;
+  pointer-events: none;
+}
+
+.card.front-visible .char-pop {
+  opacity: 1;
+}
+
+.card.settled.front-visible .char-pop {
+  transform: translateZ(calc(var(--card-w) * 0.14));
+}
+
+.char-pop .char-body {
+  filter: drop-shadow(0 5px 8px rgba(0, 0, 0, 0.38));
+}
+
+/* 全息虹彩 + 星尘闪粉（z-index: 2 照亮画窗与金属卡框）+ 表层清漆镜面（z-index: 4） */
+.foil-holo,
+.foil-glare {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.foil-holo {
+  background: var(--holo-rainbow) calc(var(--px) * 1%) calc(var(--py) * 1%) / 400% 400%;
+  mix-blend-mode: color-dodge;
+  opacity: calc(0.28 + var(--hyp) * 0.62);
+  filter: brightness(0.74) contrast(1.48) saturate(1.42);
+}
+
+.foil-holo::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: inherit;
+  mask: var(--holo-glitter) 0 0 / 140px 140px;
+  filter: brightness(1.85);
+}
+
+.foil-glare {
+  background: radial-gradient(
+    farthest-corner circle at calc(var(--px) * 1%) calc(var(--py) * 1%),
+    rgba(255, 255, 255, 0.8),
+    rgba(255, 255, 255, 0.12) 38%,
+    rgba(0, 0, 0, 0.28)
+  );
+  mix-blend-mode: overlay;
+  opacity: calc(0.22 + var(--hyp) * 0.54);
+}
+
+.foil-clearcoat {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.34),
+    inset 0 1.5px 1.5px rgba(255, 255, 255, 0.72),
+    inset 0 -2px 4px rgba(0, 0, 0, 0.22);
+  background:
+    radial-gradient(
+      40% 24% at calc(var(--px) * 1%) calc(var(--py) * 1%),
+      rgba(255, 255, 255, calc(0.06 + var(--hyp) * 0.34)),
+      transparent
+    ),
+    linear-gradient(rgba(255, 255, 255, 0.2), transparent 14%);
+}
+
+.foil-clearcoat::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  mask: linear-gradient(#000 32%, transparent 78%);
+  background: linear-gradient(
+      112deg,
+      transparent 44%,
+      rgba(255, 255, 255, 0.36) 44.4%,
+      rgba(255, 255, 255, 0.11) 52%,
+      transparent 52.4%,
+      transparent 54%,
+      rgba(255, 255, 255, 0.2) 54.3%,
+      rgba(255, 255, 255, 0.04) 56.4%,
+      transparent 56.7%
+    )
+    calc((100 - var(--px)) * 1%) 0 / 220% 100%;
+}
+
+/* 普通卡：仅在画窗内透出星尘微闪，保持边框温润金属质感 */
+.card.rarity-common:not(.variant-reverse) .foil-holo {
+  inset: 4.8% 6.4% 36.6%;
+  border-radius: 3.2cqw;
+  mask: var(--holo-glitter) 0 0 / 112px 112px;
+  opacity: calc(0.46 + var(--hyp) * 0.44);
+}
+
+.card.rarity-common:not(.variant-reverse) .foil-holo::after {
+  display: none;
+}
+
+/* 棱镜星尘异画 */
+.card.variant-prism .foil-holo {
+  filter: brightness(0.88) contrast(1.65) saturate(1.65);
+}
+
+/* 超稀有金卡：放射光束 + 彩虹流光双层叠加 */
+.card.rarity-ultra .foil-holo {
+  mix-blend-mode: overlay;
+  opacity: calc(0.56 + var(--hyp) * 0.44);
+  background:
+    repeating-conic-gradient(
+      from calc(var(--px) * 1deg) at 50% 36%,
+      transparent 0 3deg,
+      rgba(255, 255, 255, 0.5) 4deg 5deg,
+      transparent 6deg 10deg
+    ),
+    var(--holo-rainbow) calc(var(--px) * 1%) calc(var(--py) * 1%) / 400% 400%;
+}
+
+/* 秘藏黑金幻彩卡（Secret Rare）：双向对旋激光星芒 + 黑欧泊金边 */
+.card.rarity-secret .card-face {
+  box-shadow: inset 0 0 0 1.5px rgba(255, 214, 122, 0.72);
+}
+
+.card.rarity-secret .foil-holo {
+  mix-blend-mode: color-dodge;
+  opacity: calc(0.58 + var(--hyp) * 0.42);
+  filter: brightness(0.88) contrast(1.55) saturate(1.7);
+  background:
+    repeating-conic-gradient(
+      from calc(var(--px) * 1.4deg) at 50% 35%,
+      rgba(255, 110, 218, 0.55) 0 4deg,
+      transparent 4deg 12deg,
+      rgba(92, 230, 255, 0.55) 12deg 16deg,
+      transparent 16deg 24deg
+    ),
+    repeating-conic-gradient(
+      from calc((100 - var(--py)) * 1.4deg) at 50% 58%,
+      rgba(255, 216, 102, 0.45) 0 3deg,
+      transparent 3deg 15deg
+    ),
+    var(--holo-rainbow) calc(var(--px) * 1%) calc(var(--py) * 1%) / 320% 320%;
+}
+
+/* ---------- 纸屑画布、手势轻提示与底部一体化精密控制台 ---------- */
+.confetti-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.bottom-chrome {
+  position: fixed;
+  left: 50%;
+  bottom: max(74px, env(safe-area-inset-bottom, 74px));
+  z-index: 25;
+  translate: -50% 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 24px);
+  pointer-events: none;
+}
+
+/* 纯排版引导轻语（去除伪按钮胶囊外壳） */
+.gesture-hint {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--chrome-muted);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.35);
+  transition: opacity 0.28s var(--ease-out), translate 0.28s var(--ease-out);
+}
+
+html[data-studio-light="day"] .gesture-hint {
+  text-shadow: none;
+}
+
+.gesture-hint::before,
+.gesture-hint::after {
+  content: "";
+  width: 18px;
+  height: 1px;
+  background: currentColor;
+  opacity: 0.38;
+}
+
+.gesture-hint.hidden {
+  opacity: 0;
+  translate: 0 6px;
+}
+
+/* 「点击卡片可放大」呼吸提示：翻牌后、未放大时显示在按钮上方，呼吸淡入淡出（金色，向上与按钮拉开距离） */
+.zoom-hint {
+  margin: 0 0 18px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--gold-line);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.45), 0 0 16px rgba(236, 203, 130, 0.35);
+  animation: zoom-hint-breathe 2.2s ease-in-out infinite;
+}
+.zoom-hint[hidden] {
+  display: none;
+}
+html[data-studio-light="day"] .zoom-hint {
+  text-shadow: none;
+}
+@keyframes zoom-hint-breathe {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+/* 一体化精密底座控制台 */
+/* 拆包完毕后仅两个独立按钮，不再套外层胶囊 */
+
+/* 首屏底部：手机端呼吸灯提示（居中标语） */
+.gallery-footer {
+  position: fixed;
+  left: 50%;
+  bottom: max(10px, env(safe-area-inset-bottom, 10px));
+  translate: -50% 0;
+  /* 必须高于 .pack-gallery（z-index 22），否则会被卡包轨道整层盖住看不见 */
+  z-index: 23;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  pointer-events: none;
+}
+
+/* 拆包台/翻牌时收掉提示，避免与卡片和按钮抢位 */
+body:not(.gallery-open) .gallery-footer { opacity: 0; }
+
+/* 手机端底部中间的呼吸灯提示：点击抽取晚安卡 */
+.tap-hint {
+  display: none;
+  margin: 0;
+  align-items: center;
+  gap: 9px;
+  color: rgba(244, 242, 251, 0.82);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+}
+/* 呼吸灯在 logo 之上（容器 flex column 顺序保证）；窄屏才显示 */
+@media (max-width: 720px) {
+  body.gallery-open .tap-hint { display: flex; }
+  body.gallery-open .gesture-hint { display: none; }
+}
+.tap-hint-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ffd98a;
+  box-shadow: 0 0 0 0 rgba(255, 217, 138, 0.55);
+  animation: tap-hint-breathe 2s ease-out infinite;
+}
+.tap-hint-text { animation: tap-hint-breathe-text 2.4s ease-in-out infinite; }
+@keyframes tap-hint-breathe {
+  0% { box-shadow: 0 0 0 0 rgba(255, 217, 138, 0.55); opacity: 1; }
+  70% { box-shadow: 0 0 0 11px rgba(255, 217, 138, 0); opacity: 0.7; }
+  100% { box-shadow: 0 0 0 0 rgba(255, 217, 138, 0); opacity: 1; }
+}
+@keyframes tap-hint-breathe-text {
+  0%, 100% { opacity: 0.86; }
+  50% { opacity: 1; }
+}
+/* 手机端：显示呼吸灯提示，隐藏桌面用的手势提示（规则见上方媒体查询） */
+.console-dock {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.console-dock[hidden] {
+  display: none;
+}
+
+.console-sep {
+  width: 1px;
+  height: 24px;
+  background: var(--chrome-sep);
+  flex-shrink: 0;
+}
+
+.console-item {
+  -webkit-tap-highlight-color: transparent;
+  position: relative;
+  height: 40px;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 13px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--chrome-ink);
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 0.18s var(--ease-out), border-color 0.18s var(--ease-out), scale 0.16s var(--ease-out);
+}
+
+button.console-item {
+  cursor: pointer;
+}
+
+button.console-item:active {
+  scale: 0.96;
+}
+
+button.console-item:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.console-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  line-height: 1;
+}
+
+.console-kicker {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--chrome-muted);
+}
+
+.console-val {
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.binder-icon {
+  color: var(--smkt-green-luminous);
+  flex-shrink: 0;
+}
+
+html[data-studio-light="day"] .binder-icon {
+  color: var(--smkt-green);
+}
+
+.binder-bar {
+  width: 28px;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--chrome-sep);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.binder-bar > i {
+  display: block;
+  height: 100%;
+  width: var(--binder-pct, 0%);
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--smkt-green), var(--smkt-green-luminous));
+  transition: width 0.35s var(--ease-out);
+}
+
+/* 3 格保底刻度指示灯 */
+.pity-pips {
+  display: inline-flex;
+  align-items: center;
+  gap: 3.5px;
+}
+
+.pity-pip {
+  width: 5px;
+  height: 14px;
+  border-radius: 99px;
+  background: var(--chrome-sep);
+  transition: background-color 0.25s, box-shadow 0.25s;
+}
+
+.pity-pip.active {
+  background: var(--smkt-green-luminous);
+  box-shadow: 0 0 8px rgba(167, 139, 250, 0.55);
+}
+
+html[data-studio-light="day"] .pity-pip.active {
+  background: var(--smkt-green);
+  box-shadow: none;
+}
+
+.pity-meter.pity-ready .pity-pip.active {
+  background: #f5c451;
+  box-shadow: 0 0 10px rgba(245, 196, 81, 0.8);
+}
+
+.pity-meter.pity-ready .console-val {
+  color: #f5c451;
+}
+
+html[data-studio-light="day"] .pity-meter.pity-ready .console-val {
+  color: #9e6500;
+}
+
+/* 中央情境主操作按钮组 */
+.console-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0;
+}
+
+/* 底部按钮：与站内「成员工作证」页的按钮（member-badge-back / member-badge-save）同一套样式与尺寸
+   实测对齐项：高 42px、999px 胶囊、白字 13.12px(0.82rem)/700、字距 0.04em、
+   16px 描边图标 + 8px 间距、字体走主题正文字体（inherit，不再是 Inter）、
+   次要按钮 padding 0 18px 0 14px、主按钮 0 20px 0 16px */
+.dock-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
+  height: 42px;
+  padding: 0 20px 0 16px;
+  border-radius: 999px;
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif);
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  transition: scale 0.16s var(--ease-out), filter 0.18s, background-color 0.18s, border-color 0.18s;
+}
+
+.dock-btn-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.dock-btn[hidden] {
+  display: none;
+}
+
+/* 次要按钮（返回陈列）：半透明深底 + 亮描边 */
+.dock-btn.primary {
+  background: var(--cta-primary-bg);
+  color: var(--cta-primary-ink);
+  border: 1px solid var(--cta-primary-border);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 0 0 1px var(--gold-line-soft),
+    0 6px 16px -6px rgba(76, 29, 149, 0.5);
+}
+
+.dock-btn.secondary {
+  background: var(--chrome-surface);
+  color: var(--chrome-ink);
+  border: 1px solid var(--chrome-border);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--chrome-shadow);
+}
+
+/* 工作证同款：返回类按钮（半透明深底 + 亮描边，左侧留白略小） */
+.dock-btn.secondary {
+  background: rgba(22, 18, 18, 0.62);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  padding: 0 18px 0 14px;
+  box-shadow: none;
+}
+
+.dock-btn:active {
+  scale: 0.95;
+}
+
+.dock-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* 收下卡片：卡片飞向右上角卡包后被收纳 */
+.card.is-collecting {
+  pointer-events: none;
+  z-index: 90 !important;
+  transition:
+    transform 0.68s cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 0.2s ease 0.52s,
+    filter 0.34s ease;
+  opacity: 0;
+  filter: brightness(1.28) saturate(1.2);
+}
+@keyframes binder-receive {
+  0% { scale: 1; }
+  42% { scale: 0.86; }
+  72% { scale: 1.1; box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.34), 0 0 24px rgba(139, 92, 246, 0.5); }
+  100% { scale: 1; }
+}
+.util-btn.binder-top.is-receiving {
+  animation: binder-receive 0.48s var(--ease-out);
+}
+
+/* 欧皇全闪拨杆开关 */
+.luck-led {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--chrome-sep);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
+  transition: background-color 0.22s, box-shadow 0.22s;
+  flex-shrink: 0;
+}
+
+.luck-switch[aria-pressed="true"] {
+  background: linear-gradient(135deg, rgba(58, 42, 16, 0.72), rgba(38, 26, 56, 0.78));
+  border-color: rgba(245, 198, 84, 0.55);
+  color: #ffe8a3;
+}
+
+.luck-switch[aria-pressed="true"] .console-kicker {
+  color: rgba(255, 224, 148, 0.72);
+}
+
+.luck-switch[aria-pressed="true"] .luck-led {
+  background: #ffd454;
+  box-shadow: 0 0 10px 2px rgba(255, 212, 84, 0.85);
+}
+
+/* ---------- 12 卡黑金丝绒典藏册弹窗 ---------- */
+.binder-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+
+.binder-modal[hidden] {
+  display: none;
+}
+
+.binder-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(6, 7, 12, 0.72);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.binder-sheet {
+  position: relative;
+  z-index: 1;
+  width: min(880px, 100%);
+  max-height: min(85vh, 780px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 24px;
+  background:
+    radial-gradient(90% 60% at 50% 0%, rgba(109, 40, 217, 0.24), transparent 72%),
+    linear-gradient(180deg, #171129 0%, #0c0918 100%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #f4f2ee;
+  box-shadow:
+    0 34px 72px -16px rgba(0, 0, 0, 0.84),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+  animation: sheet-in 0.28s var(--ease-out);
+}
+
+@keyframes sheet-in {
+  from {
+    opacity: 0;
+    scale: 0.95;
+    translate: 0 12px;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+    translate: 0 0;
+  }
+}
+
+.binder-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 24px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.binder-sub {
+  margin: 0;
+  font-family: var(--cf-font-ui);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: rgba(235, 232, 224, 0.64);
+  font-variant-numeric: tabular-nums;
+}
+
+.binder-title {
+  margin: 0;
+  font-family: var(--cf-font-display);
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: #faf7f0;
+}
+
+.binder-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.binder-reset,
+.binder-close {
+  height: 34px;
+  padding: 0 15px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.18s, border-color 0.18s;
+}
+
+.binder-reset {
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: transparent;
+  color: rgba(235, 230, 218, 0.68);
+}
+
+.binder-close {
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+
+.binder-grid {
+  padding: 20px 24px 26px;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 14px;
+}
+
+.binder-slot {
+  position: relative;
+  aspect-ratio: 5 / 7;
+  border-radius: 14px;
+  padding: 9px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #141724;
+  text-align: left;
+}
+
+.binder-slot.unlocked {
+  background: var(--slot-bg);
+  color: var(--slot-ink);
+  border-color: rgba(255, 255, 255, 0.28);
+  cursor: pointer;
+  box-shadow:
+    0 12px 24px -12px rgba(0, 0, 0, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  transition: translate 0.2s var(--ease-out), box-shadow 0.2s;
+}
+
+.binder-slot.unlocked:hover {
+  translate: 0 -4px;
+  box-shadow:
+    0 18px 32px -10px rgba(0, 0, 0, 0.78),
+    inset 0 1px 0 rgba(255, 255, 255, 0.5);
+}
+
+.binder-slot.locked {
+  background:
+    radial-gradient(circle at 50% 42%, rgba(255, 255, 255, 0.03), transparent 70%),
+    linear-gradient(160deg, #181b29, #10121c);
+  color: rgba(255, 255, 255, 0.36);
+  border-color: rgba(255, 255, 255, 0.06);
+}
+
+.binder-art {
+  position: relative;
+  width: 100%;
+  flex: 1;
+  margin-bottom: 7px;
+  border-radius: 9px;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  background: var(--slot-win, rgba(255, 255, 255, 0.03));
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.binder-slot.locked .binder-art {
+  border-color: rgba(255, 255, 255, 0.05);
+}
+
+.binder-art img {
+  width: 78%;
+  height: 78%;
+  object-fit: contain;
+  filter: drop-shadow(0 4px 6px rgba(0, 0, 0, 0.32));
+}
+
+.binder-slot.locked .binder-art img {
+  filter: brightness(0) invert(1) opacity(0.11);
+}
+
+.binder-count-pill {
+  position: absolute;
+  right: 6px;
+  top: 6px;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: rgba(10, 12, 22, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.binder-foil-pill {
+  position: absolute;
+  left: 6px;
+  top: 6px;
+  padding: 2px 6px;
+  border-radius: 99px;
+  background: linear-gradient(135deg, #ffd454, #ff85e0);
+  color: #1a1224;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.binder-plaque {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--slot-plaque, rgba(16, 18, 28, 0.85));
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.binder-slot.locked .binder-plaque {
+  background: rgba(255, 255, 255, 0.025);
+  border-color: rgba(255, 255, 255, 0.05);
+}
+
+.binder-meta-name {
+  display: block;
+  text-align: center;
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+/* 底部一行：显示校墙来源（不再是编号），居中 */
+.binder-meta-sub {
+  display: flex;
+  justify-content: center;
+  margin-top: 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  opacity: 0.74;
+  text-align: center;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .util-btn:hover,
+  button.console-item:hover {
+    background: var(--chrome-hover);
+  }
+  .luck-switch[aria-pressed="true"]:hover {
+    background: linear-gradient(135deg, rgba(72, 52, 20, 0.82), rgba(48, 34, 70, 0.86));
+  }
+  .dock-btn:hover {
+    filter: brightness(1.06);
+  }
+  .binder-reset:hover {
+    background: rgba(255, 255, 255, 0.06);
+    color: #ffffff;
+  }
+  .binder-close:hover {
+    background: rgba(255, 255, 255, 0.18);
+  }
+}
+
+@media (max-width: 720px) {
+  .top-bar {
+    left: 14px;
+    right: 14px;
+  }
+  .brand-wordmark {
+    height: 23px;
+  }
+  .util-btn.mode-btn {
+    width: 32px;
+    padding: 0;
+  }
+  .console-dock {
+    justify-content: center;
+  }
+  .console-actions {
+    gap: 8px;
+  }
+  .console-sep {
+    display: none;
+  }
+  .console-item {
+    height: 36px;
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .binder-bar {
+    display: none;
+  }
+  /* 手机端按钮同样对齐工作证（≤640px：38px 高、0.76rem、左右留白 14/11 与 16/13） */
+  .dock-btn {
+    height: 38px;
+    padding: 0 16px 0 13px;
+    font-size: 0.76rem;
+  }
+  .dock-btn.secondary {
+    padding: 0 14px 0 11px;
+  }
+  .gesture-hint {
+    font-size: 11.5px;
+  }
+  .gesture-hint::before,
+  .gesture-hint::after {
+    width: 10px;
+  }
+  /* 手机端：横幅更靠上更紧凑，别压住卡片（上下留白同样保持对称） */
+  .pull-banner {
+    top: 60px;
+    padding: 7px 16px;
+    gap: 2px;
+  }
+  .banner-kicker {
+    font-size: 9px;
+    letter-spacing: 0.18em;
+  }
+  .banner-title {
+    font-size: 13px;
+  }
+  .binder-grid {
+    grid-template-columns: repeat(2, 1fr);
+    padding: 14px;
+    gap: 10px;
+  }
+}
+
+@media (pointer: coarse) {
+  .card-edge:nth-child(-n + 2) {
+    display: none;
+  }
+  .mascot-slot .char-body {
+    filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pack.tearing .mascot-slot,
+  .pack-aura.god-mode,
+  .card.settled.unrevealed.rarity-secret .card-back,
+  .stage.impact-ultra,
+  .stage.impact-secret {
+    animation: none;
+  }
+}
+
+/* ---------- 晚安计划：纯文字顶标 ---------- */
+.brand-text-title {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  text-decoration: none;
+  line-height: 1.2;
+  pointer-events: none;
+}
+.brand-text-main {
+  font: 700 clamp(20px, 2.6vw, 30px) / 1.15 "PingFang SC", "Microsoft YaHei", -apple-system, sans-serif;
+  letter-spacing: 0.18em;
+  color: #f6f1ff;
+  text-shadow: 0 2px 18px rgba(155, 140, 255, 0.35);
+}
+.brand-text-sub {
+  font: 500 11px / 1.4 "PingFang SC", "Microsoft YaHei", -apple-system, sans-serif;
+  letter-spacing: 0.08em;
+  color: rgba(236, 228, 250, 0.72);
+}
+html[data-studio-light="light"] .brand-text-main {
+  color: #2b2340;
+  text-shadow: none;
+}
+html[data-studio-light="light"] .brand-text-sub {
+  color: #6e5f8c;
+}
+
+/* ---------- 晚安计划：28 封信卡长正文纸面 ---------- */
+.gn-card .foil-glare { display: none; }
+.gn-card .foil-holo { opacity: calc(0.42 + var(--hyp) * 0.5); }
+.gn-card .gn-art-window {
+  position: absolute;
+  left: 6.4%;
+  right: 6.4%;
+  top: 4.8%;
+  height: 20%;
+  z-index: 1;
+  border-radius: 3.2cqw;
+  overflow: hidden;
+  background: var(--card-window-bg);
+  border: 1.2px solid rgba(255, 255, 255, 0.42);
+  box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.24);
+}
+.gn-art-window::before {
+  content: "";
+  position: absolute;
+  inset: 2.4cqw;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  border-radius: 1.8cqw;
+  pointer-events: none;
+}
+.gn-art-window::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(180deg, rgba(12, 9, 24, 0.58) 0%, transparent 34%),
+    radial-gradient(120% 82% at 50% 118%, rgba(12, 9, 24, 0.52) 0%, transparent 58%);
+  pointer-events: none;
+}
+.gn-art-mark {
+  position: absolute;
+  left: 50%;
+  bottom: 10.5%;
+  z-index: 1;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2.2cqw;
+  font: 700 5.2cqw / 1 "PingFang SC", -apple-system, sans-serif;
+  letter-spacing: 0.14em;
+  color: rgba(255, 255, 255, 0.92);
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.38);
+  white-space: nowrap;
+}
+.gn-art-mark::before,
+.gn-art-mark::after {
+  content: "";
+  width: 10cqw;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.62));
+}
+.gn-art-mark::after { transform: scaleX(-1); }
+.gn-head {
+  flex: none;
+  display: block;
+  padding-bottom: 1.5cqw;
+  border-bottom: 1px dashed color-mix(in srgb, currentColor 28%, transparent);
+  font: 400 4.1cqw / 1.35 "JinLing", "PingFang SC", "Microsoft YaHei", sans-serif;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gn-head .gn-from,
+.gn-head .gn-tail { color: color-mix(in srgb, currentColor 68%, transparent); }
+.gn-head .gn-wall { color: color-mix(in srgb, #e6b566 68%, currentColor); font-weight: 700; letter-spacing: 0.04em; }
+.gn-head .gn-author { color: currentColor; font-weight: 700; letter-spacing: 0.08em; }
+.gn-letter {
+  position: absolute;
+  left: 6.4%;
+  right: 6.4%;
+  top: 26.4%;
+  bottom: 4.8%;
+  z-index: 3;
+  padding: 2.8cqw 3.6cqw 2.4cqw;
+  border-radius: 3cqw;
+  display: flex;
+  flex-direction: column;
+  gap: 1.4cqw;
+  min-height: 0;
+  background: var(--card-plaque-bg, rgba(252, 249, 255, 0.96));
+  color: var(--card-text-color, #2b2340);
+  border: 1px solid rgba(142, 127, 160, 0.28);
+  box-shadow:
+    0 4px 12px -4px rgba(0, 0, 0, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.5);
+}
+.gn-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  text-indent: 2em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 400 max(12px, 5.1cqw) / 1.7 "JinLing", "PingFang SC", "Microsoft YaHei", sans-serif;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(142, 127, 160, 0.45) transparent;
+}
+.gn-body::-webkit-scrollbar { width: 4px; }
+.gn-body::-webkit-scrollbar-thumb { background: rgba(142, 127, 160, 0.45); border-radius: 99px; }
+.gn-highlights {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9cqw;
+  flex: none;
+}
+.gn-highlight {
+  display: inline-block;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 0.4cqw 0.6cqw;
+  font: 400 3.5cqw / 1.5 "JinLing", "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: #f0d49a;
+  background: linear-gradient(transparent 72%, rgba(240, 208, 140, 0.16) 72%, rgba(240, 208, 140, 0.16) 94%, transparent 94%);
+  border-bottom: 1px dashed rgba(240, 208, 140, 0.62);
+  border-radius: 2px;
+  overflow-wrap: anywhere;
+}
+.gn-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2.4cqw;
+  padding-top: 1.4cqw;
+  border-top: 1px dashed color-mix(in srgb, currentColor 26%, transparent);
+  font: 600 3.25cqw / 1 system-ui, sans-serif;
+  opacity: 0.82;
+}
+.gn-foot::before,
+.gn-foot::after {
+  content: "";
+  width: 11%;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, currentColor);
+  opacity: 0.42;
+}
+.gn-foot::after { transform: scaleX(-1); }
+.gn-serial {
+  min-width: 0;
+  letter-spacing: 0.16em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+}
+.card.is-showcase .gn-body {
+  font-size: max(15px, 4.4cqw);
+  line-height: 1.7;
+}
+.card.is-showcase .gn-highlight { font-size: max(13px, 3.8cqw); }
+.card.is-showcase .gn-head { font-size: max(15px, 4.4cqw); }
+.card.is-showcase .gn-foot { font-size: max(13px, 3.8cqw); }
+.card.is-showcase .card-back-top,
+.card.is-showcase .card-back-sub { font-size: 2.6cqw; }
+
+/* ---------- 晚安信册：纯文字纹章与 28 卡自适应网格 ---------- */
+.binder-grid {
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+}
+.binder-art {
+  position: relative;
+  display: grid;
+  place-items: center;
+  background: var(--slot-win, rgba(142, 127, 160, 0.2));
+}
+.binder-art-mark {
+  font: 700 clamp(22px, 3vw, 34px) / 1.1 "PingFang SC", "Microsoft YaHei", sans-serif;
+  letter-spacing: 0.06em;
+  color: rgba(255, 255, 255, 0.86);
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.3);
+  text-align: center;
+  padding: 0 6px;
+}
+.binder-slot.locked .binder-art-mark { color: rgba(255, 255, 255, 0.26); }
+.binder-meta-name {
+  display: block;
+  text-align: center;
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 480px) {
+  .brand-text-sub { font-size: 10px; max-width: 220px; text-align: center; }
+  .binder-grid { grid-template-columns: repeat(2, 1fr); padding: 14px 12px 20px; gap: 10px; }
+  .gn-body { font-size: max(13px, 4.2cqw); }
+}
+
+/* ---------- 首页卡包陈列台（4 包自选，每次单抽 1 张） ---------- */
+.pack-gallery {
+  position: fixed;
+  inset: 0;
+  z-index: 22;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 76px 0 0;
+  background:
+    radial-gradient(70% 55% at 50% 8%, rgba(139, 92, 246, 0.34), transparent 72%),
+    radial-gradient(42% 32% at 80% 82%, rgba(236, 203, 130, 0.14), transparent 72%),
+    linear-gradient(180deg, #1b1230 0%, #0c0918 100%);
+  color: #f3ecff;
+}
+.pack-gallery[hidden] { display: none; }
+/* 抽卡起飞时弧面淡出（配合升起动画并行，避免「弧面 22 卡突然硬切消失」的不连贯感） */
+.pack-gallery {
+  transition: opacity 0.26s ease;
+}
+.pack-gallery.pack-gallery--fading { opacity: 0; }
+/* 陈列台打开时：拆卡台整层收起不绘制，右上毛玻璃停止逐帧模糊（首页不是半透明蒙层盖在舞台上） */
+body.gallery-open .stage { visibility: hidden; }
+/* 工具簇只在首页陈列台显示；拆包页（无 gallery-open）整条 top-bar 隐藏 */
+.top-bar { display: none; }
+body.gallery-open .top-bar {
+  display: flex;
+  top: calc(var(--site-header-h, 60px) + 8px);
+  /* 回到右上角：网站 header 右侧工具区（搜索/日夜切换/登录）在 header 那一行的最右，
+     本工具簇放在 header 下一行的右侧，垂直方向天然不重叠（header 约 84px，工具区 y≈33，
+     本簇 top ≈ 92px） */
+  left: auto;
+  right: 20px;
+  justify-content: flex-end;
+}
+/* 收下卡片时：右上角「晚安信册」胶囊先浮现，卡片再飞向它被收纳 */
+body.collecting .top-bar {
+  display: flex;
+  top: max(16px, env(safe-area-inset-top));
+  left: auto;
+  right: 20px;
+  justify-content: flex-end;
+  animation: binder-capsule-in 0.32s cubic-bezier(0.22, 0.75, 0.2, 1) both;
+}
+@keyframes binder-capsule-in {
+  from { opacity: 0; translate: 14px 0; }
+  to { opacity: 1; translate: 0 0; }
+}
+body.gallery-open .utility-cluster {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: rgba(20, 14, 36, 0.86);
+}
+/* 全站 header：仅首页陈列台显示，拆包页不显示 */
+.site-header { display: none; }
+body.gallery-open .site-header { display: block; }
+body.gallery-open .gesture-hint { display: none; }
+/* 陈列台状态：顶部品牌标题区与底部整条控制栏（含 HUD/按钮）全部收起，只留右侧工具簇 + 整屏卡包半圆 */
+body.gallery-open .brand-stage-crest { display: none; }
+body.gallery-open .bottom-chrome { display: none; }
+.pack-gallery-head {
+  max-width: 1040px;
+  margin: 0 auto 22px;
+  text-align: center;
+}
+.pack-gallery-kicker {
+  margin: 0 0 8px;
+  font: 600 12px / 1.4 "PingFang SC", "Microsoft YaHei", sans-serif;
+  letter-spacing: 0.22em;
+  color: #c9bcd9;
+}
+.pack-gallery-title {
+  margin: 0 0 8px;
+  font: 700 clamp(24px, 3.2vw, 36px) / 1.25 "PingFang SC", "Microsoft YaHei", -apple-system, sans-serif;
+  color: #f8f2ff;
+}
+.pack-gallery-total {
+  margin: 0;
+  font: 500 13px / 1.5 "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: #b9a9d4;
+}
+/* 陈列台进度提示（main.js 的 renderGalleryProgress() 往 #galleryTotal 写文案）：
+   绝对定位在底部居中 —— 卡包弧线的两端正好沉在画面底部，这里是弧线淡出区，互不遮挡 */
+#galleryTotal {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  z-index: 3;
+  margin: 0;
+  padding: 5px 14px;
+  max-width: calc(100% - 32px);
+  border-radius: 999px;
+  background: rgba(14, 11, 30, 0.72);
+  border: 1px solid rgba(228, 211, 168, 0.16);
+  color: rgba(240, 233, 216, 0.82);
+  font: 500 12px / 1.5 "PingFang SC", "Microsoft YaHei", sans-serif;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+@media (max-width: 520px) {
+  #galleryTotal { bottom: 12px; padding: 4px 10px; font-size: 11px; }
+}
+/* ---------- 首页半圆卡包阵列：铝箔卡包铺满整屏弧线，无预选高亮 ---------- */
+.pack-fan {
+  position: relative;
+  width: 100%;
+  flex: 1 1 auto;
+  min-height: 300px;
+  height: auto;
+  margin: 0 auto;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  outline: none;
+  overflow: hidden;
+  /* 底部渐隐：卡包从屏幕底部暗处升起，避免被容器底边硬切 */
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 56px), rgba(0, 0, 0, 0.55) calc(100% - 24px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 56px), rgba(0, 0, 0, 0.55) calc(100% - 24px), transparent 100%);
+}
+.pack-gallery-head { flex: none; }
+.fan-track {
+  position: absolute;
+  inset: 0;
+}
+/* 首页卡包：半圆阵列里放的是预渲染静态图（.pack-img），不再复用拆包舞台 DOM */
+.fan-item.pack-host {
+  position: absolute;
+  left: 0;
+  top: 0;
+  --fan-w: clamp(84px, 8.2vw, 118px);
+  width: var(--fan-w);
+  height: calc(var(--fan-w) * 1.449);
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  overflow: visible;
+  transition: filter 0.2s ease;
+  will-change: transform;
+  /* 首屏摆转盘入场改由 JS 驱动（playFanIntro）：卡包从弧线最左端沿弧线向右依次扫入，
+     天然呈现「从左往右 + 圆弧弧度」；opacity/transform 每帧由 layoutFan 按 fanIntroT 写入 */
+  opacity: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fan-item.pack-host { opacity: 1; }
+}
+.fan-item.pack-host:hover { filter: brightness(1.1); }
+.fan-item.pack-host.is-exhausted { filter: grayscale(0.7) brightness(0.6); cursor: not-allowed; }
+.fan-item.pack-host.is-exhausted:hover { filter: grayscale(0.7) brightness(0.6); }
+.fan-item.pack-host:focus-visible { outline: 2px solid #ffd98a; outline-offset: 4px; border-radius: 8px; }
+/* 首页卡包 = 一张预渲染静态图（pack-foil.webp，由 .pack-static 一次性 3x 透明截图产出），
+   不再克隆拆包舞台 DOM 实时渲染 22 份，首屏开销只剩 22 个 <img> */
+.pack-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+/* 点击起飞：临时飞行图，固定定位、只做 transform 动画（GPU），落位后即移除 */
+.pack-fly {
+  position: fixed;
+  z-index: 90;
+  pointer-events: none;
+  will-change: transform, opacity;
+  transform-origin: 50% 50%;
+}
+.pack-fly img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  -webkit-user-drag: none;
+}
+/* 屏幕左右两边的翻页箭头已移除（左右滑动 + 滚轮 + 拖动仍可切换） */
+.pack-fan-caption {
+  margin: 14px 24px 0;
+  text-align: center;
+  font: 600 13px / 1.5 "PingFang SC", "Microsoft YaHei", sans-serif;
+  letter-spacing: 0.04em;
+  color: #e3d6b8;
+}
+.pack-gallery-tip {
+  max-width: 760px;
+  margin: 10px auto 0;
+  text-align: center;
+  font: 500 12px / 1.8 "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: rgba(236, 228, 250, 0.62);
+}
+@media (max-width: 520px) {
+  .pack-fan { min-height: 250px; }
+  /* 手机端：34 张密排成一把摊满屏幕的大扇子；卡宽 90px，弧上间距约 40px ⇒ 每张露出约 50px，
+     牌面图案看得清（参考图就是这个观感） */
+  .fan-item.pack-host { --fan-w: clamp(78px, 23vw, 96px); }
+}
+
+
+
+/* ---------- 图鉴与卡面统一「欧皇卡面」：不再按稀有度区分外观 ---------- */
+/* 图鉴槽：黑欧泊金边 + 彩虹流光，所有已收录卡同款 */
+.binder-slot.is-god.unlocked {
+  background: linear-gradient(158deg, #241b33, #14101f 62%, #2c1d30);
+  color: #f6e6c2;
+  border-color: rgba(255, 214, 122, 0.72);
+  box-shadow:
+    0 12px 24px -12px rgba(0, 0, 0, 0.7),
+    inset 0 0 0 1.5px rgba(255, 214, 122, 0.5);
+}
+.binder-slot.is-god.unlocked .binder-art {
+  background:
+    radial-gradient(circle at 50% 34%, rgba(255, 236, 178, 0.34), transparent 62%),
+    conic-gradient(from 210deg, rgba(255, 110, 218, 0.34), rgba(255, 216, 102, 0.32), rgba(92, 230, 255, 0.32), rgba(255, 110, 218, 0.34));
+  border-color: rgba(255, 214, 122, 0.66);
+  box-shadow: inset 0 0 0 1.5px rgba(255, 214, 122, 0.55);
+}
+.binder-slot.is-god .binder-foil-pill {
+  background: rgba(255, 214, 122, 0.22);
+  border-color: rgba(255, 214, 122, 0.6);
+  color: #ffe9b8;
+}
+/* 拆出的卡统一黑金幻彩金边（rarity-secret 已含，这里补一条兜底） */
+.card.rarity-secret .card-face { box-shadow: inset 0 0 0 1.5px rgba(255, 214, 122, 0.72); }
+
+/* 「全闪测试 / 欧皇待命」开关已废除：连按钮带标签整块不显示（JS 也会把它的隔壁分隔线摘掉） */
+#luckBtn,
+.luck-switch { display: none !important; }
+
+/* 图鉴 150 张时：弹窗高度有限，grid 的 auto 行轨道会退到 min-content（约 20px），
+   后面的格子压住前面的、每格只剩顶部胶囊可见；明确按内容高度排行，每格保持 5:7 完整显示 */
+.binder-grid { grid-auto-rows: max-content; }
+
+/* 图鉴计数：卡池接口返回前保持隐藏，由 updateHud() 放开 visibility，
+   兼容旧主题模板静态写死的「0 / 28」，避免刷新先闪一下 28 再跳成真实数 */
+#binderCount { visibility: hidden; }
+
+/* 图鉴计数增长时的跳动强调：inline 元素不支持 transform，需改 inline-block */
+.binder-top .binder-top-val { display: inline-block; transform-origin: center; }
+@keyframes binderCountBump {
+  0% { transform: scale(1); }
+  30% { transform: scale(1.24); }
+  100% { transform: scale(1); }
+}
+.binder-top .binder-top-val.is-bumping { animation: binderCountBump 420ms cubic-bezier(0.22, 1, 0.36, 1); }
+@media (prefers-reduced-motion: reduce) {
+  .binder-top .binder-top-val.is-bumping { animation: none; }
+}
+
+/* ---------- 图鉴第 1 格：想抽自己的？ 按钮格（非卡片） ---------- */
+.binder-self-slot {
+  cursor: pointer;
+  text-align: center;
+  color: #f3ecff;
+  background:
+    radial-gradient(circle at 50% 38%, rgba(180, 148, 255, 0.24), transparent 70%),
+    linear-gradient(160deg, #32264f 0%, #211837 58%, #191229 100%);
+  border: 1px dashed rgba(212, 175, 90, 0.55);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 12px 24px -14px rgba(0, 0, 0, 0.6);
+  transition: translate 0.2s var(--ease-out), border-color 0.2s, box-shadow 0.2s;
+}
+.binder-self-slot:hover {
+  translate: 0 -4px;
+  border-color: rgba(212, 175, 90, 0.95);
+  box-shadow: 0 16px 30px -12px rgba(0, 0, 0, 0.72), 0 0 0 3px rgba(212, 175, 90, 0.12);
+}
+.binder-self-slot:focus-visible { outline: 2px solid #d4af5a; outline-offset: 2px; }
+.binder-self-pill {
+  align-self: flex-start;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #2b1d0c;
+  background: linear-gradient(180deg, #f5dc9a, #d4af5a);
+}
+.binder-self-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-bottom: 7px;
+  padding: 0 4px;
+}
+.binder-self-icon { width: 30px; height: 30px; color: #e5c677; }
+.binder-self-text {
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1.35;
+  letter-spacing: 0.02em;
+}
+.binder-self-foot {
+  padding: 5px 4px;
+  border-radius: 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: rgba(243, 236, 255, 0.72);
+  background: rgba(20, 14, 34, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+/* ---------- 邮箱查询弹窗（JS 动态创建挂到 body，兼容主题模板页） ---------- */
+.self-mail-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(10, 8, 18, 0.64);
+  backdrop-filter: blur(4px);
+}
+.self-mail-backdrop[hidden] { display: none !important; }
+.self-mail-dialog {
+  position: relative;
+  width: min(400px, 100%);
+  padding: 22px 22px 20px;
+  border-radius: 16px;
+  color: #f2ecff;
+  background: linear-gradient(165deg, #2a2042 0%, #1c1530 100%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 24px 60px -18px rgba(0, 0, 0, 0.75);
+  font-family: var(--font-sans, system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif);
+  text-align: left;
+}
+.self-mail-close {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(242, 236, 255, 0.8);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+.self-mail-kicker { margin: 0 0 6px; font-size: 12px; font-weight: 700; color: #e5c677; }
+.self-mail-title { margin: 0 0 8px; font-size: 17px; font-weight: 800; }
+.self-mail-desc { margin: 0 0 16px; font-size: 12.5px; line-height: 1.65; color: rgba(242, 236, 255, 0.74); }
+.self-mail-label { display: block; margin-bottom: 6px; font-size: 12px; font-weight: 600; color: rgba(242, 236, 255, 0.86); }
+.self-mail-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(12, 9, 22, 0.65);
+  color: #fff;
+  font-size: 14px;
+  outline: none;
+}
+.self-mail-input:focus { border-color: #d4af5a; }
+.self-mail-msg { min-height: 18px; margin: 8px 0 4px; font-size: 12.5px; line-height: 1.4; }
+.self-mail-msg.is-error { color: #ff9fae; font-weight: 600; }
+.self-mail-msg.is-loading { color: #e5c677; }
+.self-mail-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 12px; }
+.self-mail-btn {
+  padding: 8px 16px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+}
+.self-mail-btn.secondary { background: transparent; color: rgba(242, 236, 255, 0.85); }
+.self-mail-btn.primary { background: #d4af5a; color: #241a08; border-color: transparent; }
+.self-mail-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+/* 顶部工具簇「抽自己的」胶囊按钮（位于声音按钮 #muteBtn 前面） */
+.util-btn.util-self-btn { padding: 0 12px 0 10px; gap: 5px; font-size: 12px; font-weight: 700; }
+.util-self-btn svg { color: #e5c677; flex-shrink: 0; }
+html[data-studio-light="day"] .util-self-btn svg { color: #9b6f1a; }

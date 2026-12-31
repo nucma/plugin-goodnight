@@ -42,10 +42,10 @@ class GoodnightMailServiceTest {
         // 但后台配了 Halo 系统邮件时应由插件原样发出，不应再判失败。
         var smtp = mock(SmtpMailService.class);
         when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
-            .thenReturn(Mono.just(false));
+            .thenReturn(Mono.just(MailOutcome.NOT_CONFIGURED));
         var haloMail = mock(HaloMailService.class);
         when(haloMail.send(anyString(), anyString(), anyString()))
-            .thenReturn(Mono.just(true));
+            .thenReturn(Mono.just(MailOutcome.SENT));
         var service = serviceWith(smtp, haloMail);
 
         var signup = new Signup();
@@ -79,7 +79,7 @@ class GoodnightMailServiceTest {
     void 测试邮件链路不再因模板抛异常() {
         var smtp = mock(SmtpMailService.class);
         when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
-            .thenReturn(Mono.just(true));
+            .thenReturn(Mono.just(MailOutcome.SENT));
         var service = serviceWith(smtp);
 
         assertTrue(Boolean.TRUE.equals(service.sendTest("x@qq.com", "某大学").block()));
@@ -91,7 +91,7 @@ class GoodnightMailServiceTest {
     void HTML模式原样发送不套信封() {
         var smtp = mock(SmtpMailService.class);
         when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
-            .thenReturn(Mono.just(true));
+            .thenReturn(Mono.just(MailOutcome.SENT));
         var service = serviceWith(smtp);
 
         var signup = new Signup();
@@ -112,7 +112,7 @@ class GoodnightMailServiceTest {
     void 批量发信按报名称呼替换抬头占位符() {
         var smtp = mock(SmtpMailService.class);
         when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
-            .thenReturn(Mono.just(true));
+            .thenReturn(Mono.just(MailOutcome.SENT));
         var service = serviceWith(smtp);
 
         var signup = new Signup();
@@ -135,7 +135,7 @@ class GoodnightMailServiceTest {
     void 批量发信正文保留百分号() {
         var smtp = mock(SmtpMailService.class);
         when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
-            .thenReturn(Mono.just(true));
+            .thenReturn(Mono.just(MailOutcome.SENT));
         var service = serviceWith(smtp);
 
         var signup = new Signup();
@@ -157,7 +157,7 @@ class GoodnightMailServiceTest {
     void 标题净化后为空时回退默认主题且正文标题原样保留() {
         var smtp = mock(SmtpMailService.class);
         when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
-            .thenReturn(Mono.just(true));
+            .thenReturn(Mono.just(MailOutcome.SENT));
         var service = serviceWith(smtp);
 
         var signup = new Signup();
@@ -186,10 +186,10 @@ class GoodnightMailServiceTest {
     @Test
     void 独立SMTP与Halo邮箱均配置但投递失败时不继续换通道重发() {
         var smtp = mock(SmtpMailService.class);
-        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(false));
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(MailOutcome.NOT_CONFIGURED));
         var haloMail = mock(HaloMailService.class);
         when(haloMail.isConfigured()).thenReturn(Mono.just(true));
-        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(false));
+        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(MailOutcome.NOT_CONFIGURED));
         var notificationCenter = mock(NotificationCenter.class);
         var reasonEmitter = mock(NotificationReasonEmitter.class);
         var unsubscribe = mock(UnsubscribeService.class);
@@ -223,8 +223,9 @@ class GoodnightMailServiceTest {
     void 补发投递只走SMTP原样通道且未配置通道时明确报错() {
         var smtp = mock(SmtpMailService.class);
         when(smtp.isAvailable()).thenReturn(Mono.just(true));
-        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(false));
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(MailOutcome.FAILED));
         var haloMail = mock(HaloMailService.class);
+        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(MailOutcome.NOT_CONFIGURED));
         var service = serviceWith(smtp, haloMail);
 
         var signup = new Signup();
@@ -237,11 +238,12 @@ class GoodnightMailServiceTest {
         assertNotNull(failed);
         assertFalse(failed.success());
         assertTrue(failed.error().contains("独立 SMTP"));
+        clearInvocations(haloMail);
 
         // 独立 SMTP 关闭但 Halo 系统邮箱可用时走 Halo 系统邮箱成功
         when(smtp.isAvailable()).thenReturn(Mono.just(false));
         when(haloMail.isConfigured()).thenReturn(Mono.just(true));
-        when(haloMail.send(eq("r@qq.com"), anyString(), anyString())).thenReturn(Mono.just(true));
+        when(haloMail.send(eq("r@qq.com"), anyString(), anyString())).thenReturn(Mono.just(MailOutcome.SENT));
         var ok = service.sendOneForResend(signup, "主题", "<p>你好 {{NAME}}</p>", false).block();
         assertNotNull(ok);
         assertTrue(ok.success());

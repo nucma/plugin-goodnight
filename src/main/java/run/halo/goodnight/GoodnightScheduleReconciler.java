@@ -31,6 +31,9 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
     /** 单例任务资源名，后台固定编辑这一条。 */
     public static final String SCHEDULE_NAME = "goodnight-mail-schedule";
     static final ZoneId ZONE_ID = ZoneId.of("Asia/Shanghai");
+    /** 错过计划时间超过该时长不再自动补跑（插件停用数日后重启用不补发过期 cron）。 */
+    static final Duration MAX_LATE_AUTO = Duration.ofMinutes(10);
+    static final Duration SEND_TIMEOUT = Duration.ofHours(6).plusMinutes(10);
 
     private final ExtensionClient client;
     private final GoodnightSendExecutor executor;
@@ -89,8 +92,9 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
             return Result.doNotRetry();
         }
 
-        var reference = status.getLastRunAt() == null
-            ? task.getMetadata().getCreationTimestamp() : Instant.parse(status.getLastRunAt());
+        var lastRun = parseInstant(status.getLastRunAt());
+        var reference = lastRun == null
+            ? task.getMetadata().getCreationTimestamp() : lastRun;
         if (reference == null) {
             reference = now;
         }
@@ -103,19 +107,39 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
         if (dueAt.toInstant().isAfter(now)) {
             var nextIso = dueAt.toInstant().toString();
             if (!Objects.equals(status.getNextRunAt(), nextIso)) {
-                status.setNextRunAt(nextIso);
-                status.setMessage("等待下次执行");
-                client.update(task);
+                updateSchedule(task.getMetadata().getName(), fresh -> {
+                    var st = ensureStatus(fresh);
+                    st.setNextRunAt(nextIso);
+                    st.setMessage("等待下次执行");
+                });
             }
             return requeueAt(now, dueAt.toInstant());
         }
 
-        // 到点：批量发信（阻塞等待结果），再写回状态。
+        // 迟到护栏：过期超过 10 分钟（如插件停用数日后重启用）不补跑，直接推进到下一次
+        if (Duration.between(dueAt.toInstant(), now).compareTo(MAX_LATE_AUTO) > 0) {
+            var skippedNext = expression.next(now.atZone(ZONE_ID));
+            var skippedIso = skippedNext == null ? null : skippedNext.toInstant().toString();
+            var skippedAt = dueAt.toInstant().toString();
+            var skippedNow = now.toString();
+            updateSchedule(task.getMetadata().getName(), fresh -> {
+                var st = ensureStatus(fresh);
+                st.setLastRunAt(skippedAt);
+                st.setNextRunAt(skippedIso);
+                st.setMessage("已错过计划时间超过 10 分钟，跳过本次以防补发过期邮件");
+            });
+            log.warn("晚安计划定时发信错过计划时间超过 10 分钟，已跳过本次");
+            return skippedIso == null ? Result.doNotRetry()
+                : requeueAt(now, Instant.parse(skippedIso));
+        }
+
+        // 到点：批量发信（带超时阻塞等待结果），再写回状态。
         // 全局锁冲突或异常中断均不抛给 Reconciler 框架重试，避免已发出的前半段被整批重发。
         GoodnightSendExecutor.Result result;
         try {
-            result = executor.sendToAll(spec.getMailSubject(), spec.getMailBody()).block();
-        } catch (IllegalStateException lockConflict) {
+            result = executor.sendToAll(spec.getMailSubject(), spec.getMailBody())
+                .block(SEND_TIMEOUT);
+        } catch (SendLockBusyException lockConflict) {
             var nextAfterSkip = expression.next(now.atZone(ZONE_ID));
             var nextIso = nextAfterSkip == null ? null : nextAfterSkip.toInstant().toString();
             status.setLastRunAt(now.toString());
@@ -139,14 +163,18 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
         }
         var next = expression.next(now.atZone(ZONE_ID));
         var nextIso = next == null ? null : next.toInstant().toString();
-        status.setLastRunAt(now.toString());
-        status.setNextRunAt(nextIso);
-        status.setLastSentCount(result == null ? 0 : result.sent());
-        status.setLastFailedCount(result == null ? 0 : result.failed());
-        status.setMessage("上次发送成功 " + (result == null ? 0 : result.sent())
-            + " 封，失败 " + (result == null ? 0 : result.failed()) + " 封");
-        client.update(task);
-        log.info("晚安计划定时发信完成：{}", status.getMessage());
+        int sentCount = result == null ? 0 : result.sent();
+        int failedCount = result == null ? 0 : result.failed();
+        var doneMessage = "上次发送成功 " + sentCount + " 封，失败 " + failedCount + " 封";
+        updateSchedule(task.getMetadata().getName(), fresh -> {
+            var st = ensureStatus(fresh);
+            st.setLastRunAt(now.toString());
+            st.setNextRunAt(nextIso);
+            st.setLastSentCount(sentCount);
+            st.setLastFailedCount(failedCount);
+            st.setMessage(doneMessage);
+        });
+        log.info("晚安计划定时发信完成：{}", doneMessage);
         return nextIso == null ? Result.doNotRetry()
             : requeueAt(now, Instant.parse(nextIso));
     }
@@ -168,7 +196,7 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
         }
 
         // 已执行过（lastRunAt 晚于计划时间）则不再重复发送
-        var lastRun = status.getLastRunAt() == null ? null : Instant.parse(status.getLastRunAt());
+        var lastRun = parseInstant(status.getLastRunAt());
         if (lastRun != null && !lastRun.isBefore(due)) {
             if (!"本次定时发信已完成".equals(status.getMessage())) {
                 status.setNextRunAt(null);
@@ -191,8 +219,9 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
         // 到点：批量发信 → 写回状态 → 自动停用
         GoodnightSendExecutor.Result result;
         try {
-            result = executor.sendToAll(spec.getMailSubject(), spec.getMailBody()).block();
-        } catch (IllegalStateException lockConflict) {
+            result = executor.sendToAll(spec.getMailSubject(), spec.getMailBody())
+                .block(SEND_TIMEOUT);
+        } catch (SendLockBusyException lockConflict) {
             // 尚未发出任何邮件：不更新 lastRunAt、不停用，1 分钟后重试本次定点任务
             status.setNextRunAt(now.plusSeconds(60).toString());
             status.setMessage("已有其他发信任务执行中，1 分钟后重试本次定时（防并发重复）");
@@ -220,6 +249,42 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
         client.update(task);
         log.info("晚安计划定点发信完成：{}", status.getMessage());
         return Result.doNotRetry();
+    }
+
+    private static Instant parseInstant(String iso) {
+        if (iso == null || iso.isBlank()) return null;
+        try {
+            return Instant.parse(iso.trim());
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static GoodnightSchedule.Status ensureStatus(GoodnightSchedule task) {
+        var st = task.getStatus();
+        if (st == null) {
+            st = new GoodnightSchedule.Status();
+            task.setStatus(st);
+        }
+        return st;
+    }
+
+    /** 写回状态前重取最新对象，避免用旧快照覆盖并发修改。 */
+    private void updateSchedule(String name, java.util.function.Consumer<GoodnightSchedule> editor) {
+        if (name == null || name.isBlank()) return;
+        for (int attempt = 0; attempt < 5; attempt++) {
+            try {
+                var opt = client.fetch(GoodnightSchedule.class, name);
+                if (opt.isEmpty()) return;
+                var fresh = opt.get();
+                editor.accept(fresh);
+                client.update(fresh);
+                return;
+            } catch (Throwable error) {
+                log.warn("定时任务[{}]状态写回第 {} 次失败: {}", name, attempt + 1, error.toString());
+            }
+        }
+        log.warn("定时任务[{}]状态写回多次失败，未写回", name);
     }
 
     private static String briefError(Throwable error) {

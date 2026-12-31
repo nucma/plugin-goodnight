@@ -12,6 +12,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -60,11 +61,12 @@ public class GoodnightSendExecutor {
 
     private <T> Mono<T> withSendLock(Mono<T> body) {
         return Mono.defer(() -> {
-            if (!sendLock.tryAcquire()) {
-                return Mono.error(new IllegalStateException("已有发信或补发任务正在执行中，请勿重复触发"));
+            String lockToken = sendLock.acquire();
+            if (lockToken == null) {
+                return Mono.error(new SendLockBusyException("已有发信或补发任务正在执行中，请勿重复触发"));
             }
-            // doOnTerminate 在终止信号发出前释放，避免 block() 先返回而 doFinally 尚未释放导致瞬时锁未清
-            return body.doOnTerminate(sendLock::release).doOnCancel(sendLock::release);
+            // 单个 doFinally + 持有 token：终止/取消并发时也只释放一次，且不会误放别人的锁
+            return body.doFinally(signal -> sendLock.release(lockToken));
         });
     }
 
@@ -75,8 +77,24 @@ public class GoodnightSendExecutor {
 
     /** 给全部报名者发同一封信；rawHtml=true 时按完整 HTML 原样发送。 */
     public Mono<Result> sendToAll(String subject, String body, boolean rawHtml) {
-        return withSendLock(recipients().flatMap(signups -> send(signups, subject, body, rawHtml, false,
+        return withSendLock(ensureConfigReady().then(recipients()).flatMap(signups -> send(signups, subject, body, rawHtml, false,
             "统一发信", nz(subject))));
+    }
+
+    /** 配置/密钥读取失败时暂停发信（fail-closed），避免用默认配置继续群发。 */
+    private Mono<Boolean> ensureConfigReady() {
+        Mono<GoodnightSetting.BasicConfig> cfgMono = setting.get();
+        if (cfgMono == null) {
+            return Mono.just(true);
+        }
+        return cfgMono
+            .map(cfg -> {
+                if (cfg != null && cfg.isConfigUnavailable()) {
+                    throw new IllegalStateException("系统配置暂时不可用，已暂停发信，请稍后重试或联系管理员");
+                }
+                return true;
+            })
+            .defaultIfEmpty(true);
     }
 
     /**
@@ -86,10 +104,11 @@ public class GoodnightSendExecutor {
      * 每封信按自己的署名与正文替换占位符；其余情况与 sendToAll 一致。</p>
      */
     public Mono<Result> sendLetter(GoodnightLetter letter) {
-        // 正文可能已外置为短引用：先在后台线程还原再进入发信流程，防止把 gnbody: 字面量发出
-        return Mono.fromCallable(() -> hydrateSafe(letter))
-            .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
-            .flatMap(this::doSendLetter);
+        // 配置/密钥读取失败时暂停发信（fail-closed）
+        return ensureConfigReady()
+            .then(Mono.fromCallable(() -> hydrateSafe(letter))
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                .flatMap(this::doSendLetter));
     }
 
     private Mono<Result> doSendLetter(GoodnightLetter letter) {
@@ -256,7 +275,7 @@ public class GoodnightSendExecutor {
                 return Mono.just(cached.letters());
             }
         }
-        return reactiveClient.listAll(GoodnightLetter.class, null, null)
+        return reactiveClient.listAll(GoodnightLetter.class, null, Sort.unsorted())
             .filter(letter -> letter.getSpec() != null && letter.getSpec().isEnabled())
             .sort(Comparator
                 .comparing((GoodnightLetter letter) -> nz(letter.getSpec().getSendAt()))
@@ -274,7 +293,7 @@ public class GoodnightSendExecutor {
     /** 拉取有效报名并排除全部退订邮箱。 */
     private Mono<List<Signup>> recipients() {
         return Mono.zip(
-                reactiveClient.listAll(Signup.class, null, null)
+                reactiveClient.listAll(Signup.class, null, Sort.unsorted())
                     .filter(s -> s.getSpec() != null && s.getSpec().getEmail() != null)
                     .collectList(),
                 unsubscribeService.unsubscribedEmails())
@@ -371,6 +390,9 @@ public class GoodnightSendExecutor {
         if (snapshot == null || snapshot.getMetadata() == null) return;
         var name = snapshot.getMetadata().getName();
         var sentAt = Instant.now().toString();
+        // 发送记录 name 在重试前固定：上一次 create 实际已成功但响应报错时，
+        // 重试不会换新 UUID 再落一条重复记录。
+        var recordName = java.util.UUID.randomUUID().toString();
         for (int attempt = 0; attempt < 3; attempt++) {
             try {
                 var freshOpt = client.fetch(Signup.class, name);
@@ -390,7 +412,7 @@ public class GoodnightSendExecutor {
 
                 var record = new SendRecord();
                 var md = new run.halo.app.extension.Metadata();
-                md.setName(java.util.UUID.randomUUID().toString());
+                md.setName(recordName);
                 md.setCreationTimestamp(Instant.now());
                 record.setMetadata(md);
                 var rs = new SendRecord.Spec();
@@ -403,7 +425,9 @@ public class GoodnightSendExecutor {
                 rs.setSentAt(sentAt);
                 rs.setSuccess(ok);
                 record.setSpec(rs);
-                client.create(record);
+                if (client.fetch(SendRecord.class, recordName).isEmpty()) {
+                    client.create(record);
+                }
                 return;
             } catch (RuntimeException e) {
                 if (attempt == 2) {

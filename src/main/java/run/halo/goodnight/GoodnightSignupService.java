@@ -2,6 +2,7 @@ package run.halo.goodnight;
 
 import java.util.List;
 import lombok.RequiredArgsConstructor;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Mono;
 import run.halo.app.extension.ReactiveExtensionClient;
@@ -15,6 +16,6 @@ public class GoodnightSignupService {
 
     /** 全量报名（导出用，按创建时间排序交给调用方）。 */
     public Mono<List<Signup>> listAllForExport() {
-        return client.listAll(Signup.class, null, null).collectList();
+        return client.listAll(Signup.class, null, Sort.unsorted()).collectList();
     }
 }

@@ -47,30 +47,43 @@ public class IpLocationService {
             });
     }
 
+    /** 单个响应体最多读取的字节数，防止异常大响应占满内存。 */
+    private static final int MAX_RESPONSE_BYTES = 16 * 1024;
+
     private Location fetch(String ip) throws Exception {
-        var url = "http://ip-api.com/json/" + URLEncoder.encode(ip, StandardCharsets.UTF_8)
-            + "?lang=zh-CN&fields=status,regionName,city";
+        // 改用 HTTPS（ipwho.is 免费且无需 key），不再明文 HTTP 把用户 IP 泄露给第三方链路
+        var url = "https://ipwho.is/" + URLEncoder.encode(ip, StandardCharsets.UTF_8)
+            + "?lang=zh-CN&fields=success,region,city";
         var request = HttpRequest.newBuilder(URI.create(url))
             .timeout(Duration.ofSeconds(3))
+            .header("accept", "application/json")
             .GET()
             .build();
-        HttpResponse<String> response;
+        HttpResponse<java.io.InputStream> response;
         try {
-            response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
         } catch (InterruptedException e) {
             // 超时取消订阅时会打断阻塞中的 http.send；这里就地吞掉并清掉中断标记，
             // 避免异常落到已取消的订阅上触发 Reactor onErrorDropped，也避免污染线程池后续任务。
             Thread.interrupted();
             return EMPTY;
         }
-        if (response.statusCode() != 200) {
+        byte[] body;
+        try (var in = response.body()) {
+            if (response.statusCode() != 200) {
+                return EMPTY;
+            }
+            body = in.readNBytes(MAX_RESPONSE_BYTES + 1);
+        }
+        if (body.length > MAX_RESPONSE_BYTES) {
+            log.warn("IP 归属地响应超过大小上限，已忽略");
             return EMPTY;
         }
-        Map<?, ?> json = mapper.readValue(response.body(), Map.class);
-        if (!"success".equals(String.valueOf(json.get("status")))) {
+        Map<?, ?> json = mapper.readValue(new String(body, StandardCharsets.UTF_8), Map.class);
+        if (!Boolean.TRUE.equals(json.get("success"))) {
             return EMPTY;
         }
-        var province = nz(json.get("regionName"));
+        var province = nz(json.get("region"));
         var city = nz(json.get("city"));
         return new Location(province, city);
     }
@@ -80,10 +93,35 @@ public class IpLocationService {
             return false;
         }
         var value = ip.trim();
-        // 私网/回环/未取得真实 IP 时不查，避免无意义请求。
-        return !(value.startsWith("127.") || value.startsWith("10.")
-            || value.startsWith("192.168.") || value.startsWith("0.")
-            || value.equalsIgnoreCase("unknown"));
+        if (value.equalsIgnoreCase("unknown")) {
+            return false;
+        }
+        try {
+            var addr = java.net.InetAddress.getByName(value);
+            if (addr.isAnyLocalAddress() || addr.isLoopbackAddress() || addr.isLinkLocalAddress()
+                || addr.isSiteLocalAddress() || addr.isMulticastAddress()) {
+                return false;
+            }
+            byte[] b = addr.getAddress();
+            if (b.length == 4) {
+                int first = b[0] & 0xff;
+                int second = b[1] & 0xff;
+                if (first == 0 || first == 10 || first == 127 || first >= 224
+                    || (first == 100 && second >= 64 && second <= 127)
+                    || (first == 169 && second == 254)
+                    || (first == 172 && second >= 16 && second <= 31)
+                    || (first == 192 && second == 168)) {
+                    return false;
+                }
+            } else if (b.length == 16) {
+                if ((b[0] & 0xfe) == 0xfc) {
+                    return false; // IPv6 ULA
+                }
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static String nz(Object value) {

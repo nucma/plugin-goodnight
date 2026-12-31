@@ -46,7 +46,7 @@ class RateLimitResponseTest {
             mock(run.halo.app.extension.ReactiveExtensionClient.class), mock(GoodnightSetting.class),
             mock(VerificationCodeService.class), registry,
             mock(UnsubscribeService.class), mock(IpLocationService.class),
-            mock(SignupReceiptMailService.class));
+            mock(SignupReceiptMailService.class), mock(GoodnightSecretStore.class));
 
         // 用反射拿 withRateLimit，注入一个必定放行的 source，限流由 limiter 拒绝
         Method m = GoodnightPublicEndpoint.class.getDeclaredMethod(
