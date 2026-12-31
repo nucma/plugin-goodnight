@@ -25,7 +25,7 @@ import run.halo.app.extension.controller.Reconciler;
  *   <li>错过 sendAt 超过 10 分钟且非锁冲突重试中的任务绝不自动补跑（升级插件不触发历史第 5 波重复发送）。</li>
  *   <li>任何 OutOfMemoryError / RuntimeException 都在本控制器内捕获，绝不抛回 Halo DefaultController
  *       触发秒级 re-enqueue 死循环；发送中断只停用并引导走「失败补发」。</li>
- *   <li>sending=true 卡死超过 90 分钟自动按中断恢复，避免状态永久锁死。</li>
+ *   <li>sending=true 卡死超过 8 小时自动按中断恢复，避免状态永久锁死。</li>
  * </ul>
  */
 @Slf4j
@@ -34,7 +34,12 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
 
     static final ZoneId ZONE_ID = ZoneId.of("Asia/Shanghai");
     static final Duration MAX_LATE_AUTO = Duration.ofMinutes(10);
-    static final Duration SENDING_STALE = Duration.ofMinutes(90);
+    /** 锁冲突重试最长持续时间：超过则停止自动重试，避免无限推迟。 */
+    static final Duration MAX_LOCK_RETRY_WINDOW = Duration.ofMinutes(30);
+    /** 单次发送阻塞上限（略大于邮件服务 6 小时整批超时）。 */
+    static final Duration SEND_TIMEOUT = Duration.ofHours(6).plusMinutes(10);
+    /** sending 状态卡死阈值：大名单发送可能超过 90 分钟，阈值放宽到 8 小时避免误判。 */
+    static final Duration SENDING_STALE = Duration.ofHours(8);
     static final String LOCK_RETRY_FLAG = "锁冲突推迟重试";
     private static final DateTimeFormatter FORMATTER = DateTimeFormatter.ISO_LOCAL_DATE_TIME;
 
@@ -65,14 +70,20 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
     private Result reconcileOneGuarded(GoodnightLetter letter) {
         try {
             return reconcileOne(letter);
-        } catch (Throwable error) {
+        } catch (OutOfMemoryError error) {
             String name = letter.getMetadata() == null ? "" : letter.getMetadata().getName();
-            log.error("定时晚安信[{}]执行异常，已拦截并停用自动任务: {}", name, error.toString(), error);
+            log.error("定时晚安信[{}]执行 OOM，已拦截并停用自动任务", name, error);
             if (name != null && !name.isBlank()) {
-                markAbortedSafely(name, "任务协调异常已停止自动重试（请用失败补发核对后补发）：" + briefError(error));
+                markAbortedSafely(name, "任务协调内存异常已停止自动重试（请用失败补发核对后补发）：" + briefError(error));
             }
             executor.invalidatePreviewCache();
             return Result.doNotRetry();
+        } catch (Throwable error) {
+            // 非致命异常不永久停用任务：稍后重试（超过迟到护栏后会自动暂停）
+            String name = letter.getMetadata() == null ? "" : letter.getMetadata().getName();
+            log.error("定时晚安信[{}]协调异常，稍后重试: {}", name, error.toString(), error);
+            executor.invalidatePreviewCache();
+            return new Result(true, Duration.ofMinutes(1));
         }
     }
 
@@ -88,7 +99,7 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
         var status = ensureStatus(letter);
         var now = Instant.now();
 
-        // 正在发送中：短轮询等待完成；超过 90 分钟视为进程中断卡死，安全恢复并停用防重发
+        // 正在发送中：短轮询等待完成；超过 8 小时视为进程中断卡死，安全恢复并停用防重发
         if (status.isSending()) {
             Instant since = parseInstant(status.getSendingSince());
             if (since == null) {
@@ -103,9 +114,9 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
                 status.setNextRunAt(null);
                 status.setSent(true);
                 spec.setEnabled(false);
-                status.setMessage("上次发送中断超过 90 分钟未完成，已停用以防重复投递；请核对后用失败补发");
+                status.setMessage("上次发送中断超过 8 小时未完成，已停用以防重复投递；请核对后用失败补发");
                 safeUpdate(letter);
-                log.warn("定时晚安信[{}] sending 状态超过 90 分钟未释放，已按中断停用", spec.getTitle());
+                log.warn("定时晚安信[{}] sending 状态超过 8 小时未释放，已按中断停用", spec.getTitle());
                 return Result.doNotRetry();
             }
             return new Result(true, Duration.ofMinutes(1));
@@ -166,12 +177,16 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
         // 防重护栏 2：错过计划时间超 10 分钟且非锁冲突正在重试中，绝不自动补跑（升级不触发第 5 波）
         boolean lockRetrying = status.getMessage() != null
             && status.getMessage().contains(LOCK_RETRY_FLAG);
-        if (Duration.between(due, now).compareTo(MAX_LATE_AUTO) > 0 && !lockRetrying) {
+        Duration lateBy = Duration.between(due, now);
+        boolean lockRetryExpired = lockRetrying && lateBy.compareTo(MAX_LOCK_RETRY_WINDOW) > 0;
+        if (lateBy.compareTo(MAX_LATE_AUTO) > 0 && (!lockRetrying || lockRetryExpired)) {
             status.setSending(false);
             status.setSendingSince(null);
             status.setNextRunAt(null);
-            status.setMessage("已超过计划发送时间 10 分钟未执行，为防止重复投递已暂停自动发送（正文已瘦身保护）；"
-                + "请核对实际收件情况后使用「失败补发」，或手动点击立即发送");
+            status.setMessage(lockRetryExpired
+                ? "因发信锁持续占用超过 30 分钟未执行，已暂停自动发送；请核对后使用「失败补发」或手动立即发送"
+                : "已超过计划发送时间 10 分钟未执行，为防止重复投递已暂停自动发送（正文已瘦身保护）；"
+                    + "请核对实际收件情况后使用「失败补发」，或手动点击立即发送");
             spec.setEnabled(false);
             safeUpdate(letter);
             log.warn("定时晚安信[{}]错过 sendAt 超过 10 分钟，已暂停自动补跑以防重复发送", spec.getTitle());
@@ -187,7 +202,9 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
 
         try {
             var fresh = client.fetch(GoodnightLetter.class, name).orElse(letter);
-            var result = executor.sendLetter(fresh).block();
+            // 不在 subscribeOn 线程上订阅：Reactor 把 OOM 当致命错误同步抛出，
+            // 若发生在调度线程会丢失给订阅方，导致 block() 一直等到超时。
+            var result = executor.sendLetter(fresh).block(SEND_TIMEOUT);
             var sent = result == null ? 0 : result.sent();
             var failed = result == null ? 0 : result.failed();
             updateFresh(name, target -> {
@@ -204,7 +221,7 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
             });
             executor.invalidatePreviewCache();
             log.info("定时晚安信[{}]发送完成：成功 {}，失败 {}", spec.getTitle(), sent, failed);
-        } catch (IllegalStateException lockConflict) {
+        } catch (SendLockBusyException lockConflict) {
             // 全局发信锁被占用：本次尚未发出任何邮件，释放 sending 并 1 分钟后重试（带锁重试标识）
             updateFresh(name, target -> {
                 var st = ensureStatus(target);
@@ -249,12 +266,37 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
                 if (spec == null || !spec.isEnabled() || st.isSent() || st.isSending()) {
                     return false;
                 }
+                // 抢占前复检 sendAt：配置可能已被并发修改/延后/取消
+                var due = parseDue(spec.getSendAt());
+                var now = Instant.now();
+                if (due == null || now.isBefore(due)) {
+                    return false;
+                }
+                boolean lockRetry = st.getMessage() != null && st.getMessage().contains(LOCK_RETRY_FLAG);
+                var maxLate = lockRetry ? MAX_LOCK_RETRY_WINDOW : MAX_LATE_AUTO;
+                if (Duration.between(due, now).compareTo(maxLate) > 0) {
+                    return false;
+                }
+                var claimTs = now.toString();
                 st.setSending(true);
-                st.setSendingSince(Instant.now().toString());
+                st.setSendingSince(claimTs);
                 st.setMessage("定时到点，正在发送（防重复保护中）");
                 bodyStore.offload(fresh);
-                client.update(fresh);
-                return true;
+                try {
+                    client.update(fresh);
+                    return true;
+                } catch (Throwable updateError) {
+                    // 写入可能已成功但响应报错：复核最新状态，确认本次抢占已落库就继续发送，
+                    // 避免卡在 sending 状态 8 小时。
+                    var verify = client.fetch(GoodnightLetter.class, name).orElse(null);
+                    if (verify != null && verify.getStatus() != null
+                        && verify.getStatus().isSending()
+                        && claimTs.equals(verify.getStatus().getSendingSince())) {
+                        log.warn("定时晚安信[{}]抢占写入响应异常但已确认落库，继续发送", name);
+                        return true;
+                    }
+                    throw updateError;
+                }
             } catch (Throwable conflict) {
                 log.warn("定时晚安信[{}]抢占 sending 第 {} 次失败: {}", name, attempt + 1, conflict.toString());
             }
@@ -295,6 +337,15 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
             letter.setStatus(st);
         }
         return st;
+    }
+
+    private static Instant parseDue(String sendAt) {
+        if (sendAt == null || sendAt.isBlank()) return null;
+        try {
+            return LocalDateTime.parse(sendAt.trim(), FORMATTER).atZone(ZONE_ID).toInstant();
+        } catch (DateTimeParseException e) {
+            return null;
+        }
     }
 
     private static Instant parseInstant(String iso) {

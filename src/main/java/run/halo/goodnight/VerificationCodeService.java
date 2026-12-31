@@ -93,7 +93,26 @@ public class VerificationCodeService {
      * @return 本次新建的条目实例；发送失败回滚时按实例移除，不按码值删除，
      *         避免误删此前已发出的同值旧码
      */
+    /** 内存表上限：超过后清理已过期条目，防止匿名发码把 Map 撑到 OOM。 */
+    private static final int MAX_TRACKED_EMAILS = 2000;
+
+    private void pruneIfNeeded() {
+        if (codes.size() <= MAX_TRACKED_EMAILS && lastSent.size() <= MAX_TRACKED_EMAILS) {
+            return;
+        }
+        var now = Instant.now();
+        codes.entrySet().removeIf(entry -> entry.getValue() == null
+            || entry.getValue().stream().noneMatch(e -> !e.expiresAt().isBefore(now)));
+        lastSent.entrySet().removeIf(entry -> entry.getValue() == null
+            || entry.getValue().plus(SEND_INTERVAL.multipliedBy(2)).isBefore(now));
+        // 仍然超限（短时间内大量不同邮箱）：清空最旧的一批冷却记录，避免无限增长
+        if (lastSent.size() > MAX_TRACKED_EMAILS) {
+            lastSent.clear();
+        }
+    }
+
     CodeEntry putCode(String email, String code, Instant expiresAt) {
+        pruneIfNeeded();
         var normalized = normalize(email);
         var entry = new CodeEntry(code, expiresAt);
         codes.compute(normalized, (key, list) -> {
@@ -189,19 +208,31 @@ public class VerificationCodeService {
         // 验证码同时放进标题：收件箱列表、锁屏推送里不用点开邮件就能看到。
         // 与通知中心模板 "晚安计划 · 邮箱验证码 [(${code})]" 保持同一口径。
         return smtpMailService.sendOne(normalized, CODE_SUBJECT + code, html, school)
-            .flatMap(sentBySmtp -> {
-                if (Boolean.TRUE.equals(sentBySmtp)) {
+            .flatMap(smtpOutcome -> {
+                if (smtpOutcome.delivered()) {
                     return Mono.just(SendOutcome.SENT);
                 }
-                // 后台没单独配 SMTP 时，复用 Halo 系统邮箱由插件原样发 HTML；
-                // 两边都不可用才回退通知中心（模板会改写正文，带模板尾巴）。
+                // 结果未知（超时/发送中断）：服务器可能已收信，保留本次验证码且绝不换通道重发
+                if (!smtpOutcome.fallbackAllowed()) {
+                    log.warn("验证码独立 SMTP 发信结果未知（{}），保留本次验证码且不回退其它通道", normalized);
+                    return Mono.just(SendOutcome.SENT);
+                }
+                // 后台没单独配 SMTP 或确认未投递时，复用 Halo 系统邮箱由插件原样发 HTML；
+                // 两边都不可配置/确认未投递才回退通知中心（模板会改写正文，带模板尾巴）。
                 return haloMailService.send(normalized, CODE_SUBJECT + code, html)
-                    .flatMap(sentByHaloMail -> Boolean.TRUE.equals(sentByHaloMail)
-                        ? Mono.just(SendOutcome.SENT)
-                        : emitCode(normalized, code, wall)
+                    .flatMap(haloOutcome -> {
+                        if (haloOutcome.delivered()) {
+                            return Mono.just(SendOutcome.SENT);
+                        }
+                        if (!haloOutcome.fallbackAllowed()) {
+                            log.warn("验证码 Halo 邮箱发信结果未知（{}），保留本次验证码且不回落通知中心", normalized);
+                            return Mono.just(SendOutcome.SENT);
+                        }
+                        return emitCode(normalized, code, wall)
                             .subscribeOn(Schedulers.boundedElastic())
                             .timeout(Duration.ofSeconds(10))
-                            .thenReturn(SendOutcome.SENT));
+                            .thenReturn(SendOutcome.SENT);
+                    });
             })
             .onErrorResume(error -> {
                 log.warn("晚安计划验证码邮件派发失败: {}", error.toString());

@@ -144,7 +144,14 @@ public class GoodnightConsoleEndpoint implements CustomEndpoint {
                 }
                 loginGuard.recordSuccess(ip);
                 var token = UUID.randomUUID().toString().replace("-", "");
-                sessions.put(token, Instant.now().plus(TOKEN_TTL));
+                var now = Instant.now();
+                if (sessions.size() > 500) {
+                    sessions.entrySet().removeIf(e -> e.getValue() == null || !e.getValue().isAfter(now));
+                }
+                if (sessions.size() > 500) {
+                    sessions.clear();
+                }
+                sessions.put(token, now.plus(TOKEN_TTL));
                 return ok(new LoginView(token, TOKEN_TTL.toSeconds()));
             }));
     }

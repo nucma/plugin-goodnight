@@ -28,7 +28,7 @@ class PageTemplateAndWishLimitTest {
     @Test
     void 报名创建不等待IP归属地且回执异步派发() throws IOException {
         var endpoint = read("src/main/java/run/halo/goodnight/GoodnightPublicEndpoint.java");
-        assertTrue(endpoint.contains("client.create(toEntity(body, ip, \"\", \"\"))"),
+        assertTrue(endpoint.contains("client.create(toEntity(b, ip, \"\", \"\"))"),
             "报名应先以空省市落库，不再等待外部 IP 归属地查询");
         assertFalse(endpoint.contains(".map(loc -> client.create("),
             "map 会让 create 永不执行，却仍返回报名成功");
@@ -58,7 +58,7 @@ class PageTemplateAndWishLimitTest {
             mock(ReactiveExtensionClient.class), mock(GoodnightSetting.class),
             mock(VerificationCodeService.class), mock(io.github.resilience4j.ratelimiter.RateLimiterRegistry.class),
             mock(UnsubscribeService.class), mock(IpLocationService.class),
-            mock(SignupReceiptMailService.class));
+            mock(SignupReceiptMailService.class), mock(GoodnightSecretStore.class));
         Method validate = GoodnightPublicEndpoint.class.getDeclaredMethod(
             "validateFields", GoodnightPublicEndpoint.SignupRequest.class);
         validate.setAccessible(true);

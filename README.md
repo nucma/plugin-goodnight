@@ -1,6 +1,6 @@
 # plugin-goodnight · 晚安计划
 
-NUCMA「晚安计划」跨年活动的报名与发信插件（Halo 2.27+）。前台页面在 [`theme-nucma`](https://gitee.com/nucma/theme-nucma) 的 `templates/page_goodnight.html`，插件负责数据、准入、验证码与发信。
+NUCMA「晚安计划」跨年活动的报名与发信插件（Halo 2.27+），并已合并原 `plugin-cardflip` 抽卡翻信能力。前台页面在 [`theme-nucma`](https://github.com/nucma/theme-nucma) 的 `templates/page_goodnight.html` 与 `templates/page_cardflip.html`，插件负责数据、准入、验证码、发信与抽卡翻信页后端。
 
 ## 能力
 
@@ -13,10 +13,11 @@ NUCMA「晚安计划」跨年活动的报名与发信插件（Halo 2.27+）。�
 - **MCP 工具**：安装并启用 Halo MCP Server 插件后，自动提供「晚安计划」分类下 17 个工具（9 个只读查询 + 8 个管理/发送：群发、立即发信、编辑晚安信、删记录、恢复退订等）；未安装时插件照常运行。
 - **导出 / 内容交换**：报名内容导出 CSV；后台把晚安随机打乱重新配对（内容可改，写回原作者）。
 - **发信台**：独立授权码登录的网页（`/console`），不依赖 Halo 后台账号，可看统计、复制内容、改模板、设定时、立即群发。
+- **抽卡翻信（原 `plugin-cardflip`）**：提供 `/cardflip` 页面静态资源、只读卡池 `/cardflip/api/cards`、规则状态 `/cardflip/api/state`、匿名抽卡上报与本人卡查询（`POST /plugins/PluginGoodnight/records`、`/plugins/PluginGoodnight/my-card`）。抽卡记录与累计统计沿用 `cardflip-draw-records`、`cardflip-draw-stats` ConfigMap；抽卡设置存于本插件 ConfigMap 的 `cardflip_basic`、`cardflip_copy` 分组，升级时自动从旧 `plugin-cardflip-configmap` 迁移（只补空键、不覆盖已有配置）。
 
 ## 后台入口
 
-安装启用后，左侧菜单「晚安」（月亮星芒图标）：报名列表 / 内容交换 / 设置（报名与准入、前台文案、发信邮箱）/ 定时发信。插件原生设置页只留引导，所有设置在侧栏页面里改。插件管理页使用专属月夜 logo。
+安装启用后，左侧菜单「晚安」（月亮星芒图标）：报名列表 / 内容交换 / 设置（报名与准入、前台文案、发信邮箱）/ 定时发信；另提供「抽卡」（卡片图标）页面管理抽卡累计计数、每日次数、前台文案与重置存档开关。插件原生设置页只留引导，所有设置在侧栏页面里改。插件管理页使用专属月夜 logo。
 
 ## 构建
 
@@ -30,4 +31,4 @@ export CI=true
 
 ## 版本
 
-`0.MINOR.PATCH`：体系级改动升 MINOR，修复升 PATCH；分支 `cqxql` 开发，`main` 只发版。
+`0.MINOR.PATCH`：体系级改动升 MINOR，修复升 PATCH；分支 `cqxql` 开发，`main` 只发版。当前版本 `0.0.59`。

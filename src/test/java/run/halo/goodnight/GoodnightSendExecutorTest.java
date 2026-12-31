@@ -15,6 +15,7 @@ import reactor.core.publisher.Mono;
 import run.halo.app.extension.ExtensionClient;
 import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
+import org.springframework.data.domain.Sort;
 
 /** 发信状态逐封即时回写、按邮箱去重与全局互斥锁单测。 */
 class GoodnightSendExecutorTest {
@@ -48,7 +49,7 @@ class GoodnightSendExecutorTest {
         var ok = signup("ok-1", "AA@QQ.com");   // 大写，验证大小写归一
         var bad = signup("bad-1", "bb@qq.com");
         var reactive = mock(ReactiveExtensionClient.class);
-        when(reactive.listAll(eq(Signup.class), isNull(), isNull()))
+        when(reactive.listAll(eq(Signup.class), isNull(), eq(Sort.unsorted())))
             .thenReturn(Flux.just(ok, bad, signup("dup-ok", "aa@qq.com"))); // 重复报名 CRD 不多写记录
         var client = mock(ExtensionClient.class);
         when(client.fetch(Signup.class, "ok-1")).thenReturn(Optional.of(ok));
@@ -80,7 +81,7 @@ class GoodnightSendExecutorTest {
     void 整批异常时全部标失败而非已发() {
         var one = signup("x-1", "x@qq.com");
         var reactive = mock(ReactiveExtensionClient.class);
-        when(reactive.listAll(eq(Signup.class), isNull(), isNull()))
+        when(reactive.listAll(eq(Signup.class), isNull(), eq(Sort.unsorted())))
             .thenReturn(Flux.just(one));
         var client = mock(ExtensionClient.class);
         when(client.fetch(Signup.class, "x-1")).thenReturn(Optional.of(one));
@@ -101,7 +102,7 @@ class GoodnightSendExecutorTest {
     void 全局锁被占用时拒绝第二批发送且释放锁后恢复() {
         var one = signup("x-1", "x@qq.com");
         var reactive = mock(ReactiveExtensionClient.class);
-        when(reactive.listAll(eq(Signup.class), isNull(), isNull()))
+        when(reactive.listAll(eq(Signup.class), isNull(), eq(Sort.unsorted())))
             .thenReturn(Flux.just(one));
         var client = mock(ExtensionClient.class);
         when(client.fetch(Signup.class, "x-1")).thenReturn(Optional.of(one));
@@ -114,7 +115,8 @@ class GoodnightSendExecutorTest {
         var executor = new GoodnightSendExecutor(reactive, client, mail, unsubscribe,
             mock(ExchangeDistributionService.class), mock(GoodnightSetting.class), lock, bodyStore());
 
-        assertTrue(lock.tryAcquire(), "模拟已有批次持锁");
+        final var holder = lock.acquire();
+        assertNotNull(holder, "模拟已有批次持锁");
         try {
             var error = assertThrows(IllegalStateException.class,
                 () -> executor.sendToAll("主题", "正文").block());
@@ -122,7 +124,8 @@ class GoodnightSendExecutorTest {
             verifyNoInteractions(mail);
             assertEquals("PENDING", one.getSpec().getStatus());
         } finally {
-            lock.release();
+            assertFalse(lock.release("wrong-token"), "非持有者 token 不能释放发信锁");
+            assertTrue(lock.release(holder), "原持有者释放发信锁");
         }
 
         var result = executor.sendToAll("主题", "正文").block();
@@ -136,9 +139,9 @@ class GoodnightSendExecutorTest {
         var current = multiLetterTask("night-1", "2026-12-27T20:00", "<p>甲</p>");
         var other = letterTask("night-2", "2026-12-28T20:00", "<p>丙</p>");
         var reactive = mock(ReactiveExtensionClient.class);
-        when(reactive.listAll(eq(GoodnightLetter.class), isNull(), isNull()))
+        when(reactive.listAll(eq(GoodnightLetter.class), isNull(), eq(Sort.unsorted())))
             .thenReturn(Flux.just(current, other));
-        when(reactive.listAll(eq(Signup.class), isNull(), isNull()))
+        when(reactive.listAll(eq(Signup.class), isNull(), eq(Sort.unsorted())))
             .thenReturn(Flux.just(signup("s1", "a@qq.com")));
         var unsubscribe = mock(UnsubscribeService.class);
         when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(Set.of()));
@@ -148,13 +151,13 @@ class GoodnightSendExecutorTest {
             new GoodnightSendLock(), bodyStore());
 
         assertNotNull(executor.preview(current).block());
-        verify(reactive, times(1)).listAll(eq(GoodnightLetter.class), isNull(), isNull());
+        verify(reactive, times(1)).listAll(eq(GoodnightLetter.class), isNull(), eq(Sort.unsorted()));
         assertNotNull(executor.preview(current).block());
-        verify(reactive, times(1)).listAll(eq(GoodnightLetter.class), isNull(), isNull());
+        verify(reactive, times(1)).listAll(eq(GoodnightLetter.class), isNull(), eq(Sort.unsorted()));
 
         executor.invalidatePreviewCache();
         assertNotNull(executor.preview(current).block());
-        verify(reactive, times(2)).listAll(eq(GoodnightLetter.class), isNull(), isNull());
+        verify(reactive, times(2)).listAll(eq(GoodnightLetter.class), isNull(), eq(Sort.unsorted()));
     }
 
     @Test
@@ -163,9 +166,9 @@ class GoodnightSendExecutorTest {
         var other = letterTask("night-2", "2026-12-28T20:00", "<p>丙</p>");
         var s1 = signup("s1", "a@qq.com");
         var reactive = mock(ReactiveExtensionClient.class);
-        when(reactive.listAll(eq(GoodnightLetter.class), isNull(), isNull()))
+        when(reactive.listAll(eq(GoodnightLetter.class), isNull(), eq(Sort.unsorted())))
             .thenReturn(Flux.just(current, other));
-        when(reactive.listAll(eq(Signup.class), isNull(), isNull())).thenReturn(Flux.just(s1));
+        when(reactive.listAll(eq(Signup.class), isNull(), eq(Sort.unsorted()))).thenReturn(Flux.just(s1));
         var client = mock(ExtensionClient.class);
         when(client.fetch(Signup.class, "s1")).thenReturn(Optional.of(s1));
         var mail = mock(GoodnightMailService.class);
@@ -177,12 +180,12 @@ class GoodnightSendExecutorTest {
             new ExchangeDistributionService(), shuffleSetting(), new GoodnightSendLock(), bodyStore());
 
         assertNotNull(executor.preview(current).block());
-        verify(reactive, times(1)).listAll(eq(GoodnightLetter.class), isNull(), isNull());
+        verify(reactive, times(1)).listAll(eq(GoodnightLetter.class), isNull(), eq(Sort.unsorted()));
 
         var result = executor.sendLetter(current).block();
         assertNotNull(result);
         assertEquals(1, result.sent());
-        verify(reactive, times(2)).listAll(eq(GoodnightLetter.class), isNull(), isNull());
+        verify(reactive, times(2)).listAll(eq(GoodnightLetter.class), isNull(), eq(Sort.unsorted()));
         verify(mail, times(1)).sendBatch(anyList(), any(), any(), anyBoolean(), anyBoolean(), any());
     }
 

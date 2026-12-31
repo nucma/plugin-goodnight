@@ -44,7 +44,7 @@ class VerificationCodeConcurrencyTest {
 
     private static SmtpMailService alwaysSentSmtp() {
         var smtp = mock(SmtpMailService.class);
-        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(true));
+        when(smtp.sendOne(anyString(), anyString(), anyString(), any())).thenReturn(Mono.just(MailOutcome.SENT));
         return smtp;
     }
 
@@ -180,8 +180,8 @@ class VerificationCodeConcurrencyTest {
         var haloMail = mock(HaloMailService.class);
         when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
             .thenReturn(Mono.error(new RuntimeException("SMTP down")))
-            .thenReturn(Mono.just(true));
-        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(false));
+            .thenReturn(Mono.just(MailOutcome.SENT));
+        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(MailOutcome.NOT_CONFIGURED));
         var service = service(smtp, haloMail);
         var email = "retry-after-fail@qq.com";
 
@@ -204,11 +204,11 @@ class VerificationCodeConcurrencyTest {
     void 投递失败不误删后来者写入的新占位且只回滚本次新码() throws Exception {
         var smtp = mock(SmtpMailService.class);
         var haloMail = mock(HaloMailService.class);
-        var sink = Sinks.<Boolean>one();
+        var sink = Sinks.<MailOutcome>one();
         var entered = new CountDownLatch(1);
         when(smtp.sendOne(anyString(), anyString(), anyString(), any()))
             .thenReturn(sink.asMono().doOnSubscribe(s -> entered.countDown()));
-        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(false));
+        when(haloMail.send(anyString(), anyString(), anyString())).thenReturn(Mono.just(MailOutcome.NOT_CONFIGURED));
         var service = service(smtp, haloMail);
         var email = "late-rollback@qq.com";
         // 此前已发出、仍在有效期内的旧码：失败回滚不得误删

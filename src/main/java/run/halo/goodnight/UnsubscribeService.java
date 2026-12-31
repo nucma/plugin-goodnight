@@ -14,6 +14,7 @@ import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Mono;
 import run.halo.app.extension.Metadata;
@@ -22,7 +23,7 @@ import run.halo.app.extension.ReactiveExtensionClient;
 /**
  * 退订服务：令牌签名/校验、退订落库、退订名单读取。
  *
- * <p>令牌是邮箱的 HMAC-SHA256 签名（密钥来自设置 unsubscribeSecret，缺省用固定兜底值），
+ * <p>令牌是邮箱的 HMAC-SHA256 签名（密钥来自设置 unsubscribeSecret 或自动生成的 Halo Secret），
  * 不依赖登录会话，邮件链接可直接打开确认页。校验时按邮箱重算并常量时间比较，
  * 防止篡改邮箱退订他人。</p>
  */
@@ -31,8 +32,6 @@ import run.halo.app.extension.ReactiveExtensionClient;
 @RequiredArgsConstructor
 public class UnsubscribeService {
 
-    /** 未配置密钥时的兜底值；后台设置可覆盖，改密钥会使旧链接失效（可接受）。 */
-    private static final String DEFAULT_SECRET = "nucma-goodnight-unsubscribe-2026";
     private static final String HMAC_ALGORITHM = "HmacSHA256";
     private static final String AES_ALGORITHM = "AES/GCM/NoPadding";
     private static final int GCM_IV_LENGTH = 12;
@@ -41,6 +40,7 @@ public class UnsubscribeService {
 
     private final ReactiveExtensionClient client;
     private final GoodnightSetting setting;
+    private final GoodnightSecretStore secretStore;
 
     /** 生成退订令牌。 */
     public Mono<String> token(String email) {
@@ -116,7 +116,7 @@ public class UnsubscribeService {
         if (normalized.isEmpty()) {
             return Mono.just(false);
         }
-        return client.listAll(Unsubscribe.class, null, null)
+        return client.listAll(Unsubscribe.class, null, Sort.unsorted())
             .filter(u -> u.getSpec() != null && normalized.equals(normalize(u.getSpec().getEmail())))
             .collectList()
             .flatMap(existing -> {
@@ -141,31 +141,41 @@ public class UnsubscribeService {
             });
     }
 
-    /** 某个邮箱是否已在退订名单（小写归一后精确比较）。 */
+    /**
+     * 某个邮箱是否已在退订名单（小写归一后精确比较）。
+     *
+     * <p>读取退订名单失败时向调用方抛错（fail-closed），绝不当成「未退订」继续发信或允许退订。</p>
+     */
     public Mono<Boolean> isUnsubscribed(String email) {
         var normalized = normalize(email);
         if (normalized.isEmpty()) {
             return Mono.just(false);
         }
-        return client.listAll(Unsubscribe.class, null, null)
+        return client.listAll(Unsubscribe.class, null, Sort.unsorted())
             .any(u -> u.getSpec() != null && normalized.equals(normalize(u.getSpec().getEmail())))
-            .onErrorReturn(false);
+            .onErrorMap(this::unavailable);
     }
 
-    /** 全部退订邮箱（小写）集合，发信前排除。 */
+    /**
+     * 全部退订邮箱（小写）集合，发信前排除。
+     *
+     * <p>无法确认退订名单时抛错并告警，发信/补发链路必须暂停而不是给可能已退订的人继续发信。</p>
+     */
     public Mono<Set<String>> unsubscribedEmails() {
-        return client.listAll(Unsubscribe.class, null, null)
+        return client.listAll(Unsubscribe.class, null, Sort.unsorted())
             .map(u -> u.getSpec() == null ? "" : normalize(u.getSpec().getEmail()))
             .filter(email -> !email.isEmpty())
             .<Set<String>>collect(LinkedHashSet::new, Set::add)
-            .onErrorReturn(new LinkedHashSet<String>());
+            .onErrorMap(this::unavailable);
+    }
+
+    private IllegalStateException unavailable(Throwable error) {
+        log.error("读取退订名单失败，已暂停发信以避免向已退订者投递: {}", error.toString());
+        return new IllegalStateException("无法确认退订名单，已暂停本次发信，请稍后重试（原因：" + error.getMessage() + "）", error);
     }
 
     private Mono<String> secret() {
-        return setting.get().map(cfg -> {
-            var s = cfg.getUnsubscribeSecret();
-            return s == null || s.isBlank() ? DEFAULT_SECRET : s;
-        }).defaultIfEmpty(DEFAULT_SECRET).onErrorReturn(DEFAULT_SECRET);
+        return secretStore.get();
     }
 
     private static String normalize(String email) {

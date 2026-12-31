@@ -20,6 +20,7 @@ import java.util.function.Function;
 import java.util.function.LongSupplier;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Component;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
@@ -101,7 +102,7 @@ public class GoodnightResendService {
                       String letterTitle, boolean rawHtml, String taskName) {}
 
     private record PreparedJob(List<ResendItem> items, String sourceLabel, String startedAt,
-                               RunSignals signals) {}
+                               RunSignals signals, String lockToken) {}
 
     /** 单次运行信号：cancel=管理员手动取消；abortReason=连续失败等原因自动中止。 */
     static final class RunSignals {
@@ -166,9 +167,9 @@ public class GoodnightResendService {
     /** 失败名单口径：与后台 FAILED 状态 + 最新一条失败投递记录对齐，按邮箱去重并排除后续已成功投递者。 */
     private Mono<CandidateSnapshot> findCandidates() {
         return Mono.zip(
-                reactiveClient.listAll(Signup.class, null, null)
+                reactiveClient.listAll(Signup.class, null, Sort.unsorted())
                     .filter(s -> s.getSpec() != null && s.getMetadata() != null).collectList(),
-                reactiveClient.listAll(SendRecord.class, null, null).collectList(),
+                reactiveClient.listAll(SendRecord.class, null, Sort.unsorted()).collectList(),
                 unsubscribeService.unsubscribedEmails())
             .map(tuple -> {
                 List<Signup> signups = tuple.getT1();
@@ -256,9 +257,9 @@ public class GoodnightResendService {
      */
     private Mono<CandidateSnapshot> findAllPool() {
         return Mono.zip(
-                reactiveClient.listAll(Signup.class, null, null)
+                reactiveClient.listAll(Signup.class, null, Sort.unsorted())
                     .filter(s -> s.getSpec() != null && s.getMetadata() != null).collectList(),
-                reactiveClient.listAll(SendRecord.class, null, null).collectList(),
+                reactiveClient.listAll(SendRecord.class, null, Sort.unsorted()).collectList(),
                 unsubscribeService.unsubscribedEmails())
             .publishOn(Schedulers.boundedElastic())
             .map(tuple -> {
@@ -364,11 +365,13 @@ public class GoodnightResendService {
         if (!running.compareAndSet(false, true)) {
             throw new IllegalStateException("补发任务正在进行中，请勿重复操作");
         }
+        String lockToken = null;
         try {
             if (req == null) throw new IllegalArgumentException("缺少补发参数");
             // 与定时/立即发送/发信台共用同一把 JVM 全局发信锁，杜绝补发与正发并发重复投递
-            if (!sendLock.tryAcquire()) {
-                throw new IllegalStateException("已有发信任务正在执行中，请等待其完成后再补发");
+            lockToken = sendLock.acquire();
+            if (lockToken == null) {
+                throw new SendLockBusyException("已有发信任务正在执行中，请等待其完成后再补发");
             }
             Boolean channelReady = mailService.hasDirectMailChannel().block(Duration.ofSeconds(10));
             if (!Boolean.TRUE.equals(channelReady)) {
@@ -462,13 +465,30 @@ public class GoodnightResendService {
             progress.set(new ResendProgress(true, "RUNNING", sourceLabel, items.size(), 0, 0, 0,
                 items.get(0).email(), "补发进行中（每封间隔随机 3–5 秒）", startedAt, "", List.of()));
 
-            return new PreparedJob(items, sourceLabel, startedAt, signals);
+            return new PreparedJob(items, sourceLabel, startedAt, signals, lockToken);
         } catch (RuntimeException e) {
-            sendLock.release();
+            // 仅释放本次真正拿到的锁；锁冲突时 lockToken 为 null，绝不能释放别人持有的锁
+            if (lockToken != null) {
+                sendLock.release(lockToken);
+            }
             running.set(false);
             activeSignals = null;
             throw e;
         }
+    }
+
+    /** 插件停止时调用：取消进行中的补发并释放锁（doFinally 会走 finishRun 释放）。 */
+    public void shutdown() {
+        var signals = activeSignals;
+        if (signals != null) {
+            signals.cancel.set(true);
+        }
+        cancelStaleSubscription();
+        progress.updateAndGet(p -> p.running()
+            ? new ResendProgress(false, "CANCELLED", p.sourceLabel(), p.total(), p.done(),
+                p.sent(), p.failed(), "", "插件已停用，补发任务已停止", p.startedAt(),
+                Instant.now().toString(), p.recent())
+            : p);
     }
 
     private void cancelStaleSubscription() {
@@ -478,7 +498,9 @@ public class GoodnightResendService {
 
     private void launch(PreparedJob job) {
         var signals = job.signals();
-        Disposable disposable = buildSendFlux(job.items(), signals,
+        Disposable disposable;
+        try {
+            disposable = buildSendFlux(job.items(), signals,
                 item -> mailService.sendOneForResend(item.signup(), item.subject(), item.body(), item.rawHtml()),
                 (item, result) -> Mono.<Void>fromRunnable(() -> persistOutcome(job, item, result))
                     .subscribeOn(Schedulers.boundedElastic()),
@@ -490,6 +512,12 @@ public class GoodnightResendService {
             .doFinally(signal -> finishRun(job, signals))
             .subscribeOn(Schedulers.boundedElastic())
             .subscribe();
+        } catch (RuntimeException e) {
+            sendLock.release(job.lockToken());
+            running.set(false);
+            if (activeSignals == signals) activeSignals = null;
+            throw e;
+        }
         subscription = disposable;
     }
 
@@ -517,7 +545,7 @@ public class GoodnightResendService {
             progress.set(new ResendProgress(false, state, job.sourceLabel(), p.total(), p.done(),
                 p.sent(), p.failed(), "", message, job.startedAt(), Instant.now().toString(), p.recent()));
         } finally {
-            sendLock.release();
+            sendLock.release(job.lockToken());
             running.set(false);
             if (activeSignals == signals) activeSignals = null;
         }
@@ -716,7 +744,7 @@ public class GoodnightResendService {
     /** 与 GoodnightSendExecutor.recipients() 一致：全部带有效邮箱报名者按存储顺序排列并排除退订。 */
     private Mono<List<Signup>> allEligibleSignups() {
         return Mono.zip(
-                reactiveClient.listAll(Signup.class, null, null)
+                reactiveClient.listAll(Signup.class, null, Sort.unsorted())
                     .filter(s -> s.getSpec() != null && s.getSpec().getEmail() != null)
                     .collectList(),
                 unsubscribeService.unsubscribedEmails())
@@ -731,7 +759,7 @@ public class GoodnightResendService {
     }
 
     private Mono<List<GoodnightLetter>> orderedLetters() {
-        return reactiveClient.listAll(GoodnightLetter.class, null, null)
+        return reactiveClient.listAll(GoodnightLetter.class, null, Sort.unsorted())
             .filter(letter -> letter.getSpec() != null && letter.getSpec().isEnabled())
             .sort(Comparator
                 .comparing((GoodnightLetter letter) -> nz(letter.getSpec().getSendAt()))

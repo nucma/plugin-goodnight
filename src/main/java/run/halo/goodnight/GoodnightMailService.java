@@ -158,6 +158,8 @@ public class GoodnightMailService {
         Mono<Boolean> haloConfiguredMono = haloMailService.isConfigured();
         if (haloConfiguredMono == null) haloConfiguredMono = Mono.just(true);
 
+        // 记录每封已完成结果：整批超时/异常时据此保留真实已发数，绝不把已发者全部改写成失败
+        Map<String, Boolean> completed = new java.util.concurrent.ConcurrentHashMap<>();
         return haloConfiguredMono.defaultIfEmpty(true).flatMap(haloConfigured ->
             Flux.fromIterable(emailToSpec.entrySet())
             .index()
@@ -167,7 +169,15 @@ public class GoodnightMailService {
                 var email = entry.getKey();
                 var spec = entry.getValue();
                 var school = spec == null ? null : spec.getSchool();
-                return setting.get()
+                // 长批次发送过程中可能有人新退订：发每一封前实时复检，已退订者直接跳过
+                Mono<Boolean> unsubMono = unsubscribeService.isUnsubscribed(email);
+                if (unsubMono == null) unsubMono = Mono.just(false);
+                return unsubMono.defaultIfEmpty(false).flatMap(unsubscribed -> {
+                    if (Boolean.TRUE.equals(unsubscribed)) {
+                        log.info("跳过发送前已退订的收件人: {}", email);
+                        return Mono.empty();
+                    }
+                    return setting.get()
                     .flatMap(cfg -> unsubscribeService.unsubscribeUrl(email, cfg.getSiteBaseUrl())
                         .map(url -> new String[]{url, nz(cfg.getUnsubscribeMailText()), nz(cfg.getUnsubscribeHint())}))
                     .defaultIfEmpty(new String[]{"", "", ""})
@@ -175,21 +185,30 @@ public class GoodnightMailService {
                         var personalized = personalize(bodyText, spec, pair[0], pair[1], pair.length > 2 ? pair[2] : "");
                         var html = rawHtml ? personalized : wrapHtml(title, personalized);
                         return smtpMailService.sendOne(email, mailSubject, html, school)
-                            .flatMap(sentBySmtp -> {
-                                if (Boolean.TRUE.equals(sentBySmtp)) {
+                            .flatMap(smtpOutcome -> {
+                                if (smtpOutcome.delivered()) {
                                     return Mono.just(true);
                                 }
-                                // 独立 SMTP 未配或返回 false 时，尝试 Halo「系统 → 邮件」原样 SMTP（与原 0.0.47 行为一致）
+                                // 结果未知（超时/发送中断）：服务器可能已收信，绝不换 Halo 邮箱或通知中心重发
+                                if (!smtpOutcome.fallbackAllowed()) {
+                                    log.warn("独立 SMTP 发信结果未知（{}），不回退其它通道以避免重复投递", email);
+                                    return Mono.just(false);
+                                }
+                                // 未配置或确认未投递：尝试 Halo「系统 → 邮件」原样 SMTP
                                 return haloMailService.send(email, mailSubject, html)
-                                    .flatMap(sentByHalo -> {
-                                        if (Boolean.TRUE.equals(sentByHalo)) {
+                                    .flatMap(haloOutcome -> {
+                                        if (haloOutcome.delivered()) {
                                             return Mono.just(true);
                                         }
-                                        // Halo 系统邮箱已配置却投递失败/超时：绝不换通知中心重发，如实记失败供补发
+                                        if (!haloOutcome.fallbackAllowed()) {
+                                            log.warn("Halo 邮箱发信结果未知（{}），不回落通知中心以避免重复投递", email);
+                                            return Mono.just(false);
+                                        }
+                                        // Halo 系统邮箱已配置却投递失败：绝不换通知中心重发，如实记失败供补发
                                         if (dedicated || haloConfigured) {
                                             return Mono.just(false);
                                         }
-                                        // 两条 SMTP 均未配置：保留原通知中心兜底（仅未配 SMTP 的纯通知中心用户）
+                                        // 两条 SMTP 均未配置/确认未投递：保留原通知中心兜底
                                         return emitOne(email, mailSubject, personalized, rawHtml)
                                             .thenReturn(true)
                                             .onErrorResume(error -> {
@@ -219,7 +238,9 @@ public class GoodnightMailService {
                             .nextLong(SEND_GAP_MIN_MS, SEND_GAP_MAX_MS + 1);
                         return Mono.delay(Duration.ofMillis(gap)).thenReturn(outcome);
                     });
+                });
             })
+            .doOnNext(outcome -> completed.put(outcome.getKey(), Boolean.TRUE.equals(outcome.getValue())))
             .collectMap(Map.Entry::getKey, Map.Entry::getValue)
             .map(outcomes -> {
                 int sent = 0;
@@ -235,9 +256,23 @@ public class GoodnightMailService {
             }))
             .subscribeOn(Schedulers.boundedElastic())
             .timeout(Duration.ofHours(6))
-            .onErrorReturn(new SendResult(0, emailToSpec.size(),
-                emailToSpec.keySet().stream()
-                    .collect(java.util.stream.Collectors.toMap(email -> email, email -> false))));
+            .onErrorResume(error -> {
+                log.warn("批量发信超时或异常中断，保留已完成结果: {}", error.toString());
+                Map<String, Boolean> outcomes = new LinkedHashMap<>();
+                int sent = 0;
+                int failed = 0;
+                for (var email : emailToSpec.keySet()) {
+                    Boolean ok = completed.get(email);
+                    if (ok == null) {
+                        outcomes.put(email, false);
+                        failed++;
+                    } else {
+                        outcomes.put(email, ok);
+                        if (ok) sent++; else failed++;
+                    }
+                }
+                return Mono.just(new SendResult(sent, failed, outcomes));
+            });
     }
 
     /** 供补发前检查：独立 SMTP 或 Halo 系统邮箱任一配置了可用发信账号即可。 */
@@ -285,17 +320,31 @@ public class GoodnightMailService {
         Mono<Boolean> sAvail = smtpMailService.isAvailable();
         if (sAvail == null) sAvail = Mono.just(false);
         return sAvail.defaultIfEmpty(false).flatMap(smtpReady -> {
-            if (Boolean.TRUE.equals(smtpReady)) {
-                return smtpMailService.sendOne(email, mailSubject, html, school)
-                    .map(ok -> Boolean.TRUE.equals(ok)
-                        ? new SmtpMailService.DeliveryResult(true, "")
-                        : new SmtpMailService.DeliveryResult(false, "独立 SMTP 投递失败（可能邮箱容量已满、SMTP 限流或响应超时）"))
-                    .onErrorResume(e -> Mono.just(new SmtpMailService.DeliveryResult(false, briefErr(e))));
-            }
-            return haloMailService.send(email, mailSubject, html)
-                .map(ok -> Boolean.TRUE.equals(ok)
+            Mono<SmtpMailService.DeliveryResult> viaHalo = haloMailService.send(email, mailSubject, html)
+                .map(haloOutcome -> haloOutcome.delivered()
                     ? new SmtpMailService.DeliveryResult(true, "")
-                    : new SmtpMailService.DeliveryResult(false, "Halo 系统邮箱投递失败（可能容量已满或响应超时）"))
+                    : new SmtpMailService.DeliveryResult(false,
+                        haloOutcome == MailOutcome.UNKNOWN
+                            ? "Halo 系统邮箱发信结果未知（服务器可能已收信，请先核对收件箱再决定是否补发）"
+                            : "Halo 系统邮箱投递失败（确认未投递，可重试补发）"))
+                .onErrorResume(e -> Mono.just(new SmtpMailService.DeliveryResult(false, briefErr(e))));
+            if (!Boolean.TRUE.equals(smtpReady)) {
+                return viaHalo;
+            }
+            return smtpMailService.sendOne(email, mailSubject, html, school)
+                .flatMap(smtpOutcome -> {
+                    if (smtpOutcome.delivered()) {
+                        return Mono.just(new SmtpMailService.DeliveryResult(true, ""));
+                    }
+                    if (!smtpOutcome.fallbackAllowed()) {
+                        return Mono.just(new SmtpMailService.DeliveryResult(false,
+                            "独立 SMTP 发信结果未知（服务器可能已收信，请先核对收件箱再决定是否补发）"));
+                    }
+                    // 独立 SMTP 未配置或确认未投递：安全回退 Halo 系统邮箱
+                    return viaHalo.map(result -> result.success() ? result
+                        : new SmtpMailService.DeliveryResult(false,
+                            "独立 SMTP 投递失败（确认未投递），Halo 系统邮箱也未投递成功"));
+                })
                 .onErrorResume(e -> Mono.just(new SmtpMailService.DeliveryResult(false, briefErr(e))));
         });
     }
@@ -451,18 +500,20 @@ public class GoodnightMailService {
                     unsub[0], unsub[1], unsub[2]);
                 var html = rawHtml ? content : wrapHtml(title, content);
                 return smtpMailService.sendOne(to, mailSubject, html, school)
-                    .flatMap(sentBySmtp -> {
-                        if (Boolean.TRUE.equals(sentBySmtp)) {
+                    .flatMap(smtpOutcome -> {
+                        if (smtpOutcome.delivered()) {
                             return Mono.just(true);
                         }
-                        // 与正式群发保持同一条链路：独立 SMTP 不可用时，先复用 Halo「系统 → 邮件」
-                        // 配置由插件原样发 HTML；不能像旧版那样直接落到通知中心（模板会改写正文）。
+                        if (!smtpOutcome.fallbackAllowed()) {
+                            return Mono.just(false);
+                        }
+                        // 与正式群发保持同一条链路：独立 SMTP 未配置/确认未投递时，复用 Halo「系统 → 邮件」
                         return haloMailService.send(to, mailSubject, html)
-                            .flatMap(sentByHalo -> {
-                                if (Boolean.TRUE.equals(sentByHalo)) {
+                            .flatMap(haloOutcome -> {
+                                if (haloOutcome.delivered()) {
                                     return Mono.just(true);
                                 }
-                                if (dedicated) {
+                                if (!haloOutcome.fallbackAllowed() || dedicated) {
                                     return Mono.just(false);
                                 }
                                 return emitOne(to, mailSubject, content, rawHtml)
@@ -488,18 +539,23 @@ public class GoodnightMailService {
             return Mono.just(false);
         }
         var to = email.trim().toLowerCase();
-        return smtpMailService.sendOne(to, "晚安计划 · 测试邮件",
-            wrapHtml("测试邮件", "<p>这是一封测试邮件，收到即表示发信配置正常。</p>"), school)
-            .flatMap(sentBySmtp -> {
-                if (Boolean.TRUE.equals(sentBySmtp)) {
+        var html = wrapHtml("测试邮件", "<p>这是一封测试邮件，收到即表示发信配置正常。</p>");
+        return smtpMailService.sendOne(to, "晚安计划 · 测试邮件", html, school)
+            .flatMap(smtpOutcome -> {
+                if (smtpOutcome.delivered()) {
                     return Mono.just(true);
                 }
-                // 与群发一致：独立 SMTP 不可用时改走 Halo 系统邮件配置原样发 HTML
-                var html = wrapHtml("测试邮件", "<p>这是一封测试邮件，收到即表示发信配置正常。</p>");
+                if (!smtpOutcome.fallbackAllowed()) {
+                    return Mono.just(false);
+                }
+                // 与群发一致：独立 SMTP 未配置/确认未投递时改走 Halo 系统邮件配置原样发 HTML
                 return haloMailService.send(to, "晚安计划 · 测试邮件", html)
-                    .flatMap(sentByHalo -> {
-                        if (Boolean.TRUE.equals(sentByHalo)) {
+                    .flatMap(haloOutcome -> {
+                        if (haloOutcome.delivered()) {
                             return Mono.just(true);
+                        }
+                        if (!haloOutcome.fallbackAllowed()) {
+                            return Mono.just(false);
                         }
                         return emitOne(to, "晚安计划 · 测试邮件", "这是一封来自「晚安计划」插件的测试邮件，收到即表示邮件配置正常。", false)
                             .subscribeOn(Schedulers.boundedElastic())

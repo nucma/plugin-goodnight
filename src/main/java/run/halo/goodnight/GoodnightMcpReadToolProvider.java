@@ -5,11 +5,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import reactor.core.publisher.Flux;
+import run.halo.app.extension.ListOptions;
+import static run.halo.app.extension.index.query.Queries.equal;
 import reactor.core.publisher.Mono;
 import run.halo.app.extension.ReactiveExtensionClient;
 import run.halo.mcpserver.api.McpToolDefinition;
 import run.halo.mcpserver.api.McpToolProvider;
 import run.halo.mcpserver.api.McpToolResult;
+import org.springframework.data.domain.Sort;
 
 /** 晚安计划只读 MCP 工具：查询报名、晚安信、统计、退订、等候名单与配置。 */
 final class GoodnightMcpReadToolProvider implements McpToolProvider {
@@ -17,13 +20,16 @@ final class GoodnightMcpReadToolProvider implements McpToolProvider {
     private final ReactiveExtensionClient client;
     private final GoodnightSettingStore settingStore;
     private final UnsubscribeService unsubscribeService;
+    private final GoodnightMcpAuth auth;
 
     GoodnightMcpReadToolProvider(ReactiveExtensionClient client,
                                  GoodnightSettingStore settingStore,
-                                 UnsubscribeService unsubscribeService) {
+                                 UnsubscribeService unsubscribeService,
+                                 GoodnightMcpAuth auth) {
         this.client = client;
         this.settingStore = settingStore;
         this.unsubscribeService = unsubscribeService;
+        this.auth = auth;
     }
 
     @Override
@@ -38,7 +44,8 @@ final class GoodnightMcpReadToolProvider implements McpToolProvider {
             checkEmail(),
             emailDomains(),
             getConfig()
-        );
+        ).map(def -> McpToolSupport.guarded(def, auth::canView,
+            "当前 MCP 访问密钥对应账号缺少晚安计划查看权限（role-template-goodnight-view）"));
     }
 
     private McpToolDefinition listSignups() {
@@ -51,17 +58,16 @@ final class GoodnightMcpReadToolProvider implements McpToolProvider {
             .handler(inv -> {
                 var school = McpToolSupport.str(inv.arguments(), "school");
                 var lim = parseLimit(inv.arguments(), 100, 500);
-                return client.listAll(Signup.class, null, null).collectList()
-                    .map(all -> {
-                        var filtered = all.stream()
-                            .filter(s -> school.isEmpty() || school.equals(
-                                McpToolSupport.nz(s.getSpec() == null ? null : s.getSpec().getSchool())))
-                            .limit(lim)
-                            .toList();
-                        return McpToolSupport.okResult(
-                            "total", all.size(), "count", filtered.size(),
-                            "signups", McpToolSupport.signupsView(filtered));
-                    });
+                var options = school.isEmpty()
+                    ? ListOptions.builder().build()
+                    : ListOptions.builder().andQuery(equal("spec.school", school)).build();
+                // 总量只走 countBy，明细只取前 limit 条（take 提前取消分页流），不把全表拉进内存
+                return Mono.zip(
+                        client.countBy(Signup.class, null),
+                        client.listAll(Signup.class, options, Sort.unsorted()).take(lim).collectList())
+                    .map(tuple -> McpToolSupport.okResult(
+                        "total", tuple.getT1().intValue(), "count", tuple.getT2().size(),
+                        "signups", McpToolSupport.signupsView(tuple.getT2())));
             })
             .build();
     }
@@ -73,20 +79,23 @@ final class GoodnightMcpReadToolProvider implements McpToolProvider {
             "报名统计",
             McpToolSupport.emptySchema(),
             true)
-            .handler(inv -> client.listAll(Signup.class, null, null).collectList().map(all -> {
+            .handler(inv -> {
                 var bySchool = new LinkedHashMap<String, Integer>();
                 var byStatus = new LinkedHashMap<String, Integer>();
-                for (var s : all) {
-                    var spec = s.getSpec();
-                    if (spec == null) continue;
-                    var school = McpToolSupport.nz(spec.getSchool());
-                    if (!school.isEmpty()) bySchool.merge(school, 1, Integer::sum);
-                    var status = McpToolSupport.nz(spec.getStatus());
-                    byStatus.merge(status.isEmpty() ? "unknown" : status, 1, Integer::sum);
-                }
-                return McpToolSupport.okResult(
-                    "total", all.size(), "by_school", bySchool, "by_status", byStatus);
-            }))
+                var total = new int[] {0};
+                return client.listAll(Signup.class, null, Sort.unsorted())
+                    .doOnNext(s -> {
+                        var spec = s.getSpec();
+                        if (spec == null) return;
+                        total[0]++;
+                        var school = McpToolSupport.nz(spec.getSchool());
+                        if (!school.isEmpty()) bySchool.merge(school, 1, Integer::sum);
+                        var status = McpToolSupport.nz(spec.getStatus());
+                        byStatus.merge(status.isEmpty() ? "unknown" : status, 1, Integer::sum);
+                    })
+                    .then(Mono.fromSupplier(() -> McpToolSupport.okResult(
+                        "total", total[0], "by_school", bySchool, "by_status", byStatus)));
+            })
             .build();
     }
 
@@ -97,7 +106,7 @@ final class GoodnightMcpReadToolProvider implements McpToolProvider {
             "列出晚安信任务",
             McpToolSupport.emptySchema(),
             true)
-            .handler(inv -> client.listAll(GoodnightLetter.class, null, null).collectList().map(all -> {
+            .handler(inv -> client.listAll(GoodnightLetter.class, null, Sort.unsorted()).collectList().map(all -> {
                 var items = all.stream().map(l -> {
                     var m = new LinkedHashMap<String, Object>();
                     var spec = l.getSpec();
@@ -129,27 +138,27 @@ final class GoodnightMcpReadToolProvider implements McpToolProvider {
             "发送统计",
             McpToolSupport.emptySchema(),
             true)
-            .handler(inv -> Mono.zip(
-                client.listAll(SendRecord.class, null, null).collectList(),
-                client.listAll(Signup.class, null, null).collectList())
-                .map(tuple -> {
-                    var bySchool = new LinkedHashMap<String, Integer>();
-                    int sent = 0, failed = 0;
-                    for (var r : tuple.getT1()) {
+            .handler(inv -> {
+                var bySchool = new LinkedHashMap<String, Integer>();
+                var sent = new int[] {0};
+                var failed = new int[] {0};
+                return client.listAll(SendRecord.class, null, Sort.unsorted())
+                    .doOnNext(r -> {
                         var s = r.getSpec();
-                        if (s == null) continue;
+                        if (s == null) return;
                         if (s.isSuccess()) {
-                            sent++;
+                            sent[0]++;
                             var school = McpToolSupport.nz(s.getSchool());
                             if (!school.isEmpty()) bySchool.merge(school, 1, Integer::sum);
                         } else {
-                            failed++;
+                            failed[0]++;
                         }
-                    }
-                    return McpToolSupport.okResult(
-                        "sent", sent, "failed", failed,
-                        "signups", tuple.getT2().size(), "by_school", bySchool);
-                }))
+                    })
+                    .then(client.countBy(Signup.class, null).defaultIfEmpty(0L))
+                    .map(signups -> McpToolSupport.okResult(
+                        "sent", sent[0], "failed", failed[0],
+                        "signups", signups.intValue(), "by_school", bySchool));
+            })
             .build();
     }
 
@@ -160,13 +169,13 @@ final class GoodnightMcpReadToolProvider implements McpToolProvider {
             "列出等候名单",
             McpToolSupport.emptySchema(),
             true)
-            .handler(inv -> client.listAll(GoodnightWaitlist.class, null, null).collectList().map(all -> {
+            .handler(inv -> client.listAll(GoodnightWaitlist.class, null, Sort.unsorted()).collectList().map(all -> {
                 var items = all.stream().map(w -> {
                     var m = new LinkedHashMap<String, Object>();
                     var spec = w.getSpec();
                     m.put("name", w.getMetadata() == null ? "" : w.getMetadata().getName());
                     if (spec != null) {
-                        m.put("email", McpToolSupport.nz(spec.getEmail()));
+                        m.put("email", McpToolSupport.maskEmail(spec.getEmail()));
                         m.put("created_at", McpToolSupport.nz(spec.getCreatedAt()));
                         m.put("source", McpToolSupport.nz(spec.getSource()));
                     }
@@ -184,9 +193,9 @@ final class GoodnightMcpReadToolProvider implements McpToolProvider {
             "列出退订名单",
             McpToolSupport.emptySchema(),
             true)
-            .handler(inv -> client.listAll(Unsubscribe.class, null, null).collectList().map(all -> {
+            .handler(inv -> client.listAll(Unsubscribe.class, null, Sort.unsorted()).collectList().map(all -> {
                 var emails = all.stream().map(u -> u.getSpec() == null ? "" :
-                    McpToolSupport.nz(u.getSpec().getEmail())).filter(e -> !e.isEmpty()).toList();
+                    McpToolSupport.maskEmail(u.getSpec().getEmail())).filter(e -> !e.isEmpty()).toList();
                 return McpToolSupport.okResult("count", emails.size(), "emails", emails);
             }))
             .build();
@@ -202,10 +211,9 @@ final class GoodnightMcpReadToolProvider implements McpToolProvider {
             .handler(inv -> {
                 var email = McpToolSupport.str(inv.arguments(), "email").toLowerCase(Locale.ROOT);
                 if (email.isEmpty()) return Mono.just(McpToolSupport.error("INVALID_ARGUMENT", "email is required"));
-                return client.listAll(Signup.class, null, null).collectList()
-                    .map(all -> McpToolSupport.okResult("email", email,
-                        "registered", all.stream().anyMatch(s -> s.getSpec() != null
-                            && email.equals(McpToolSupport.nz(s.getSpec().getEmail()).toLowerCase(Locale.ROOT)))));
+                var options = ListOptions.builder().andQuery(equal("spec.email", email)).build();
+                return client.listAll(Signup.class, options, Sort.unsorted()).hasElements()
+                    .map(found -> McpToolSupport.okResult("email", email, "registered", found));
             })
             .build();
     }
@@ -217,7 +225,7 @@ final class GoodnightMcpReadToolProvider implements McpToolProvider {
             "列出报名邮箱域名",
             McpToolSupport.emptySchema(),
             true)
-            .handler(inv -> client.listAll(Signup.class, null, null).collectList().map(all -> {
+            .handler(inv -> client.listAll(Signup.class, null, Sort.unsorted()).collectList().map(all -> {
                 var domains = all.stream().map(s -> s.getSpec() == null ? "" :
                     McpToolSupport.nz(s.getSpec().getEmail()))
                     .filter(e -> e.contains("@"))

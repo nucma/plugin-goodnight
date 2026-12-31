@@ -41,7 +41,7 @@ class GoodnightReconcilerLockTest {
         when(client.fetch(GoodnightLetter.class, "letter-1")).thenReturn(Optional.of(letter));
         var executor = mock(GoodnightSendExecutor.class);
         when(executor.sendLetter(any())).thenReturn(
-            Mono.error(new IllegalStateException("已有发信或补发任务正在执行中，请勿重复触发")));
+            Mono.error(new SendLockBusyException("已有发信或补发任务正在执行中，请勿重复触发")));
 
         var reconciler = new GoodnightLetterReconciler(client, executor, new GoodnightLetterBodyStore(java.nio.file.Path.of(System.getProperty("java.io.tmpdir"), "gn-test-bodies")));
         var result = reconciler.reconcile(new run.halo.app.extension.controller.Reconciler.Request("letter-1"));
@@ -97,7 +97,7 @@ class GoodnightReconcilerLockTest {
         when(client.fetch(GoodnightSchedule.class, task.getMetadata().getName())).thenReturn(Optional.of(task));
         var executor = mock(GoodnightSendExecutor.class);
         when(executor.sendToAll(any(), any())).thenReturn(
-            Mono.error(new IllegalStateException("已有发信或补发任务正在执行中，请勿重复触发")));
+            Mono.error(new SendLockBusyException("已有发信或补发任务正在执行中，请勿重复触发")));
 
         var reconciler = new GoodnightScheduleReconciler(client, executor);
         var result = reconciler.reconcile(new run.halo.app.extension.controller.Reconciler.Request(task.getMetadata().getName()));

@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="zh-CN" data-studio-light="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="cardflip · 抽卡翻信：晚安信拆包互动。">
+  <meta property="og:title" content="cardflip">
+  <meta property="og:description" content="撕开信封，翻读全部 28 封定稿晚安内容。">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%232b2340'/><path d='M16 4 19.2 12.8 28 16 19.2 19.2 16 28 12.8 19.2 4 16 12.8 12.8Z' fill='%23c9bcd9'/></svg>">
+  <title>cardflip</title>
+  <link rel="stylesheet" href="src/styles.css">
+</head>
+<body class="gallery-open">
+  <h1 class="sr-only">cardflip 抽卡翻信互动体验台</h1>
+
+  <!-- 全站 header：已改由主题模板渲染（page_cardflip.html 套 modules/layout），
+       header 与站内其它页面完全同源、按钮原生可点。插件自带页不再注入 header。 -->
+
+  <!-- 右上角灯光/音效工具簇（首页陈列台显示在 header 下方；拆包页不显示） -->
+  <header class="top-bar">
+    <div class="utility-cluster">
+      <button class="util-btn binder-top" id="binderBtn" type="button" aria-haspopup="dialog" aria-controls="binderModal" aria-label="晚安信册">
+        <svg class="binder-icon" viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+          <rect x="3" y="2.5" width="14" height="15" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M6.8 2.5v15M10.2 7.2h3.8M10.2 10.4h2.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+        </svg>
+        <span class="binder-top-val" id="binderCount" style="visibility:hidden">0</span>
+        <i class="binder-bar" aria-hidden="true"><i id="binderFill"></i></i>
+      </button>
+
+      <button class="util-btn mute-btn" id="muteBtn" type="button" aria-label="静音切换" aria-pressed="false">
+        <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+          <path d="M4 9.5v5h3.5l4.5 4v-13l-4.5 4z" fill="currentColor"/>
+          <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <g class="icon-sound-on">
+              <path d="M15.5 9.2a4 4 0 0 1 0 5.6"/>
+              <path d="M18.2 6.8a7.5 7.5 0 0 1 0 10.4"/>
+            </g>
+            <g class="icon-sound-off">
+              <path d="m15.5 9.5 5 5m0-5-5 5"/>
+            </g>
+          </g>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- 高罕出货横幅 -->
+  <div class="pull-banner" id="pullBanner" aria-live="polite" hidden>
+    <span class="banner-kicker" id="bannerKicker">2027晚安计划</span>
+    <strong class="banner-title" id="bannerTitle">点击卡片翻转</strong>
+  </div>
+
+  <!-- 首页卡包陈列台：22 个晚安卡包沿屏幕半圆弧多叠横滑，点任意卡包直接抽出撕开（标题/底栏在陈列台状态全部隐藏） -->
+  <section class="pack-gallery" id="packGallery" aria-label="卡包陈列台">
+    <div class="pack-fan" id="packFan" aria-label="卡包半圆阵列" tabindex="0">
+      <div class="fan-track" id="packGrid"></div>
+    </div>
+  </section>
+
+  <!-- 建筑光学玻璃三维舞台 -->
+  <main class="stage" id="stage">
+    <div class="stage-backdrop" aria-hidden="true">
+      <img
+        class="stage-backdrop-img stage-backdrop-dark"
+        src="assets/brand/stage-optical-dark.webp"
+        width="1920"
+        height="1080"
+        alt=""
+        fetchpriority="high"
+        decoding="async"
+      >
+      <img
+        class="stage-backdrop-img stage-backdrop-light"
+        src="assets/brand/stage-optical-light.webp"
+        width="1920"
+        height="1080"
+        alt=""
+        decoding="async"
+      >
+      <i class="stage-vignette"></i>
+    </div>
+    <i class="stage-spotlight" aria-hidden="true"></i>
+    <i class="stage-grain" aria-hidden="true"></i>
+    <i class="pack-aura" id="packAura" aria-hidden="true"></i>
+    <i class="ground-shadow" id="groundShadow" aria-hidden="true"></i>
+
+    <div class="scene" id="scene">
+      <!-- 袋口内侧彩虹光流层 -->
+      <div class="jet-anchor" id="jetAnchor" aria-hidden="true">
+        <svg class="light-jet" id="lightJet" viewBox="0 0 100 76"></svg>
+      </div>
+
+      <!-- 立体镀铝复合膜补充包 -->
+      <div class="pack" id="pack">
+        <div class="pouch-face front" aria-hidden="true">
+          <i class="tear-guide"></i>
+          <span class="lip-shadow"><i class="foil-lip" id="bodyLip"></i></span>
+          <span class="tear-label" id="tearLabel">撕开今晚的信</span>
+
+          <div class="pouch-foil-frame">
+            <div class="pouch-header">
+              <span class="edition-tag" id="editionTag">晚安计划</span>
+            </div>
+            <i class="pouch-halo-ring"></i>
+          </div>
+
+          <div class="mascot-slot" id="mascotSlot"></div>
+        </div>
+
+        <div class="pouch-face back" aria-hidden="true">
+          <i class="back-fin"></i>
+          <div class="back-print-box">
+            <b class="brand-mark back-mark" id="backLogo">PRISM</b>
+            <p class="back-blurb" id="backBlurb">12 Archival Sprites<br>Holo Foil or Higher Guaranteed</p>
+            <span class="back-spec" id="backSpec">AUTHENTIC MYLAR FOIL PACK · LOT 2026-S01</span>
+          </div>
+          <i class="back-barcode"></i>
+        </div>
+
+        <!-- 12 段可弯曲撕条容器 -->
+        <div class="tear-flap" id="tearFlap" aria-hidden="true"></div>
+
+        <!-- 扩大热区的交互抓取按钮 -->
+        <button
+          class="grab-zone"
+          id="grabZone"
+          type="button"
+          aria-label="晚安信包（每次拆出 1 封晚安信）。按住顶部封口横向拖动撕开包装，或直接点击拆包。"
+        ></button>
+      </div>
+    </div>
+
+    <!-- 纸屑、撕口火花与翻牌冲击波画布 -->
+    <canvas class="confetti-canvas" id="confettiCanvas" aria-hidden="true"></canvas>
+  </main>
+
+  <!-- 底部手势轻提示 + 拆包完毕后出现的两个独立按钮 -->
+  <div class="bottom-chrome">
+    <p class="gesture-hint" id="gestureHint">撕开信封抽 1 封晚安信 · 翻开后点开可滚动读全文</p>
+    <p class="zoom-hint" id="zoomHint" hidden>点击卡片可放大</p>
+
+    <footer class="console-dock" id="controlConsole" aria-label="抽卡操作" hidden>
+      <div class="console-actions" id="actionDock">
+        <button class="dock-btn secondary" id="backBtn" type="button" hidden>
+          <svg class="dock-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"></path><path d="m11 18-6-6 6-6"></path></svg>
+          <span class="dock-btn-label">返回陈列</span>
+        </button>
+        <button class="dock-btn primary" id="flipAllBtn" type="button" hidden>
+          <svg class="dock-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 7v14"></path><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"></path></svg>
+          <span class="dock-btn-label">翻开这封信</span>
+        </button>
+        <button class="dock-btn primary" id="againBtn" type="button" hidden>
+          <svg class="dock-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"></path><path d="m7 10 5 5 5-5"></path><path d="M5 21h14"></path></svg>
+          <span class="dock-btn-label">收下卡片</span>
+        </button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- 首屏底部：手机端呼吸灯提示（居中标语） -->
+  <div class="gallery-footer">
+    <p class="tap-hint" id="tapHint" aria-hidden="true">
+      <span class="tap-hint-dot"></span>
+      <span class="tap-hint-text">点击抽取晚安卡</span>
+    </p>
+  </div>
+
+  <!-- 28 封晚安信典藏册弹窗 -->
+  <div class="binder-modal" id="binderModal" role="dialog" aria-modal="true" aria-label="晚安信册" hidden>
+    <div class="binder-backdrop" id="binderBackdrop"></div>
+    <section class="binder-sheet">
+      <header class="binder-head">
+        <p class="binder-sub" id="binderStatsText">图鉴进度 0 / 0 · 已拆 0 包 · 累计收录 0 张</p>
+        <div class="binder-actions">
+          <button class="binder-reset" id="resetBinderBtn" type="button">重置存档</button>
+          <button class="binder-close" id="closeBinderBtn" type="button" aria-label="关闭典藏卡册">关闭</button>
+        </div>
+      </header>
+      <div class="binder-grid" id="binderGrid"></div>
+    </section>
+  </div>
+
+  <p class="sr-only" id="liveStatus" aria-live="polite"></p>
+
+  <script type="module" src="src/main.js"></script>
+</body>
+</html>

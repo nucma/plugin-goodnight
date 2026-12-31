@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -209,7 +210,7 @@ public class EvaluationService {
     }
 
     public Flux<Evaluation> listAll() {
-        return client.listAll(Evaluation.class, null, null);
+        return client.listAll(Evaluation.class, null, Sort.unsorted());
     }
 
     public Mono<Evaluation> delete(String name) {
@@ -593,21 +594,19 @@ public class EvaluationService {
 
         return groupStore.get().flatMap(gcfg -> {
             var target = resolveGroup(gcfg, group);
-            return listAll().collectList().map(all -> {
-            var filtered = new ArrayList<Evaluation>();
-            for (var e : all) {
-                var s = e.getSpec();
-                if (s == null) continue;
-                if (!inGroup(e, target)) continue;
-                if (!night.isBlank() && !night.equals(nz(s.getNight()))) continue;
-                if (!next.isBlank() && !next.equals(nz(s.getNext()))) continue;
-                if (rating != null && !rating.equals(s.getRating())) continue;
+            java.util.function.Predicate<Evaluation> matches = e -> {
+                var sp = e.getSpec();
+                if (sp == null) return false;
+                if (!inGroup(e, target)) return false;
+                if (!night.isBlank() && !night.equals(nz(sp.getNight()))) return false;
+                if (!next.isBlank() && !next.equals(nz(sp.getNext()))) return false;
+                if (rating != null && !rating.equals(sp.getRating())) return false;
                 if (!q.isBlank()) {
-                    var hay = (nz(s.getComment()) + " " + nz(s.getSignature())).toLowerCase(Locale.ROOT);
-                    if (!hay.contains(q)) continue;
+                    var hay = (nz(sp.getComment()) + " " + nz(sp.getSignature())).toLowerCase(Locale.ROOT);
+                    if (!hay.contains(q)) return false;
                 }
-                filtered.add(e);
-            }
+                return true;
+            };
             Comparator<Evaluation> cmp = Comparator.comparing(EvaluationService::dateOf).reversed();
             if ("scoreDesc".equals(sort)) {
                 cmp = Comparator.comparingDouble((Evaluation e) ->
@@ -622,20 +621,26 @@ public class EvaluationService {
                     e.getSpec() == null || e.getSpec().getRating() == null
                         ? 0 : e.getSpec().getRating()).reversed();
             }
-            filtered.sort(cmp);
-            int total = filtered.size();
-            int start = Math.min((page - 1) * size, total);
-            int end = Math.min(start + size, total);
-            var rows = new ArrayList<Map<String, Object>>();
-            for (int i = start; i < end; i++) {
-                rows.add(view(filtered.get(i)));
-            }
-            var out = new LinkedHashMap<String, Object>();
-            out.put("total", total);
-            out.put("page", page);
-            out.put("size", size);
-            out.put("items", rows);
-            return out;
+            final Comparator<Evaluation> order = cmp;
+            // 不再 collectList 全量后再分页：先流式计数，再按 sort + skip/take 只取当前页
+            return listAll().filter(matches).count().flatMap(total -> {
+                var out = new LinkedHashMap<String, Object>();
+                out.put("total", total.intValue());
+                out.put("page", page);
+                out.put("size", size);
+                if (total <= 0) {
+                    out.put("items", List.of());
+                    return Mono.just(out);
+                }
+                long offset = (long) (page - 1) * size;
+                return listAll().filter(matches).sort(order)
+                    .skip(offset).take(size)
+                    .map(EvaluationService::view)
+                    .collectList()
+                    .map(rows -> {
+                        out.put("items", rows);
+                        return out;
+                    });
             });
         });
     }

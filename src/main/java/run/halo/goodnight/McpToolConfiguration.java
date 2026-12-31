@@ -17,11 +17,17 @@ import run.halo.app.extension.ReactiveExtensionClient;
 public class McpToolConfiguration {
 
     @Bean
+    GoodnightMcpAuth goodnightMcpAuth(run.halo.app.core.user.service.RoleService roleService) {
+        return new GoodnightMcpAuth(roleService);
+    }
+
+    @Bean
     GoodnightMcpReadToolProvider goodnightMcpReadToolProvider(
         ReactiveExtensionClient client,
         GoodnightSettingStore settingStore,
-        UnsubscribeService unsubscribeService) {
-        return new GoodnightMcpReadToolProvider(client, settingStore, unsubscribeService);
+        UnsubscribeService unsubscribeService,
+        GoodnightMcpAuth auth) {
+        return new GoodnightMcpReadToolProvider(client, settingStore, unsubscribeService, auth);
     }
 
     @Bean
@@ -30,7 +36,11 @@ public class McpToolConfiguration {
         GoodnightSendExecutor sendExecutor,
         GoodnightMailService mailService,
         SignupReceiptMailService receiptMailService,
-        GoodnightLetterBodyStore bodyStore) {
-        return new GoodnightMcpWriteToolProvider(client, sendExecutor, mailService, receiptMailService, bodyStore);
+        GoodnightLetterBodyStore bodyStore,
+        run.halo.app.extension.ExtensionClient extensionClient,
+        GoodnightResendService resendService,
+        GoodnightMcpAuth auth) {
+        return new GoodnightMcpWriteToolProvider(client, sendExecutor, mailService, receiptMailService,
+            bodyStore, extensionClient, resendService, auth);
     }
 }

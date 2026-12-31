@@ -3,23 +3,23 @@ kind: Plugin
 metadata:
   name: PluginGoodnight
 spec:
-  version: 0.0.58
+  version: 0.0.59
   requires: ">=2.27.0"
   pluginDependencies:
     # 可选：官方 MCP Server 存在时本插件贡献晚安计划工具；没装也不影响本插件独立运行。
     mcp-server?: ">=1.4.0 & <2.0.0"
   author:
-    name: chenhufei
-    website: https://github.com/chenhufei
+    name: NUCMA
+    website: https://github.com/nucma
   logo: logo.svg
   displayName: "晚安计划"
-  description: "晚安计划报名管理：报名落库、校墙白名单准入、邮箱验证码、报名内容导出、批量定时发信。"
+  description: "晚安计划报名管理（报名落库、校墙白名单准入、邮箱验证码、报名内容导出、批量定时发信）与抽卡翻信互动页后端。"
   license:
     - name: "GPL-3.0"
-      url: "https://gitee.com/nucma/plugin-goodnight/blob/main/LICENSE"
-  homepage: https://gitee.com/nucma/plugin-goodnight
-  repo: https://gitee.com/nucma/plugin-goodnight
-  issues: https://gitee.com/nucma/plugin-goodnight/issues
+      url: "https://github.com/nucma/plugin-goodnight/blob/main/LICENSE"
+  homepage: https://github.com/nucma/plugin-goodnight
+  repo: https://github.com/nucma/plugin-goodnight
+  issues: https://github.com/nucma/plugin-goodnight/issues
   enabled: true
   settingName: plugin-goodnight-settings
   configMapName: plugin-goodnight-configmap
