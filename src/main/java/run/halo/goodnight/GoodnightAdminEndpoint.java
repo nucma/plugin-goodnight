@@ -14,6 +14,7 @@ import java.util.Collections;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
@@ -242,6 +243,18 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
         return parent.resolve("goodnight-uploads");
     }
 
+    /** 上传正文总大小上限（字符数）：足够容纳几十 MB 的 HTML，同时挡住无限灌盘。 */
+    static final int MAX_UPLOAD_CHARS = 20_000_000;
+    /** 分片合并后的最大字节数。 */
+    static final long MAX_UPLOAD_BYTES = 40L * 1024 * 1024;
+
+    private static void requireAllowedUploadName(String fileName) {
+        var lower = fileName == null ? "" : fileName.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!(lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".txt"))) {
+            throw new IllegalArgumentException("只支持 .html / .htm / .txt 文件");
+        }
+    }
+
     private static String requireUploadId(String uploadId) {
         if (uploadId == null || !uploadId.matches("[0-9a-fA-F-]{36}")) {
             throw new IllegalArgumentException("上传会话无效");
@@ -291,9 +304,20 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     throw new IllegalArgumentException("分片数量无效");
                 }
                 String id = java.util.UUID.randomUUID().toString();
+                if (body.fileName() != null && !body.fileName().isBlank()) {
+                    requireAllowedUploadName(body.fileName());
+                }
                 Path root = bodyUploadRoot();
                 Path dir = root.resolve(id);
                 Files.createDirectories(dir);
+                try {
+                    if (Files.getFileStore(dir).supportsFileAttributeView("posix")) {
+                        Files.setPosixFilePermissions(dir,
+                            java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+                    }
+                } catch (Exception ignored) {
+                    // 非 POSIX 文件系统忽略
+                }
                 Files.writeString(dir.resolve("meta.txt"), String.valueOf(total), StandardCharsets.UTF_8);
                 cleanupOldBodyUploads(root, dir);
                 return new ChunkInitView(id);
@@ -363,6 +387,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 // 纯流式拼接分片到临时文件，全程固定 64KB 缓冲，绝不拼 StringBuilder（10M 字符正文拼 String 会产生上百 MB 临时堆对象）
                 Path merged = dir.resolve("merged-body.tmp");
                 byte[] buf = new byte[64 * 1024];
+                long mergedBytes = 0L;
                 try (var out = new java.io.BufferedOutputStream(Files.newOutputStream(merged), 64 * 1024)) {
                     for (int i = 0; i < total; i++) {
                         Path part = dir.resolve(String.format(java.util.Locale.ROOT, "%04d.part", i));
@@ -372,6 +397,10 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                         try (var in = new java.io.BufferedInputStream(Files.newInputStream(part), 64 * 1024)) {
                             int n;
                             while ((n = in.read(buf)) != -1) {
+                                mergedBytes += n;
+                                if (mergedBytes > MAX_UPLOAD_BYTES) {
+                                    throw new IllegalArgumentException("正文超过上传大小上限");
+                                }
                                 out.write(buf, 0, n);
                             }
                         }
@@ -419,7 +448,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
      * 展开某条任务时前端再调 /letters/-/detail 按需拉取该条完整正文。
      */
     private Mono<ServerResponse> listLetters(ServerRequest request) {
-        return extensionClient.listAll(GoodnightLetter.class, null, null)
+        return extensionClient.listAll(GoodnightLetter.class, null, Sort.unsorted())
             .map(l -> toLetterView(l, false))
             .collectList()
             .flatMap(list -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
@@ -655,8 +684,12 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     if (spec == null) {
                         return Mono.error(new IllegalArgumentException("任务配置为空"));
                     }
-                    var raw = body.content() == null ? "" : body.content();
                     var fileName = body.fileName() == null ? "" : body.fileName().trim();
+                    requireAllowedUploadName(fileName);
+                    var raw = body.content() == null ? "" : body.content();
+                    if (raw.length() > MAX_UPLOAD_CHARS) {
+                        return Mono.error(new IllegalArgumentException("正文超过上传大小上限"));
+                    }
                     var parsed = parseUploadedBody(fileName, raw);
                     spec.setMailBody(parsed);
                     spec.setHtml(true);
@@ -696,7 +729,10 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
             .switchIfEmpty(ServerResponse.status(404).contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(new ErrorMessage("任务不存在")));
+                .bodyValue(new ErrorMessage("任务不存在")))
+            .onErrorResume(IllegalArgumentException.class, error -> ServerResponse.badRequest()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage(error.getMessage() == null ? "上传正文失败" : error.getMessage())));
     }
 
     /** 上传后立即试发：admin + support 两封，返回各自是否发出（仅表示投递到 SMTP，不代表对方已收到）。 */
@@ -758,20 +794,9 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
 
     /** 立即发送这条定时信：按任务当前配置发一次，随后取消定时并标记已发送。 */
     private Mono<ServerResponse> sendLetterNow(ServerRequest request) {
-        if (resendService.isRunning()) {
-            return ServerResponse.status(409).contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(new ErrorMessage("发信失败补发正在进行中，请等待完成后再发送"));
-        }
         var name = request.pathVariable("name");
-        return Mono.fromCallable(() -> claimSending(name))
-            .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
-            .flatMap(letter -> executor.sendLetter(letter)
-                .flatMap(result -> Mono.fromCallable(() -> finishSending(name, result))
-                    .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()))
-                .onErrorResume(error -> {
-                    clearSending(name);
-                    return Mono.error(error);
-                }))
+        // 与 MCP send_letter_now 共用占用-发送-写回流程，避免两条入口重复群发
+        return new GoodnightManualSendService(client, bodyStore, executor, resendService).sendNow(name)
             .map(result -> new SendResultView(result.sent(), result.failed(), result.total()))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
@@ -784,91 +809,6 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             .onErrorResume(error -> ServerResponse.status(500)
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorMessage("发送失败，请稍后重试")));
-    }
-
-    /** 发送前先占住任务：并发请求/定时任务看到 sending=true 会直接停下，避免重复投递。 */
-    private GoodnightLetter claimSending(String name) {
-        for (var attempt = 0; attempt < 5; attempt++) {
-            var letter = client.fetch(GoodnightLetter.class, name)
-                .orElseThrow(() -> new IllegalArgumentException("任务不存在"));
-            var status = letter.getStatus();
-            if (status == null) {
-                status = new GoodnightLetter.Status();
-                letter.setStatus(status);
-            }
-            if (status.isSending()) {
-                throw new IllegalStateException("这条信正在发送，请勿重复操作");
-            }
-            if (status.isSent()) {
-                throw new IllegalStateException("这条信已发送，不能重复发送");
-            }
-            status.setSending(true);
-            status.setSendingSince(java.time.Instant.now().toString());
-            status.setMessage("正在发送，请勿重复操作");
-            try {
-                bodyStore.offload(letter);
-                client.update(letter);
-                return letter;
-            } catch (RuntimeException conflict) {
-                if (attempt == 4) {
-                    throw new IllegalStateException("任务正在更新，请稍后再试");
-                }
-            }
-        }
-        throw new IllegalStateException("任务正在更新，请稍后再试");
-    }
-
-    /** 发完写回最终状态；同样带重试，保证不会因为后台同步抢版本而丢状态。 */
-    private GoodnightSendExecutor.Result finishSending(String name, GoodnightSendExecutor.Result result) {
-        for (var attempt = 0; attempt < 5; attempt++) {
-            var letter = client.fetch(GoodnightLetter.class, name)
-                .orElseThrow(() -> new IllegalArgumentException("任务不存在"));
-            var status = letter.getStatus();
-            if (status == null) {
-                status = new GoodnightLetter.Status();
-                letter.setStatus(status);
-            }
-            status.setSending(false);
-            status.setSendingSince(null);
-            status.setLastRunAt(java.time.Instant.now().toString());
-            status.setNextRunAt(null);
-            status.setLastSentCount(result.sent());
-            status.setLastFailedCount(result.failed());
-            status.setSent(result.sent() > 0);
-            status.setMessage(result.sent() > 0
-                ? "已立即发送 " + result.sent() + " 封，失败 " + result.failed() + " 封（定时已取消）"
-                : "发送失败 " + result.failed() + " 封，可检查后重试");
-            if (letter.getSpec() != null) {
-                letter.getSpec().setEnabled(false);
-            }
-            try {
-                bodyStore.offload(letter);
-                client.update(letter);
-                executor.invalidatePreviewCache();
-                return result;
-            } catch (RuntimeException conflict) {
-                if (attempt == 4) {
-                    throw new IllegalStateException("状态写回失败，请刷新后查看结果");
-                }
-            }
-        }
-        return result;
-    }
-
-    private void clearSending(String name) {
-        try {
-            client.fetch(GoodnightLetter.class, name).ifPresent(letter -> {
-                var status = letter.getStatus();
-                if (status == null || !status.isSending()) return;
-                status.setSending(false);
-                status.setSendingSince(null);
-                status.setMessage("发送失败，可检查后重试");
-                bodyStore.offload(letter);
-                client.update(letter);
-            });
-        } catch (RuntimeException ignored) {
-            log.warn("清理发送中状态失败：{}", name);
-        }
     }
 
     /**
@@ -956,7 +896,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
 
     /** 候补名单：独立存储，不混进报名列表。 */
     private Mono<ServerResponse> listWaitlist(ServerRequest request) {
-        return extensionClient.listAll(GoodnightWaitlist.class, null, null)
+        return extensionClient.listAll(GoodnightWaitlist.class, null, Sort.unsorted())
             .map(item -> {
                 var spec = item.getSpec();
                 return new WaitlistView(item.getMetadata() == null ? "" : item.getMetadata().getName(),
@@ -980,7 +920,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     }
 
     private Mono<ServerResponse> exportWaitlistCsv(ServerRequest request) {
-        return extensionClient.listAll(GoodnightWaitlist.class, null, null).collectList()
+        return extensionClient.listAll(GoodnightWaitlist.class, null, Sort.unsorted()).collectList()
             .map(items -> {
                 var sb = new StringBuilder();
                 sb.append('\ufeff');
@@ -1003,7 +943,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     /** 手动群发候补通知：按邮箱去重，沿用插件 SMTP / Halo 回退链路，不写报名状态。 */
     private Mono<ServerResponse> sendWaitlist(ServerRequest request) {
         return request.bodyToMono(WaitlistSendRequest.class)
-            .flatMap(body -> extensionClient.listAll(GoodnightWaitlist.class, null, null)
+            .flatMap(body -> extensionClient.listAll(GoodnightWaitlist.class, null, Sort.unsorted())
                 .collectList()
                 .flatMap(items -> {
                     var emails = new java.util.LinkedHashSet<String>();
@@ -1141,7 +1081,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 .bodyValue(new OkView(false)));
     }
 
-    /** 授权码回显掩码：非明文，避免 GET /settings 把发信台口令泄露给有读权限的角色。 */
+    /** 敏感凭据回显掩码：非明文，避免 GET /settings 把授权码、SMTP 密码、签名密钥泄露出去。 */
     private static final String CONSOLE_CODE_MASK = "******";
 
     private Mono<ServerResponse> getSettings(ServerRequest request) {
@@ -1149,9 +1089,19 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             .map(cfg -> {
                 // 文案补齐默认值，后台打开即可看到全部可编辑项
                 cfg.setTexts(GoodnightTexts.merge(cfg.getTexts()));
-                // 授权码只回显掩码，不回明文（保存时收到掩码会保留原值）
+                // 敏感字段只回显掩码（保存时收到掩码会保留原值）
                 if (cfg.getConsoleCode() != null && !cfg.getConsoleCode().isEmpty()) {
                     cfg.setConsoleCode(CONSOLE_CODE_MASK);
+                }
+                if (cfg.getUnsubscribeSecret() != null && !cfg.getUnsubscribeSecret().isEmpty()) {
+                    cfg.setUnsubscribeSecret(CONSOLE_CODE_MASK);
+                }
+                if (cfg.getMailAccounts() != null) {
+                    for (var account : cfg.getMailAccounts()) {
+                        if (account.getPassword() != null && !account.getPassword().isEmpty()) {
+                            account.setPassword(CONSOLE_CODE_MASK);
+                        }
+                    }
                 }
                 return cfg;
             })
@@ -1162,15 +1112,37 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     private Mono<ServerResponse> saveSettings(ServerRequest request) {
         return request.bodyToMono(GoodnightSetting.BasicConfig.class)
             .flatMap(incoming -> {
-                // 前端回显的是掩码：原样保留已存口令，避免"改别的字段顺手清空授权码"。
-                if (CONSOLE_CODE_MASK.equals(incoming.getConsoleCode())) {
-                    return settingStore.get()
-                        .map(old -> {
-                            incoming.setConsoleCode(old.getConsoleCode());
-                            return incoming;
-                        });
+                boolean hasMask = CONSOLE_CODE_MASK.equals(incoming.getConsoleCode())
+                    || CONSOLE_CODE_MASK.equals(incoming.getUnsubscribeSecret())
+                    || (incoming.getMailAccounts() != null && incoming.getMailAccounts().stream()
+                        .anyMatch(a -> CONSOLE_CODE_MASK.equals(a.getPassword())));
+                if (!hasMask) {
+                    return Mono.just(incoming);
                 }
-                return Mono.just(incoming);
+                // 前端回显的是掩码：原样保留已存凭据，避免"改别的字段顺手清空口令/密钥"。
+                return settingStore.get()
+                    .map(old -> {
+                        if (CONSOLE_CODE_MASK.equals(incoming.getConsoleCode())) {
+                            incoming.setConsoleCode(old.getConsoleCode());
+                        }
+                        if (CONSOLE_CODE_MASK.equals(incoming.getUnsubscribeSecret())) {
+                            incoming.setUnsubscribeSecret(old.getUnsubscribeSecret());
+                        }
+                        if (incoming.getMailAccounts() != null && old.getMailAccounts() != null) {
+                            var oldPasswords = new java.util.HashMap<String, String>();
+                            for (var acc : old.getMailAccounts()) {
+                                if (acc.getId() != null) {
+                                    oldPasswords.put(acc.getId(), acc.getPassword());
+                                }
+                            }
+                            for (var acc : incoming.getMailAccounts()) {
+                                if (CONSOLE_CODE_MASK.equals(acc.getPassword())) {
+                                    acc.setPassword(oldPasswords.get(acc.getId()));
+                                }
+                            }
+                        }
+                        return incoming;
+                    });
             })
             .flatMap(settingStore::save)
             .flatMap(cfg -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
@@ -1187,7 +1159,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
 
     /** 清空发信统计：只删 SendRecord，不动报名、名额和候补名单。 */
     private Mono<ServerResponse> clearSendStats(ServerRequest request) {
-        return extensionClient.listAll(SendRecord.class, null, null)
+        return extensionClient.listAll(SendRecord.class, null, Sort.unsorted())
             .concatMap(extensionClient::delete)
             .then(ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new OkView(true)));
@@ -1237,7 +1209,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     }
 
     private Mono<ServerResponse> exportFailuresCsv(ServerRequest request) {
-        return extensionClient.listAll(SendRecord.class, null, null).collectList()
+        return extensionClient.listAll(SendRecord.class, null, Sort.unsorted()).collectList()
             .map(records -> {
                 var sb = new StringBuilder();
                 sb.append('\ufeff');
@@ -1263,81 +1235,92 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     }
 
     private Mono<ServerResponse> getSendStats(ServerRequest request) {
-        return Mono.zip(
-                extensionClient.listAll(SendRecord.class, null, null).collectList(),
-                extensionClient.listAll(Signup.class, null, null).collectList())
-            .map(tuple -> {
-                var records = tuple.getT1();
-                var signups = tuple.getT2();
-                var byDay = new java.util.LinkedHashMap<String, Integer>();
-                var byUser = new java.util.LinkedHashMap<String, Integer>();
-                var emailSchool = new java.util.LinkedHashMap<String, String>();
-                var signupCount = new java.util.LinkedHashMap<String, Integer>();
-                for (var signup : signups) {
-                    var spec = signup.getSpec();
-                    if (spec == null) continue;
-                    var school = nz(spec.getSchool());
-                    if (school.isEmpty()) continue;
-                    signupCount.merge(school, 1, Integer::sum);
-                    var email = lower(spec.getEmail());
-                    if (!email.isEmpty()) emailSchool.putIfAbsent(email, school);
-                }
-                // 成功人数按邮箱去重：历史重跑可能给同一人写过 2~3 条成功记录，不能把学校成功人数累成 392
-                var successEmailsBySchool = new java.util.LinkedHashMap<String, java.util.Set<String>>();
-                var allSuccessEmails = new java.util.HashSet<String>();
-                int totalFailed = 0;
-                for (var r : records) {
-                    var s = r.getSpec();
-                    if (s == null) continue;
-                    if (s.isSuccess()) {
-                        var email = lower(s.getEmail());
-                        if (!email.isEmpty()) allSuccessEmails.add(email);
-                        var school = nz(s.getSchool());
-                        if (school.isEmpty()) school = emailSchool.getOrDefault(email, "");
-                        if (!school.isEmpty() && !email.isEmpty()) {
-                            successEmailsBySchool.computeIfAbsent(school, k -> new java.util.HashSet<>())
-                                .add(email);
-                        }
-                        var day = s.getSentAt() == null || s.getSentAt().length() < 10
-                            ? "" : s.getSentAt().substring(0, 10);
-                        byDay.merge(day, 1, Integer::sum);
-                        var key = nz(s.getNickname()) + " <" + nz(s.getEmail()) + ">";
-                        byUser.merge(key, 1, Integer::sum);
-                    } else {
-                        totalFailed++;
-                    }
-                }
-                var days = byDay.entrySet().stream()
-                    .sorted(java.util.Comparator.<java.util.Map.Entry<String, Integer>, String>comparing(
-                        e -> e.getKey()).reversed())
-                    .map(e -> new DayStat(e.getKey(), e.getValue()))
-                    .toList();
-                var users = byUser.entrySet().stream()
-                    .sorted(java.util.Comparator.<java.util.Map.Entry<String, Integer>, Integer>comparing(
-                        e -> e.getValue()).reversed())
-                    .map(e -> new UserStat(e.getKey(), e.getValue()))
-                    .toList();
-                var successBySchool = new java.util.LinkedHashMap<String, Integer>();
-                successEmailsBySchool.forEach((k, v) -> successBySchool.put(k, v.size()));
-                int totalSent = allSuccessEmails.size();
-                var schoolNames = new java.util.LinkedHashSet<String>();
-                schoolNames.addAll(signupCount.keySet());
-                schoolNames.addAll(successBySchool.keySet());
-                var bySchool = schoolNames.stream().map(school -> new SchoolStatView(school,
-                        signupCount.getOrDefault(school, 0),
-                        successBySchool.getOrDefault(school, 0)))
-                    .sorted(java.util.Comparator.<SchoolStatView, String>comparing(SchoolStatView::school))
-                    .toList();
-                return new StatsView(totalSent, totalFailed, records.size(), days, users, bySchool);
-            })
+        // 双表流式累计，不再一次性 collectList 全部报名与发送记录，降低大表时内存峰值
+        var acc = new SendStatsAccumulator();
+        return extensionClient.listAll(Signup.class, null, Sort.unsorted())
+            .doOnNext(acc::addSignup)
+            .thenMany(extensionClient.listAll(SendRecord.class, null, Sort.unsorted()))
+            .doOnNext(acc::addRecord)
+            .then(Mono.fromSupplier(acc::view))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view));
+    }
+
+    /** 发信统计流式累加器：结构与原先 collectList 后计算的口径完全一致。 */
+    private static final class SendStatsAccumulator {
+        private final java.util.Map<String, Integer> byDay = new java.util.LinkedHashMap<>();
+        private final java.util.Map<String, Integer> byUser = new java.util.LinkedHashMap<>();
+        private final java.util.Map<String, String> emailSchool = new java.util.LinkedHashMap<>();
+        private final java.util.Map<String, Integer> signupCount = new java.util.LinkedHashMap<>();
+        private final java.util.Map<String, java.util.Set<String>> successEmailsBySchool =
+            new java.util.LinkedHashMap<>();
+        private final java.util.Set<String> allSuccessEmails = new java.util.HashSet<>();
+        private int totalFailed;
+        private int totalRecords;
+
+        void addSignup(Signup signup) {
+            var spec = signup.getSpec();
+            if (spec == null) return;
+            var school = nz(spec.getSchool());
+            if (school.isEmpty()) return;
+            signupCount.merge(school, 1, Integer::sum);
+            var email = lower(spec.getEmail());
+            if (!email.isEmpty()) emailSchool.putIfAbsent(email, school);
+        }
+
+        void addRecord(SendRecord record) {
+            var s = record.getSpec();
+            if (s == null) return;
+            totalRecords++;
+            if (s.isSuccess()) {
+                var email = lower(s.getEmail());
+                if (!email.isEmpty()) allSuccessEmails.add(email);
+                var school = nz(s.getSchool());
+                if (school.isEmpty()) school = emailSchool.getOrDefault(email, "");
+                if (!school.isEmpty() && !email.isEmpty()) {
+                    successEmailsBySchool.computeIfAbsent(school, k -> new java.util.HashSet<>())
+                        .add(email);
+                }
+                var day = s.getSentAt() == null || s.getSentAt().length() < 10
+                    ? "" : s.getSentAt().substring(0, 10);
+                byDay.merge(day, 1, Integer::sum);
+                var key = nz(s.getNickname()) + " <" + nz(s.getEmail()) + ">";
+                byUser.merge(key, 1, Integer::sum);
+            } else {
+                totalFailed++;
+            }
+        }
+
+        StatsView view() {
+            var days = byDay.entrySet().stream()
+                .sorted(java.util.Comparator.<java.util.Map.Entry<String, Integer>, String>comparing(
+                    e -> e.getKey()).reversed())
+                .map(e -> new DayStat(e.getKey(), e.getValue()))
+                .toList();
+            var users = byUser.entrySet().stream()
+                .sorted(java.util.Comparator.<java.util.Map.Entry<String, Integer>, Integer>comparing(
+                    e -> e.getValue()).reversed())
+                .map(e -> new UserStat(e.getKey(), e.getValue()))
+                .toList();
+            var successBySchool = new java.util.LinkedHashMap<String, Integer>();
+            successEmailsBySchool.forEach((k, v) -> successBySchool.put(k, v.size()));
+            int totalSent = allSuccessEmails.size();
+            var schoolNames = new java.util.LinkedHashSet<String>();
+            schoolNames.addAll(signupCount.keySet());
+            schoolNames.addAll(successBySchool.keySet());
+            var bySchool = schoolNames.stream().map(school -> new SchoolStatView(school,
+                    signupCount.getOrDefault(school, 0),
+                    successBySchool.getOrDefault(school, 0)))
+                .sorted(java.util.Comparator.<SchoolStatView, String>comparing(SchoolStatView::school))
+                .toList();
+            return new StatsView(totalSent, totalFailed, totalRecords, days, users, bySchool);
+        }
     }
 
     /* ---------- 退订名单 ---------- */
 
     private Mono<ServerResponse> listUnsubscribes(ServerRequest request) {
-        return extensionClient.listAll(Unsubscribe.class, null, null)
+        return extensionClient.listAll(Unsubscribe.class, null, Sort.unsorted())
             .filter(u -> u.getSpec() != null && !nz(u.getSpec().getEmail()).isBlank())
             .map(u -> {
                 var s = u.getSpec();
@@ -1356,7 +1339,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 if (email.isEmpty()) {
                     return Mono.just(false);
                 }
-                return extensionClient.listAll(Unsubscribe.class, null, null)
+                return extensionClient.listAll(Unsubscribe.class, null, Sort.unsorted())
                     .filter(u -> u.getSpec() != null
                         && email.equals(nz(u.getSpec().getEmail()).trim().toLowerCase(java.util.Locale.ROOT)))
                     .collectList()

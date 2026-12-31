@@ -49,22 +49,21 @@ public class HaloMailService {
     private final MailboxCleanupService mailboxCleanupService;
 
     /**
-     * @return true=已由插件通过 Halo 的邮箱配置发出；false=配置不可用或投递失败，
-     *         调用方可以继续回退通知中心
+     * @return 四态结果：已发送 / 未配置 / 确认未投递（可回退）/ 结果未知（禁止换通道重发）
      */
-    public Mono<Boolean> send(String to, String subject, String htmlBody) {
+    public Mono<MailOutcome> send(String to, String subject, String htmlBody) {
         return client.fetch(Secret.class, SECRET_NAME)
             .flatMap(secret -> {
                 var raw = rawConfig(secret);
                 if (raw == null || raw.isBlank()) {
-                    return Mono.just(false);
+                    return Mono.just(MailOutcome.NOT_CONFIGURED);
                 }
                 JsonNode cfg;
                 try {
                     cfg = MAPPER.readTree(raw);
                 } catch (Exception e) {
                     log.warn("解析 Halo 邮件配置失败: {}", e.toString());
-                    return Mono.just(false);
+                    return Mono.just(MailOutcome.NOT_CONFIGURED);
                 }
                 JsonNode root = cfg.path("enabled").asBoolean(true) ? cfg : cfg.path("email");
                 JsonNode sender = root.path("sender");
@@ -77,7 +76,7 @@ public class HaloMailService {
                 var port = sender.path("port").asInt(0);
                 if (isBlank(host) || isBlank(user) || isBlank(password) || port <= 0
                     || !sender.path("enable").asBoolean(true)) {
-                    return Mono.just(false);
+                    return Mono.just(MailOutcome.NOT_CONFIGURED);
                 }
                 var address = isBlank(from) ? user : from;
                 var cleanupAccount = systemAccountOf(host, user, password);
@@ -90,16 +89,18 @@ public class HaloMailService {
                             doSend(host, port, user, password, address, display,
                                 encryption, to, subject, htmlBody, large));
                         mailboxCleanupService.noteSent(cleanupAccount, estimateBytes);
-                        return true;
+                        return MailOutcome.SENT;
                     })
                     .subscribeOn(Schedulers.boundedElastic())
                     .timeout(large ? SmtpMailService.LARGE_SEND_TIMEOUT : SEND_TIMEOUT)
                     .onErrorResume(error -> {
                         log.warn("使用 Halo 邮箱配置发信失败: {}", error.toString());
-                        return Mono.just(false);
+                        return Mono.just(MailOutcome.fromError(error));
                     }));
             })
-            .defaultIfEmpty(false);
+            .defaultIfEmpty(MailOutcome.NOT_CONFIGURED)
+            .onErrorResume(error -> "ExtensionNotFoundException".equals(error.getClass().getSimpleName())
+                ? Mono.just(MailOutcome.NOT_CONFIGURED) : Mono.error(error));
     }
 
     /**

@@ -12,6 +12,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
+import org.springframework.data.domain.Sort;
 
 /** 退订令牌、退订排除、交换分发规则与占位符替换回归。 */
 class UnsubscribeAndDistributionTest {
@@ -21,7 +22,9 @@ class UnsubscribeAndDistributionTest {
         var client = mock(ReactiveExtensionClient.class);
         var setting = mock(GoodnightSetting.class);
         when(setting.get()).thenReturn(Mono.just(GoodnightSetting.defaults()));
-        var service = new UnsubscribeService(client, setting);
+        var secretStore = mock(GoodnightSecretStore.class);
+        when(secretStore.get()).thenReturn(Mono.just("test-secret-for-unsubscribe-32bytes-minimum"));
+        var service = new UnsubscribeService(client, setting, secretStore);
 
         var token = service.token(" Zhang@QQ.com ").block();
         assertNotNull(token);
@@ -87,8 +90,10 @@ class UnsubscribeAndDistributionTest {
         var spec = new Unsubscribe.UnsubscribeSpec();
         spec.setEmail(" Gone@QQ.com ");
         record.setSpec(spec);
-        when(client.listAll(eq(Unsubscribe.class), isNull(), isNull())).thenReturn(Flux.just(record));
-        var service = new UnsubscribeService(client, setting);
+        when(client.listAll(eq(Unsubscribe.class), isNull(), eq(Sort.unsorted()))).thenReturn(Flux.just(record));
+        var secretStore = mock(GoodnightSecretStore.class);
+        when(secretStore.get()).thenReturn(Mono.just("test-secret-for-unsubscribe-32bytes-minimum"));
+        var service = new UnsubscribeService(client, setting, secretStore);
         assertTrue(Boolean.TRUE.equals(service.isUnsubscribed("gone@qq.com").block()));
         assertFalse(Boolean.TRUE.equals(service.isUnsubscribed("other@qq.com").block()));
         assertFalse(Boolean.TRUE.equals(service.isUnsubscribed(" ").block()));
@@ -99,7 +104,7 @@ class UnsubscribeAndDistributionTest {
         var ok = signup("s1", "keep@qq.com");
         var gone = signup("s2", "gone@qq.com");
         var reactive = mock(ReactiveExtensionClient.class);
-        when(reactive.listAll(eq(Signup.class), isNull(), isNull()))
+        when(reactive.listAll(eq(Signup.class), isNull(), eq(Sort.unsorted())))
             .thenReturn(Flux.just(ok, gone));
         var client = mock(run.halo.app.extension.ExtensionClient.class);
         when(client.fetch(Signup.class, "s1")).thenReturn(java.util.Optional.of(ok));

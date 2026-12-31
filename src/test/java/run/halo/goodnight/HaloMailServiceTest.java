@@ -146,10 +146,10 @@ class HaloMailServiceTest {
             when(cleanup.prepareSend(any(), anyLong())).thenReturn(Mono.empty());
 
             var service = new HaloMailService(clientWithSecret(smtp.port()), cleanup);
-            Boolean ok = service.send("student@qq.com", "晚安测试 ✦ 今晚好梦", "<p>晚安</p>")
+            MailOutcome ok = service.send("student@qq.com", "晚安测试 ✦ 今晚好梦", "<p>晚安</p>")
                 .block(Duration.ofSeconds(20));
 
-            assertThat(ok).isTrue();
+            assertThat(ok).isEqualTo(MailOutcome.SENT);
             // 等待异步连接收尾（DATA 已落盘后才返回 true，这里只做断言）
             assertThat(smtp.rcptTo).anyMatch(s -> s.contains("student@qq.com"));
             assertThat(smtp.messages).hasSize(1);
@@ -174,10 +174,10 @@ class HaloMailServiceTest {
             assertThat(expected).isGreaterThan(SmtpMailService.LARGE_MAIL_ESTIMATE_BYTES);
 
             var service = new HaloMailService(clientWithSecret(smtp.port()), cleanup);
-            Boolean ok = service.send("student2@qq.com", "最后一晚", html)
+            MailOutcome ok = service.send("student2@qq.com", "最后一晚", html)
                 .block(Duration.ofSeconds(60));
 
-            assertThat(ok).isTrue();
+            assertThat(ok).isEqualTo(MailOutcome.SENT);
             assertThat(smtp.rcptTo).anyMatch(s -> s.contains("student2@qq.com"));
             verify(cleanup, times(1)).prepareSend(any(), eq(expected));
             verify(cleanup, times(1)).noteSent(any(), eq(expected));
@@ -192,6 +192,7 @@ class HaloMailServiceTest {
         var cleanup = mock(MailboxCleanupService.class);
         var service = new HaloMailService(client, cleanup);
 
-        assertThat(service.send("a@b.com", "t", "<p>x</p>").block()).isFalse();
+        assertThat(service.send("a@b.com", "t", "<p>x</p>").block())
+            .isEqualTo(MailOutcome.NOT_CONFIGURED);
     }
 }

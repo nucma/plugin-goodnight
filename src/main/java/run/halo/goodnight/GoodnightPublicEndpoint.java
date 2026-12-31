@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.data.domain.Sort;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.server.RouterFunction;
@@ -72,6 +73,9 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
     static final int SCHOOL_MAX = 120;
     static final int WALL_MAX = 120;
 
+    /** 配置/密钥读取失败时的统一提示（fail-closed：宁可暂时拒绝也不放开限制）。 */
+    static final String CONFIG_UNAVAILABLE_MESSAGE = "系统配置暂时不可用，请稍后再试或联系管理员";
+
     /** 同一 IP 每分钟最多提交 5 次（含发码），防刷。 */
     static final RateLimiterConfig RATE_CONFIG = RateLimiterConfig.custom()
         .limitForPeriod(5)
@@ -86,6 +90,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
     private final UnsubscribeService unsubscribeService;
     private final IpLocationService ipLocationService;
     private final SignupReceiptMailService receiptMailService;
+    private final GoodnightSecretStore secretStore;
 
     @Override
     public RouterFunction<ServerResponse> endpoint() {
@@ -149,46 +154,57 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
 
     /** 公开配置：下发白名单、开关与名额余量，不含任何隐私信息（不回显报名者邮箱/设备）。 */
     private Mono<ServerResponse> getConfig(ServerRequest request) {
-        return Mono.zip(setting.get(),
-                client.listAll(Signup.class, null, null).collectList())
-            .map(tuple -> {
-                var cfg = tuple.getT1();
-                var signups = tuple.getT2();
+        return withRateLimit(request, setting.get()
+            .flatMap(cfg -> {
                 var allowed = cfg.getAllowedSchools() == null
                     ? List.<String>of() : cfg.getAllowedSchools();
-                var totalUsed = signups.size();
-                var perSchoolUsed = new java.util.HashMap<String, Integer>();
-                for (var s : signups) {
-                    if (s.getSpec() != null && s.getSpec().getSchool() != null) {
-                        perSchoolUsed.merge(s.getSpec().getSchool(), 1, Integer::sum);
-                    }
+                // 名额与余量用服务端 countBy 计数，不再全量拉取报名者进内存
+                var totalMono = client.countBy(Signup.class, null).defaultIfEmpty(0L);
+                var schoolKeys = new java.util.LinkedHashSet<String>(allowed);
+                if (cfg.getSchoolQuotas() != null) {
+                    schoolKeys.addAll(cfg.getSchoolQuotas().keySet());
                 }
-                var windowError = signupWindowError(cfg);
-                return new ConfigView(cfg.isSignupOpen() && windowError == null, allowed, notBlank(
-                        cfg.getNotAllowedMessage(),
-                        "您在的学校未参与，请联系您学校的校墙加入！"),
-                    cfg.getTotalQuota(), totalUsed, cfg.getPerSchoolQuota(), perSchoolUsed,
-                    GoodnightTexts.merge(cfg.getTexts()),
-                    isPerSchool(cfg) ? "perSchool" : "total",
-                    cfg.getSchoolQuotas() == null ? Map.<String, Integer>of() : cfg.getSchoolQuotas(),
-                    notBlank(cfg.getQuotaFullMessage(), "本次晚安计划报名名额已满，感谢你的热情支持！"),
-                    notBlank(cfg.getSchoolQuotaFullMessage(),
-                        "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。"),
-                    nz(cfg.getSignupStartAt()), nz(cfg.getSignupEndAt()),
-                    windowError == null ? "" : windowError,
-                    signupState(cfg),
-                    Math.max(8, Math.min(120, cfg.getMarqueeDuration())));
+                var perSchoolMono = reactor.core.publisher.Flux.fromIterable(schoolKeys)
+                    .filter(school -> school != null && !school.isBlank())
+                    .flatMap(school -> countBy("spec.school", school)
+                        .map(n -> Map.entry(school, n.intValue()))
+                        .defaultIfEmpty(Map.entry(school, 0)), 4)
+                    .collectMap(Map.Entry::getKey, Map.Entry::getValue);
+                return Mono.zip(totalMono, perSchoolMono)
+                    .map(tuple -> {
+                        var totalUsed = (int) Math.min((long) Integer.MAX_VALUE, tuple.getT1());
+                        var perSchoolUsed = tuple.getT2();
+                        var windowError = signupWindowError(cfg);
+                        return new ConfigView(cfg.isSignupOpen() && windowError == null, allowed, notBlank(
+                                cfg.getNotAllowedMessage(),
+                                "您在的学校未参与，请联系您学校的校墙加入！"),
+                            cfg.getTotalQuota(), totalUsed, cfg.getPerSchoolQuota(),
+                            perSchoolUsed == null ? Map.<String, Integer>of() : perSchoolUsed,
+                            GoodnightTexts.merge(cfg.getTexts()),
+                            isPerSchool(cfg) ? "perSchool" : "total",
+                            cfg.getSchoolQuotas() == null ? Map.<String, Integer>of() : cfg.getSchoolQuotas(),
+                            notBlank(cfg.getQuotaFullMessage(), "本次晚安计划报名名额已满，感谢你的热情支持！"),
+                            notBlank(cfg.getSchoolQuotaFullMessage(),
+                                "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。"),
+                            nz(cfg.getSignupStartAt()), nz(cfg.getSignupEndAt()),
+                            windowError == null ? "" : windowError,
+                            signupState(cfg),
+                            Math.max(8, Math.min(120, cfg.getMarqueeDuration())));
+                    });
             })
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
+            .onErrorResume(TooManyRequestsException.class, e -> ServerResponse.status(429)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())))
             .onErrorResume(error -> ServerResponse.ok()
                 .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(new ConfigView(true, List.of(),
+                .bodyValue(new ConfigView(false, List.of(),
                     "您在的学校未参与，请联系您学校的校墙加入！", 0, 0, 0, Map.of(),
                     GoodnightTexts.defaults(), "total", Map.of(),
                     "本次晚安计划报名名额已满，感谢你的热情支持！",
                     "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。",
-                    "", "", "", "open", 24)));
+                    "", "", "", "closed", 24))));
     }
 
     private Mono<ServerResponse> sendCode(ServerRequest request) {
@@ -229,29 +245,32 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 .bodyValue(new ErrorResponse(e.getMessage())));
     }
 
+    /** 报名写入互斥：名额/重复邮箱/设备去重检查与落库必须串行，防止并发超名额或重复登记。 */
+    private static final ReactiveMutex SIGNUP_MUTEX = new ReactiveMutex();
+
     private Mono<ServerResponse> createSignup(ServerRequest request) {
         return withRateLimit(request, request.bodyToMono(SignupRequest.class)
             .flatMap(this::ensureSignupOpen)
             .flatMap(this::validateFields)
             .flatMap(body -> ensureSchoolAllowed(body, request))
-            .flatMap(body -> ensureNotDuplicate(body).thenReturn(body))
-            .flatMap(body -> ensureDeviceAllowed(body).thenReturn(body))
-            .flatMap(body -> ensureQuotaAvailable(body).thenReturn(body))
-            .flatMap(this::verifyCode)
-            .flatMap(body -> {
-                var ip = clientIp(request);
-                // 报名落库不等待外部 IP 归属地查询：先以空省市落库，查询成功后异步补全，
-                // 避免 ip-api.com 超时（3 秒）把「填完验证码自动提交」拖成长时间验证中。
-                return client.create(toEntity(body, ip, "", ""))
-                    .doOnNext(signup -> {
-                        enrichLocation(signup, ip);
-                        // 报名成功回执邮件：在独立线程异步派发、失败不影响报名（服务内也会吞掉异常）。
-                        Mono.defer(() -> receiptMailService.send(signup))
-                            .subscribeOn(Schedulers.boundedElastic())
-                            .subscribe(ignored -> { }, error ->
-                                log.warn("报名回执邮件派发失败（不影响报名）: {}", error.toString()));
-                    });
-            })
+            .flatMap(body -> SIGNUP_MUTEX.withLock(() -> ensureNotDuplicate(body).thenReturn(body)
+                .flatMap(b -> ensureDeviceAllowed(b).thenReturn(b))
+                .flatMap(b -> ensureQuotaAvailable(b).thenReturn(b))
+                .flatMap(this::verifyCode)
+                .flatMap(b -> {
+                    var ip = clientIp(request);
+                    // 报名落库不等待外部 IP 归属地查询：先以空省市落库，查询成功后异步补全，
+                    // 避免 ip-api.com 超时（3 秒）把「填完验证码自动提交」拖成长时间验证中。
+                    return client.create(toEntity(b, ip, "", ""))
+                        .doOnNext(signup -> {
+                            enrichLocation(signup, ip);
+                            // 报名成功回执邮件：在独立线程异步派发、失败不影响报名（服务内也会吞掉异常）。
+                            Mono.defer(() -> receiptMailService.send(signup))
+                                .subscribeOn(Schedulers.boundedElastic())
+                                .subscribe(ignored -> { }, error ->
+                                    log.warn("报名回执邮件派发失败（不影响报名）: {}", error.toString()));
+                        });
+                })))
             // 提交提速：只走服务端 countBy 拿总数，不再把全量 Signup 拉到内存算名次。
             .flatMap(signup -> client.countBy(Signup.class, null)
                 .map(n -> {
@@ -319,7 +338,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
      * 不提示通用邮箱后缀，减少输入负担。只回域名、不回具体邮箱，且限流。
      */
     private Mono<ServerResponse> getRegisteredDomains(ServerRequest request) {
-        return withRateLimit(request, client.listAll(Signup.class, null, null)
+        return withRateLimit(request, client.listAll(Signup.class, null, Sort.unsorted())
             .mapNotNull(signup -> {
                 var email = normalizeEmail(signup.getSpec() == null ? "" : signup.getSpec().getEmail());
                 var at = email.lastIndexOf('@');
@@ -401,8 +420,9 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             }
             return true;
         }).flatMap(ok -> findMySignup(email))
-            .flatMap(signup -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(new WishView(nz(signup.getSpec().getWish()), beforeWishWindowClose())))
+            .flatMap(signup -> beforeWishWindowClose().flatMap(open ->
+                ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new WishView(nz(signup.getSpec().getWish()), open))))
             .switchIfEmpty(ServerResponse.status(404).contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorResponse("该邮箱没有报名记录")))
             .onErrorResume(IllegalArgumentException.class, e -> badRequest(e.getMessage()))
@@ -467,7 +487,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
     /** 按邮箱定位本人报名记录（邮箱已归一）。找不到返回 empty。 */
     private Mono<Signup> findMySignup(String email) {
         var options = ListOptions.builder().andQuery(equal("spec.email", normalizeEmail(email))).build();
-        return client.listAll(Signup.class, options, null).next();
+        return client.listAll(Signup.class, options, Sort.unsorted()).next();
     }
 
     /** 退订前确认该邮箱仍在报名名单里：后台删除报名后，旧邮件里的退订按钮不应再可操作。 */
@@ -475,10 +495,12 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         return findMySignup(email).hasElement();
     }
 
-    /** 报名窗口是否仍开放（用于前端决定是否展示"修改"入口）。 */
-    private boolean beforeWishWindowClose() {
-        var cfg = setting.get().block();
-        return cfg == null || cfg.isSignupOpen() && signupWindowError(cfg) == null;
+    /** 报名窗口是否仍开放（用于前端决定是否展示"修改"入口）；全程非阻塞，不在响应链上 block。 */
+    private Mono<Boolean> beforeWishWindowClose() {
+        return setting.get()
+            .map(cfg -> cfg == null || cfg.isSignupOpen() && signupWindowError(cfg) == null)
+            .defaultIfEmpty(true)
+            .onErrorReturn(false);
     }
 
     private static Mono<ServerResponse> badRequest(String message) {
@@ -489,6 +511,9 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
     /** 校墙白名单准入：名单为空表示不限制；非空时学校全称必须精确命中。 */
     private Mono<SignupRequest> ensureSchoolAllowed(SignupRequest body, ServerRequest request) {
         return setting.get().flatMap(cfg -> {
+            if (cfg.isConfigUnavailable()) {
+                return Mono.<SignupRequest>error(new SignupClosedException(CONFIG_UNAVAILABLE_MESSAGE));
+            }
             var allowed = cfg.getAllowedSchools();
             if (allowed == null || allowed.isEmpty()) {
                 return Mono.just(body); // 未配置名单时不限制
@@ -508,6 +533,9 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
     private Mono<SignupRequest> ensureSignupOpen(SignupRequest body) {
         return setting.get()
             .flatMap(cfg -> {
+                if (cfg.isConfigUnavailable()) {
+                    return Mono.<SignupRequest>error(new SignupClosedException(CONFIG_UNAVAILABLE_MESSAGE));
+                }
                 var error = cfg.isSignupOpen() ? signupWindowError(cfg) : "报名暂未开放，请稍后再来";
                 return error == null
                     ? Mono.just(body)
@@ -641,9 +669,9 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         for (int i = 0; i < 4; i++) {
             code.append(CAPTCHA_ALPHABET.charAt(CAPTCHA_RANDOM.nextInt(CAPTCHA_ALPHABET.length())));
         }
-        return setting.get().flatMap(cfg -> {
+        return secretStore.get().flatMap(secret -> {
             var expiry = String.valueOf(Instant.now().getEpochSecond() + CAPTCHA_TTL_SECONDS);
-            var token = expiry + "." + waitlistSign(code.toString() + "|" + expiry, cfg);
+            var token = expiry + "." + waitlistSign(code.toString() + "|" + expiry, secret);
             return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new CaptchaView(token, captchaSvg(code.toString())));
         });
@@ -682,7 +710,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
     private Mono<ServerResponse> registerWaitlist(String normalized) {
         var options = ListOptions.builder()
             .andQuery(equal("spec.email", normalized)).build();
-        return client.listAll(GoodnightWaitlist.class, options, null).collectList()
+        return client.listAll(GoodnightWaitlist.class, options, Sort.unsorted()).collectList()
             .flatMap(existing -> {
                 if (!existing.isEmpty()) {
                     return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
@@ -716,19 +744,20 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             if (expiry < Instant.now().getEpochSecond()) {
                 return Mono.just(false);
             }
-            return setting.get().map(cfg -> {
-                var expected = waitlistSign(answer + "|" + parts[0], cfg);
-                return MessageDigest.isEqual(expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                    parts[1].getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            });
+            return secretStore.get()
+                .map(secret -> {
+                    var expected = waitlistSign(answer + "|" + parts[0], secret);
+                    return MessageDigest.isEqual(expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        parts[1].getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                })
+                .defaultIfEmpty(false)
+                .onErrorReturn(false);
         } catch (NumberFormatException e) {
             return Mono.just(false);
         }
     }
 
-    private static String waitlistSign(String payload, GoodnightSetting.BasicConfig cfg) {
-        var secret = cfg.getUnsubscribeSecret() == null || cfg.getUnsubscribeSecret().isBlank()
-            ? "nucma-goodnight-waitlist-2026" : cfg.getUnsubscribeSecret();
+    private static String waitlistSign(String payload, String secret) {
         try {
             var mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(secret.getBytes(java.nio.charset.StandardCharsets.UTF_8), "HmacSHA256"));
@@ -825,8 +854,35 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
      * 若转成异常往外抛，它会落在各端点 onErrorResume 的外层而无法被捕获，最终冒泡成 500，
      * 前端只能显示兜底的「发送失败」，用户误以为邮件系统坏了（实际只是点太快）。
      */
+    /** 记住每个限流器的最近访问时间，超过上限时清理，避免大量伪造 IP 把惰性注册表撑爆。 */
+    private static final int MAX_RATE_LIMITERS = 2000;
+    private final java.util.Map<String, Long> limiterSeen = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private void pruneRateLimiters(String current) {
+        long now = System.currentTimeMillis();
+        limiterSeen.put(current, now);
+        if (limiterSeen.size() <= MAX_RATE_LIMITERS) return;
+        long cutoff = now - 10 * 60_000L;
+        limiterSeen.entrySet().removeIf(entry -> {
+            if (entry.getValue() < cutoff && !current.equals(entry.getKey())) {
+                rateLimiterRegistry.remove(entry.getKey());
+                return true;
+            }
+            return false;
+        });
+        if (limiterSeen.size() > MAX_RATE_LIMITERS) {
+            for (var key : new java.util.ArrayList<>(limiterSeen.keySet())) {
+                if (!current.equals(key)) {
+                    rateLimiterRegistry.remove(key);
+                    limiterSeen.remove(key);
+                }
+            }
+        }
+    }
+
     private Mono<ServerResponse> withRateLimit(ServerRequest request, Mono<ServerResponse> source) {
         var name = "goodnight-ip-" + clientIp(request);
+        pruneRateLimiters(name);
         RateLimiter limiter = rateLimiterRegistry.rateLimiter(name, RATE_CONFIG);
         return source.transformDeferred(RateLimiterOperator.of(limiter))
             .onErrorResume(io.github.resilience4j.ratelimiter.RequestNotPermitted.class,
@@ -890,7 +946,9 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                         .flatMap(cfg -> unsubscribeService.isUnsubscribed(resolved)
                             .map(already -> already
                                 ? unsubscribeDoneHtml(cfg, resolved)
-                                : unsubscribeHtml(cfg, resolved, payload)))
+                                : unsubscribeHtml(cfg, resolved, payload))
+                            .onErrorResume(error -> Mono.just(errorPage("退订服务暂不可用",
+                                "暂时无法确认退订状态，请稍后重试。"))))
                         .defaultIfEmpty(errorPage("退订页面暂不可用", "请稍后重试。"))
                         .flatMap(html -> ServerResponse.ok().contentType(MediaType.TEXT_HTML).bodyValue(html));
                 });
@@ -913,7 +971,9 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                         .flatMap(cfg -> unsubscribeService.isUnsubscribed(email)
                             .map(already -> already
                                 ? unsubscribeDoneHtml(cfg, email)
-                                : unsubscribeHtml(cfg, email, payload)))
+                                : unsubscribeHtml(cfg, email, payload))
+                            .onErrorResume(error -> Mono.just(errorPage("退订服务暂不可用",
+                                "暂时无法确认退订状态，请稍后重试。"))))
                         .defaultIfEmpty(errorPage("退订页面暂不可用", "请稍后重试。"))
                         .flatMap(html -> ServerResponse.ok().contentType(MediaType.TEXT_HTML).bodyValue(html));
                 });

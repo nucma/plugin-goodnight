@@ -11,6 +11,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.domain.Sort;
 import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
 import org.springframework.web.server.ServerWebExchange;
@@ -43,7 +44,8 @@ class GoodnightPublicEndpointGuardTest {
             GoodnightSetting setting, VerificationCodeService codeService,
             UnsubscribeService unsubscribe) {
         return new GoodnightPublicEndpoint(client, setting, codeService, permissiveRegistry(),
-            unsubscribe, mock(IpLocationService.class), mock(SignupReceiptMailService.class));
+            unsubscribe, mock(IpLocationService.class), mock(SignupReceiptMailService.class),
+            mock(GoodnightSecretStore.class));
     }
 
     private static ServerRequest rateLimitedRequest() {
@@ -131,7 +133,7 @@ class GoodnightPublicEndpointGuardTest {
         var endpoint = endpoint(client, setting, codes, mock(UnsubscribeService.class));
 
         var signup = signup("s-1", "x@qq.com");
-        when(client.listAll(eq(Signup.class), any(ListOptions.class), isNull()))
+        when(client.listAll(eq(Signup.class), any(ListOptions.class), eq(Sort.unsorted())))
             .thenReturn(Flux.just(signup));
         when(client.update(signup)).thenReturn(Mono.just(signup));
 
@@ -152,7 +154,7 @@ class GoodnightPublicEndpointGuardTest {
     @Test
     void 修改寄语报名记录已删除返回404且不消费验证码() throws Exception {
         var client = mock(ReactiveExtensionClient.class);
-        when(client.listAll(eq(Signup.class), any(ListOptions.class), isNull()))
+        when(client.listAll(eq(Signup.class), any(ListOptions.class), eq(Sort.unsorted())))
             .thenReturn(Flux.empty());
         var setting = mock(GoodnightSetting.class);
         when(setting.get()).thenReturn(Mono.just(GoodnightSetting.defaults()));
@@ -177,7 +179,7 @@ class GoodnightPublicEndpointGuardTest {
     void 修改寄语验证码错误时不更新记录且返回400() throws Exception {
         var client = mock(ReactiveExtensionClient.class);
         var signup = signup("s-kept", "wrong-code@qq.com");
-        when(client.listAll(eq(Signup.class), any(ListOptions.class), isNull()))
+        when(client.listAll(eq(Signup.class), any(ListOptions.class), eq(Sort.unsorted())))
             .thenReturn(Flux.just(signup));
         var setting = mock(GoodnightSetting.class);
         when(setting.get()).thenReturn(Mono.just(GoodnightSetting.defaults()));
@@ -200,7 +202,7 @@ class GoodnightPublicEndpointGuardTest {
     @Test
     void 退订提交时报名已删除不落退订记录() throws Exception {
         var client = mock(ReactiveExtensionClient.class);
-        when(client.listAll(eq(Signup.class), any(ListOptions.class), isNull()))
+        when(client.listAll(eq(Signup.class), any(ListOptions.class), eq(Sort.unsorted())))
             .thenReturn(Flux.empty());
         var unsubscribe = mock(UnsubscribeService.class);
         when(unsubscribe.resolveEmail("key-gone")).thenReturn(Mono.just("gone@qq.com"));
@@ -220,7 +222,7 @@ class GoodnightPublicEndpointGuardTest {
     void 退订提交时报名仍存在正常落库() throws Exception {
         var client = mock(ReactiveExtensionClient.class);
         var signup = signup("s-keep", "keep@qq.com");
-        when(client.listAll(eq(Signup.class), any(ListOptions.class), isNull()))
+        when(client.listAll(eq(Signup.class), any(ListOptions.class), eq(Sort.unsorted())))
             .thenReturn(Flux.just(signup));
         var unsubscribe = mock(UnsubscribeService.class);
         when(unsubscribe.resolveEmail("key-keep")).thenReturn(Mono.just("keep@qq.com"));

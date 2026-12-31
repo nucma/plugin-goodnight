@@ -118,6 +118,9 @@ public class EvaluationEndpoint implements CustomEndpoint {
                 .contentType(MediaType.APPLICATION_JSON).bodyValue(data)));
     }
 
+    /** 评价次数检查与落库串行化，防止并发同时通过上限检查。 */
+    private static final ReactiveMutex EVAL_MUTEX = new ReactiveMutex();
+
     private Mono<ServerResponse> submit(ServerRequest request) {
         var ip = ClientIpUtils.of(request);
         return withRateLimit(request, formStore.get()
@@ -129,33 +132,38 @@ public class EvaluationEndpoint implements CustomEndpoint {
                     } catch (IllegalArgumentException ex) {
                         return badRequest(ex.getMessage());
                     }
-                    return service.limitReached(cfg, ip, valid.deviceId())
-                        .flatMap(reached -> {
-                            if (reached) {
-                                return ServerResponse.status(400).contentType(MediaType.APPLICATION_JSON)
-                                    .bodyValue(new ErrorResponse(service.limitMessage(cfg, valid.deviceId())));
-                            }
-                            return ipLocationService.locate(ip)
-                                .defaultIfEmpty(new IpLocationService.Location("", ""))
-                                .flatMap(loc -> service.currentGroupId().flatMap(groupId -> {
-                                    var entity = service.toEntity(valid, cfg, ip,
-                                        loc == null ? "" : loc.province(), loc == null ? "" : loc.city(),
-                                        groupId);
-                                    return Mono.defer(() -> service.persist(entity))
-                                        .flatMap(saved -> {
-                                            var view = EvaluationService.view(saved);
-                                            var receipt = new LinkedHashMap<String, Object>();
-                                            receipt.put("id", view.get("id"));
-                                            receipt.put("compositeScore", view.get("compositeScore"));
-                                            receipt.put("scoreParts", view.get("scoreParts"));
-                                            receipt.put("createdAt", view.get("createdAt"));
-                                            receipt.put("groupId", view.get("groupId"));
-                                            receipt.put("message", cfg.text("receiptThanks"));
-                                            return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                                                .bodyValue(receipt);
-                                        });
-                                }));
-                        });
+                    // 归属地查询放在锁外，避免外部网络耗时拖长临界区
+                    return ipLocationService.locate(ip)
+                        .defaultIfEmpty(new IpLocationService.Location("", ""))
+                        .flatMap(loc -> EVAL_MUTEX.withLock(() ->
+                            service.limitReached(cfg, ip, valid.deviceId())
+                                .flatMap(reached -> {
+                                    if (reached) {
+                                        return ServerResponse.status(400)
+                                            .contentType(MediaType.APPLICATION_JSON)
+                                            .bodyValue(new ErrorResponse(
+                                                service.limitMessage(cfg, valid.deviceId())));
+                                    }
+                                    return service.currentGroupId().flatMap(groupId -> {
+                                        var entity = service.toEntity(valid, cfg, ip,
+                                            loc == null ? "" : loc.province(),
+                                            loc == null ? "" : loc.city(), groupId);
+                                        return Mono.defer(() -> service.persist(entity))
+                                            .flatMap(saved -> {
+                                                var view = EvaluationService.view(saved);
+                                                var receipt = new LinkedHashMap<String, Object>();
+                                                receipt.put("id", view.get("id"));
+                                                receipt.put("compositeScore", view.get("compositeScore"));
+                                                receipt.put("scoreParts", view.get("scoreParts"));
+                                                receipt.put("createdAt", view.get("createdAt"));
+                                                receipt.put("groupId", view.get("groupId"));
+                                                receipt.put("message", cfg.text("receiptThanks"));
+                                                return ServerResponse.ok()
+                                                    .contentType(MediaType.APPLICATION_JSON)
+                                                    .bodyValue(receipt);
+                                            });
+                                    });
+                                })));
                 })))
             .onErrorResume(IllegalArgumentException.class, e -> badRequest(e.getMessage()));
     }

@@ -12,6 +12,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.domain.Sort;
 import org.springframework.web.reactive.function.server.EntityResponse;
 import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
@@ -49,7 +50,7 @@ class GoodnightWishUpdateOrderTest {
             GoodnightSetting setting, VerificationCodeService codeService) {
         return new GoodnightPublicEndpoint(client, setting, codeService, permissiveRegistry(),
             mock(UnsubscribeService.class), mock(IpLocationService.class),
-            mock(SignupReceiptMailService.class));
+            mock(SignupReceiptMailService.class), mock(GoodnightSecretStore.class));
     }
 
     private static ServerRequest requestFor(GoodnightPublicEndpoint.WishUpdateRequest body) {
@@ -133,7 +134,7 @@ class GoodnightWishUpdateOrderTest {
     @Test
     void 报名记录缺失时返回404且不验码不更新() throws Exception {
         var client = mock(ReactiveExtensionClient.class);
-        when(client.listAll(eq(Signup.class), any(ListOptions.class), isNull()))
+        when(client.listAll(eq(Signup.class), any(ListOptions.class), eq(Sort.unsorted())))
             .thenReturn(Flux.empty());
         var setting = mock(GoodnightSetting.class);
         when(setting.get()).thenReturn(Mono.just(GoodnightSetting.defaults()));
@@ -146,7 +147,7 @@ class GoodnightWishUpdateOrderTest {
             new GoodnightPublicEndpoint.WishUpdateRequest(" X@QQ.com ", CODE, NEW_WISH)));
 
         assertEquals(404, response.statusCode().value(), "记录缺失应返回 404");
-        verify(client).listAll(eq(Signup.class), any(ListOptions.class), isNull());
+        verify(client).listAll(eq(Signup.class), any(ListOptions.class), eq(Sort.unsorted()));
         verify(codes, never()).verify(anyString(), anyString());
         verify(codes, never()).check(anyString(), anyString());
         verify(client, never()).update(any());
@@ -190,7 +191,7 @@ class GoodnightWishUpdateOrderTest {
         var endpoint = endpoint(client, setting, codes);
 
         var signup = signup("s-ok", EMAIL, "旧寄语");
-        when(client.listAll(eq(Signup.class), any(ListOptions.class), isNull()))
+        when(client.listAll(eq(Signup.class), any(ListOptions.class), eq(Sort.unsorted())))
             .thenReturn(Flux.just(signup));
         when(client.update(signup)).thenReturn(Mono.just(signup));
 
@@ -208,7 +209,7 @@ class GoodnightWishUpdateOrderTest {
 
         // 写入顺序：先查报名记录 → 再消费验证码 → 最后更新记录
         var order = inOrder(client, codes);
-        order.verify(client).listAll(eq(Signup.class), any(ListOptions.class), isNull());
+        order.verify(client).listAll(eq(Signup.class), any(ListOptions.class), eq(Sort.unsorted()));
         order.verify(codes).verify(EMAIL, CODE);
         order.verify(client).update(signup);
     }
@@ -223,7 +224,7 @@ class GoodnightWishUpdateOrderTest {
         var endpoint = endpoint(client, setting, codes);
 
         var signup = signup("s-bad-code", EMAIL, "旧寄语");
-        when(client.listAll(eq(Signup.class), any(ListOptions.class), isNull()))
+        when(client.listAll(eq(Signup.class), any(ListOptions.class), eq(Sort.unsorted())))
             .thenReturn(Flux.just(signup));
 
         var response = invoke(endpoint, requestFor(
@@ -246,7 +247,7 @@ class GoodnightWishUpdateOrderTest {
         when(codes.verify(EMAIL, CODE)).thenReturn(true);
         var endpoint = endpoint(client, setting, codes);
         var signup = signup("s-default-cfg", EMAIL, "旧寄语");
-        when(client.listAll(eq(Signup.class), any(ListOptions.class), isNull()))
+        when(client.listAll(eq(Signup.class), any(ListOptions.class), eq(Sort.unsorted())))
             .thenReturn(Flux.just(signup));
         when(client.update(signup)).thenReturn(Mono.just(signup));
 
@@ -267,7 +268,7 @@ class GoodnightWishUpdateOrderTest {
         when(codes.verify(EMAIL, CODE)).thenReturn(true);
         var endpoint = endpoint(client, setting, codes);
         var signup = signup("s-conflict", EMAIL, "旧寄语");
-        when(client.listAll(eq(Signup.class), any(ListOptions.class), isNull()))
+        when(client.listAll(eq(Signup.class), any(ListOptions.class), eq(Sort.unsorted())))
             .thenReturn(Flux.just(signup));
         when(client.update(signup)).thenReturn(Mono.error(new IllegalStateException("conflict")));
 

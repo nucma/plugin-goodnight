@@ -56,13 +56,13 @@ public class SmtpMailService {
      * @param subject  主题
      * @param htmlBody HTML 正文（原样发送）
      * @param school   报名学校全称，用于匹配发信账号；可为空
-     * @return true=已通过 SMTP 发出；false=未配置 SMTP，调用方应回退通知中心
+     * @return 四态结果：已发送 / 未配置 / 确认未投递（可回退）/ 结果未知（禁止换通道重发）
      */
-    public Mono<Boolean> sendOne(String to, String subject, String htmlBody, String school) {
+    public Mono<MailOutcome> sendOne(String to, String subject, String htmlBody, String school) {
         return setting.get().flatMap(cfg -> {
             var accounts = usableAccounts(cfg.getMailAccounts());
             if (!cfg.isSmtpEnabled() || accounts.isEmpty()) {
-                return Mono.just(false);
+                return Mono.just(MailOutcome.NOT_CONFIGURED);
             }
             var account = pickAccount(cfg, accounts, school);
             var estimateBytes = estimateMessageBytes(htmlBody);
@@ -72,14 +72,14 @@ public class SmtpMailService {
                 .then(Mono.fromCallable(() -> {
                     doSend(account, to, subject, htmlBody, large);
                     mailboxCleanupService.noteSent(account, estimateBytes);
-                    return true;
+                    return MailOutcome.SENT;
                 })
                 .subscribeOn(Schedulers.boundedElastic())
                 .timeout(large ? LARGE_SEND_TIMEOUT : SEND_TIMEOUT)
                 .onErrorResume(error -> {
                     log.warn("独立 SMTP 发信失败（账号 {} → {}）: {}",
                         account.getLabel(), to, error.toString());
-                    return Mono.just(false);
+                    return Mono.just(MailOutcome.fromError(error));
                 }));
         });
     }
@@ -210,7 +210,7 @@ public class SmtpMailService {
     }
 
     /** 供后台测试账号连通性用：发送一封简单测试邮件。 */
-    public Mono<Boolean> sendTest(String to, String school) {
+    public Mono<MailOutcome> sendTest(String to, String school) {
         var html = "<div style='font-family:sans-serif;padding:24px;'>"
             + "<h2 style='color:#d13e43;'>晚安计划 · 发信测试</h2>"
             + "<p>收到这封邮件，说明当前发信邮箱配置正确。</p></div>";

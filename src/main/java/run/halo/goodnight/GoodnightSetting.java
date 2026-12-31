@@ -1,19 +1,20 @@
 package run.halo.goodnight;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import lombok.Data;
 import reactor.core.publisher.Mono;
-import run.halo.app.plugin.ReactiveSettingFetcher;
 
 /**
- * 晚安计划配置读取：从插件 ConfigMap（settings.yaml 的 group）读取全部设置。
+ * 晚安计划配置读取：经 {@link GoodnightSettingStore} 从插件 ConfigMap（settings.yaml 的 group）
+ * 与 Halo Secret 合并读取全部设置。
  *
- * <p>configMap 分组名与 settings.yaml 的 group 一致；值必须是 JSON。读不到时按默认配置
- * 兜底——新装插件没保存过设置时：报名开放、白名单为空（不限制）、名额不限、设备去重关闭、
- * 发信走 Halo 通知中心回退（未配置独立 SMTP 账号时）。</p>
+ * <p>configMap 分组名与 settings.yaml 的 group 一致；值必须是 JSON。新装插件没保存过设置时用
+ * 默认配置（报名开放、白名单为空、名额不限、设备去重关闭）。读取失败不再按默认配置放行，
+ * 而是返回 {@code configUnavailable=true}，由报名/发信入口 fail-closed 拒绝。</p>
  */
 @org.springframework.stereotype.Component
 @lombok.RequiredArgsConstructor
@@ -22,7 +23,7 @@ public class GoodnightSetting {
     /** settings.yaml 里的分组名。 */
     public static final String GROUP = "basic";
 
-    private final ReactiveSettingFetcher settingFetcher;
+    private final GoodnightSettingStore settingStore;
 
     // Halo 原生设置页与自定义后台共用同一份 ConfigMap；历史字段（如 settingsLocation）
     // 会让整份配置反序列化失败，连带丢掉 SMTP 配置。对未知字段保持宽松。
@@ -83,7 +84,7 @@ public class GoodnightSetting {
         private String mailBody = "";
 
         /* ---------- 退订（邮件页底链接 + 确认页 + 二次提醒） ---------- */
-        /** 退订令牌签名密钥；留空用内置兜底值。改密钥会使旧邮件里的退订链接失效。 */
+        /** 退订令牌签名密钥；留空自动生成随机密钥存 Halo Secret。改密钥会使旧邮件里的退订链接失效。 */
         private String unsubscribeSecret = "";
         /** 站点根地址（拼退订链接用），如 https://nucma.cn；留空用 Halo 站点地址。 */
         private String siteBaseUrl = "";
@@ -109,6 +110,10 @@ public class GoodnightSetting {
         private String unsubscribeDoneTitle = "已退订";
         /** 退订完成页正文（支持 HTML）。 */
         private String unsubscribeDoneBody = "<p>该邮箱已从晚安计划发信名单中移除。</p><p>愿你今晚依然好眠。</p>";
+
+        /** 运行期标记：配置或密钥读取失败（不参与序列化，写回 ConfigMap 时不落盘）。 */
+        @JsonIgnore
+        private boolean configUnavailable = false;
     }
 
     /** 单个发信邮箱账号（对应一个校墙的 QQ 邮箱）。 */
@@ -138,11 +143,8 @@ public class GoodnightSetting {
     }
 
     private Mono<BasicConfig> config() {
-        return settingFetcher.fetch(GROUP, BasicConfig.class)
-            .doOnError(error -> org.slf4j.LoggerFactory.getLogger(GoodnightSetting.class)
-                .warn("读取晚安计划设置失败，按默认配置处理: {}", error.toString()))
+        return settingStore.get()
             .defaultIfEmpty(defaults())
-            .onErrorReturn(defaults())
             .map(GoodnightSetting::normalize);
     }
 

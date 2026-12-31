@@ -1,5 +1,20 @@
 # CHANGELOG
 
+## 0.0.59（2026-12-31）· 抽卡翻信并入晚安计划 + 安全加固
+- 【大】原 `plugin-cardflip` 抽卡翻信整体并入本插件，独立 `PluginCardFlip` 插件停用后可完全卸载：
+  - 后端 `run.halo.cardflip`（抽卡路由/公开上报/管理端点/抽卡存储/统计存储/设置）随本插件加载，组件索引自动登记；抽卡公开接口迁至 `/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/records` 与 `.../my-card`；静态资源继续由 `/cardflip/**` 提供，主题 `page_cardflip.html` 无需改动。
+  - 抽卡设置改存本插件 `plugin-goodnight-configmap` 的独立分组 `cardflip_basic` / `cardflip_copy`，不触碰晚安 `basic` 配置；升级启动时自动把旧 `plugin-cardflip-configmap` 的 `basic`/`copy` 复制到新键（只补空键、不覆盖，失败不影响晚安主流程）。抽卡记录 `cardflip-draw-records`、累计统计 `cardflip-draw-stats` 名称保持不变，历史数据零迁移。
+  - 后台「抽卡」管理页（统计与计数、抽卡设置、前台文案）并入本插件控制台路由 `/cardflip`，使用 `plugin:goodnight:manage` 权限；`roleTemplate.yaml` 增加匿名抽卡上报权限与管理员抽卡管理端点权限，原生设置页保留「抽卡翻信」引导入口。
+  - 保留安全修复：匿名调试路由与 GET 写副作用下线、抽卡上报走 POST + nonce 幂等 + IP 限流、卡池不返回报名 UUID、抽卡记录读失败不按空表回写；新增首次安装 ConfigMap 不存在时按空/初始化处理（仅忽略 `ExtensionNotFoundException`，其它读取错误继续向上传播）。
+- 【中】安全加固：退订密钥留空自动生成并保存至 Halo Secret（移除源码硬编码兜底，读取失败 fail-closed）；只读 view 角色收回设置读取、PII 导出、邮箱明细与测试发信等权限；后台设置接口对 `smtp.password`、`unsubscribeSecret` 掩码处理且保存掩码时不覆盖原值；`listAll` 适配 Halo 2.28 排序告警。
+- 【小】测试与验证：新增 `CardFlipRouterTest`（合并后修正前缀后 4 项全过）与 `GoodnightSecretStoreTest`，全量单测通过；本地 QA 18092 实测 0.0.58 → 0.0.59 升级、旧设置迁移、晚安 `basic` 零改动、抽卡上报/幂等/重复卡/统计接口、卸载旧插件后抽卡功能与数据保留均通过。
+- 【中】第 3 批安全与稳定性修复（goodnight+cardflip）：
+  - 定时发信 reconcile 带 6h10m 超时，`sending` 卡死阈值放宽到 8 小时；发信锁改为一次性 token 并跨插件重载共享（进程级静态持有者），只有锁持有者能释放；reconcile 遇到非致命异常改为 1 分钟后重试而非永久停用，OOM 仍立即停用拦截。
+  - 抽卡卡 id 改为按报名实体 name 的 SHA-256 稳定派生（`gn-exchange-<16位hex>`）并按创建时间+实体名稳定排序，新增/删除报名或重启后图鉴与记录不再错位；`my-card` 改为按 `spec.email` 索引查询，只加载目标报名者的数据；前端状态接口失败时 fail-closed（不再视为不限次），localStorage 不可用时设备标识进程内固定。
+  - 退订/申请等公开流程统一 fail-closed 配置读取、统一提示文案防枚举；IP 归属地改 HTTPS 并限制响应大小；公开配置接口补限流。
+  - 外置正文存储（HALO-037 剩余）：增加目录配额（最多 512 个文件 / 256MB），超限明确拒绝新写入且不删除已有文件；写入时顺带清理超过 1 小时的中断遗留 `.tmp` 文件。
+  - 全量查询收敛（HALO-025 剩余）：公开配置名额/各校人数改用 `countBy` 计数；后台发信统计改双表流式累计；评价明细分页改为流式过滤计数 + `skip/take`；MCP 只读工具支持按学校/邮箱索引查询并只取 limit 条，统计类工具改流式累计；IP 限流注册表增加 2000 上限与过期清理，防止被大量 IP 撑爆内存。
+
 ## 0.0.58（2026-12-31）· 邮箱清理支持 Halo 系统邮箱、邮件明细查看与勾选自选删除、IMAP 类加载器冲突修复
 - 【中】修复后台「定时发信」保存任务（尤其第五晚约 9.5MB 星夜版 HTML）「保存任务」按钮一直转圈：
   - 根因（本地 8090 真实接口压测证实）：`createLetter` 保存后原样返回 `hydrate` 还原后的完整正文（单封 9.5MB 任务 `POST /letters` 响应体实测 9,493,174 字节），随后前端 `saveOneLetter` 又 `await fetchLetters()` 阻塞刷新，`GET /letters` 对所有任务逐个 `hydrateSafe` 返回全量正文（3 个 9.5MB 任务实测响应 28,479,406 字节）；三封任务仅保存+刷新就要在网络里来回搬运近 40MB 数据，叠加分片上传/保存 axios 默认 `timeout: 0`（无限等待）与无进度提示，在上行带宽小或网络抖动时长时间甚至永久转圈。

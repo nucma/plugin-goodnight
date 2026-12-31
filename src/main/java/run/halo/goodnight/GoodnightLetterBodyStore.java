@@ -36,16 +36,18 @@ public class GoodnightLetterBodyStore {
     static final int MAX_INLINE_CHARS = 64 * 1024;
     static final String REF_PREFIX = "gnbody:";
     private static final int REF_LENGTH = REF_PREFIX.length() + 64;
-    /** 内存缓存条数：10M 字符中文 HTML 在堆内约 20MB，缓存过多会把小内存服务器的 JVM 压入频繁 Full GC，故限制为 4 条。 */
+    /** 内存缓存条数与总字符上限：10M 字符中文 HTML 在堆内约 20MB，缓存过多会压垮小内存服务器。 */
     private static final int CACHE_CAPACITY = 4;
+    private static final long CACHE_MAX_CHARS = 4_000_000L;
+    /** 外置正文目录配额：文件数与总字节上限，超出直接拒绝新写入（不删已有文件，避免误删在用正文）。 */
+    static final int MAX_STORED_FILES = 512;
+    static final long MAX_STORED_BYTES = 256L * 1024 * 1024;
+    /** 残留 .tmp 文件超过该时长视为写入中断遗留，可安全清理。 */
+    private static final long STALE_TMP_MS = 60L * 60_000L;
 
     private final Path directory;
-    private final Map<String, String> cache = new LinkedHashMap<>(16, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
-            return size() > CACHE_CAPACITY;
-        }
-    };
+    private final Map<String, String> cache = new LinkedHashMap<>(16, 0.75f, true);
+    private long cacheChars = 0L;
 
     @org.springframework.beans.factory.annotation.Autowired
     public GoodnightLetterBodyStore(org.springframework.context.ApplicationContext context) {
@@ -184,6 +186,7 @@ public class GoodnightLetterBodyStore {
             Path target = directory.resolve(hash + ".txt");
             long size = Files.size(sourceFile);
             if (!Files.isRegularFile(target) || Files.size(target) != size) {
+                ensureQuota(target, size);
                 Path tmp = directory.resolve(hash + ".tmp-" + java.util.UUID.randomUUID() + ".tmp");
                 try {
                     Files.copy(sourceFile, tmp, StandardCopyOption.REPLACE_EXISTING);
@@ -197,6 +200,7 @@ public class GoodnightLetterBodyStore {
                     Files.deleteIfExists(tmp);
                 }
             }
+            restrictPermissions(target);
             return REF_PREFIX + hash;
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("JDK 缺少 SHA-256 算法", e);
@@ -216,17 +220,39 @@ public class GoodnightLetterBodyStore {
         return readBody(value.substring(REF_PREFIX.length()));
     }
 
-    private synchronized String readBody(String hash) {
-        String cached = cache.get(hash);
+    private String readBody(String hash) {
+        String cached;
+        synchronized (this) {
+            cached = cache.get(hash);
+        }
         if (cached != null) return cached;
         Path file = directory.resolve(hash + ".txt");
+        // 文件 IO 不持有对象锁，避免慢磁盘阻塞其它读写
+        String body;
         try {
-            String body = Files.readString(file, StandardCharsets.UTF_8);
-            cache.put(hash, body);
-            return body;
+            body = Files.readString(file, StandardCharsets.UTF_8);
         } catch (IOException | RuntimeException e) {
             log.error("晚安信外置正文读取失败（{}）：{}，本次读取置空以防发出引用字面量", file, e.toString());
             return "";
+        }
+        putCache(hash, body);
+        return body;
+    }
+
+    private synchronized void putCache(String hash, String body) {
+        if (body != null && body.length() > CACHE_MAX_CHARS) {
+            return; // 超大正文不进内存缓存，避免一次缓存塞满堆
+        }
+        var old = cache.put(hash, body);
+        if (old != null) {
+            cacheChars -= old.length();
+        }
+        cacheChars += body == null ? 0 : body.length();
+        var it = cache.entrySet().iterator();
+        while (it.hasNext() && (cache.size() > CACHE_CAPACITY || cacheChars > CACHE_MAX_CHARS)) {
+            var eldest = it.next();
+            cacheChars -= eldest.getValue() == null ? 0 : eldest.getValue().length();
+            it.remove();
         }
     }
 
@@ -237,6 +263,7 @@ public class GoodnightLetterBodyStore {
             byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
             Files.createDirectories(directory);
             if (!Files.isRegularFile(target) || Files.size(target) != bytes.length) {
+                ensureQuota(target, bytes.length);
                 Path tmp = directory.resolve(hash + ".tmp-" + java.util.UUID.randomUUID() + ".tmp");
                 try {
                     Files.write(tmp, bytes);
@@ -250,15 +277,69 @@ public class GoodnightLetterBodyStore {
                     Files.deleteIfExists(tmp);
                 }
             }
-            synchronized (this) {
-                cache.put(hash, body);
-            }
+            restrictPermissions(target);
+            putCache(hash, body);
             return REF_PREFIX + hash;
         } catch (IOException | RuntimeException e) {
             // 写盘失败绝不能把超长正文留在 CRD 里引发 OOM，也不绝不能截断正文丢失内容：
             // 这里抛出受检运行时异常由上层报错返回前端，而不是把未落盘的大字段写进数据库。
             throw new IllegalStateException("正文外置存储写入失败，未保存：请检查服务器磁盘空间或目录权限（"
                 + directory + "）", e);
+        }
+    }
+
+    /**
+     * 写入前检查外置目录配额并清理中断遗留的临时文件；已有同内容文件（target）不计入新增。
+     * 超限抛错由调用方转成明确提示，绝不静默丢弃正文或删除在用文件。
+     */
+    private synchronized void ensureQuota(Path target, long incomingBytes) {
+        try {
+            Files.createDirectories(directory);
+            long now = System.currentTimeMillis();
+            int files = 0;
+            long bytes = 0;
+            try (var stream = Files.list(directory)) {
+                for (var path : (Iterable<Path>) stream::iterator) {
+                    var filename = path.getFileName() == null ? "" : path.getFileName().toString();
+                    try {
+                        if (filename.endsWith(".tmp")) {
+                            if (now - Files.getLastModifiedTime(path).toMillis() > STALE_TMP_MS) {
+                                Files.deleteIfExists(path);
+                            }
+                            continue;
+                        }
+                        if (!filename.endsWith(".txt")) continue;
+                        if (target != null && target.getFileName() != null
+                            && filename.equals(target.getFileName().toString())) {
+                            continue;
+                        }
+                        files++;
+                        bytes += Files.size(path);
+                    } catch (IOException ignored) {
+                        // 单个文件被并发删除/不可读时跳过，不影响配额判断
+                    }
+                }
+            }
+            if (incomingBytes > MAX_STORED_BYTES || files >= MAX_STORED_FILES
+                || bytes + incomingBytes > MAX_STORED_BYTES) {
+                long mb = MAX_STORED_BYTES / (1024 * 1024);
+                throw new IllegalStateException("晚安信正文外置存储配额已满（最多 " + MAX_STORED_FILES
+                    + " 个文件 / " + mb + " MB），请删除旧任务或联系管理员清理后再保存");
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("晚安信正文外置存储目录不可用：" + directory, e);
+        }
+    }
+
+    /** 外置正文文件仅属主可读写（0600），避免同机其它用户读取邮件正文。 */
+    static void restrictPermissions(Path file) {
+        try {
+            if (Files.getFileStore(file).supportsFileAttributeView("posix")) {
+                Files.setPosixFilePermissions(file,
+                    java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+            }
+        } catch (Exception ignored) {
+            // 非 POSIX 文件系统（Windows）忽略
         }
     }
 
