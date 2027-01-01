@@ -134,7 +134,11 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                     .tag(tag))
             .POST("/plugins/PluginGoodnight/waitlist", this::createWaitlist,
                 builder -> builder.operationId("CreateGoodnightWaitlist")
-                    .description("名额满后登记候补邮箱（公开，不发邮件验证码）")
+                    .description("名额满后登记候补邮箱（公开，需邮箱确认链接完成订阅）")
+                    .tag(tag))
+            .GET("/plugins/PluginGoodnight/waitlist/confirm", this::confirmWaitlist,
+                builder -> builder.operationId("ConfirmGoodnightWaitlist")
+                    .description("候补邮箱所有权确认链接（公开，HMAC 校验）")
                     .tag(tag))
             .GET("/plugins/PluginGoodnight/unsubscribe", this::unsubscribePage,
                 builder -> builder.operationId("GoodnightUnsubscribePage")
@@ -152,9 +156,49 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         return GroupVersion.parseAPIVersion("api.plugin.halo.run/v1alpha1");
     }
 
+    /**
+     * 公开配置与域名联想的短 TTL 缓存：高频访问下不再每次重复 countBy/全表扫描，
+     * 新报名落库时立即失效，名额数字最多有 3 秒延迟（与总表验收口径一致）。
+     */
+    private static final Duration CONFIG_CACHE_TTL = Duration.ofSeconds(3);
+    private static final Duration DOMAINS_CACHE_TTL = Duration.ofSeconds(30);
+    private static final int MAX_DOMAIN_SCAN = 20000;
+    private volatile ConfigView configCache;
+    private volatile long configCacheExpiresAt;
+    private volatile EmailDomainsView domainsCache;
+    private volatile long domainsCacheExpiresAt;
+
+    private void invalidateCaches() {
+        configCache = null;
+        configCacheExpiresAt = 0;
+        domainsCache = null;
+        domainsCacheExpiresAt = 0;
+    }
+
     /** 公开配置：下发白名单、开关与名额余量，不含任何隐私信息（不回显报名者邮箱/设备）。 */
     private Mono<ServerResponse> getConfig(ServerRequest request) {
-        return withRateLimit(request, setting.get()
+        return withRateLimit(request, publicConfigView()
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(view))
+            .onErrorResume(TooManyRequestsException.class, e -> ServerResponse.status(429)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())))
+            .onErrorResume(error -> ServerResponse.ok()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ConfigView(false, List.of(),
+                    "您在的学校未参与，请联系您学校的校墙加入！", 0, 0, 0, Map.of(),
+                    GoodnightTexts.defaults(), "total", Map.of(),
+                    "本次晚安计划报名名额已满，感谢你的热情支持！",
+                    "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。",
+                    "", "", "", "closed", 24))));
+    }
+
+    private Mono<ConfigView> publicConfigView() {
+        var cached = configCache;
+        if (cached != null && System.currentTimeMillis() < configCacheExpiresAt) {
+            return Mono.just(cached);
+        }
+        return setting.get()
             .flatMap(cfg -> {
                 var allowed = cfg.getAllowedSchools() == null
                     ? List.<String>of() : cfg.getAllowedSchools();
@@ -192,19 +236,10 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                             Math.max(8, Math.min(120, cfg.getMarqueeDuration())));
                     });
             })
-            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(view))
-            .onErrorResume(TooManyRequestsException.class, e -> ServerResponse.status(429)
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(new ErrorResponse(e.getMessage())))
-            .onErrorResume(error -> ServerResponse.ok()
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(new ConfigView(false, List.of(),
-                    "您在的学校未参与，请联系您学校的校墙加入！", 0, 0, 0, Map.of(),
-                    GoodnightTexts.defaults(), "total", Map.of(),
-                    "本次晚安计划报名名额已满，感谢你的热情支持！",
-                    "你所在学校的报名名额已满，请联系你学校的校墙申请增加名额。",
-                    "", "", "", "closed", 24))));
+            .doOnNext(view -> {
+                configCache = view;
+                configCacheExpiresAt = System.currentTimeMillis() + CONFIG_CACHE_TTL.toMillis();
+            });
     }
 
     private Mono<ServerResponse> sendCode(ServerRequest request) {
@@ -263,13 +298,14 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             .flatMap(body -> SIGNUP_MUTEX.withLock(() -> ensureNotDuplicate(body).thenReturn(body)
                 .flatMap(b -> ensureDeviceAllowed(b).thenReturn(b))
                 .flatMap(b -> ensureQuotaAvailable(b).thenReturn(b))
-                .flatMap(this::verifyCode)
+                .flatMap(b -> verifyCode(b, clientIp(request)))
                 .flatMap(b -> {
                     var ip = clientIp(request);
                     // 报名落库不等待外部 IP 归属地查询：先以空省市落库，查询成功后异步补全，
                     // 避免 ip-api.com 超时（3 秒）把「填完验证码自动提交」拖成长时间验证中。
                     return client.create(toEntity(b, ip, "", ""))
                         .doOnNext(signup -> {
+                            invalidateCaches();
                             enrichLocation(signup, ip);
                             // 报名成功回执邮件：在独立线程异步派发、失败不影响报名（服务内也会吞掉异常）。
                             Mono.defer(() -> receiptMailService.send(signup))
@@ -345,7 +381,20 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
      * 不提示通用邮箱后缀，减少输入负担。只回域名、不回具体邮箱，且限流。
      */
     private Mono<ServerResponse> getRegisteredDomains(ServerRequest request) {
-        return withRateLimit(request, client.listAll(Signup.class, null, Sort.unsorted())
+        return withRateLimit(request, publicDomainsView()
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view))
+            .onErrorResume(TooManyRequestsException.class, e -> ServerResponse.status(429)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage()))));
+    }
+
+    private Mono<EmailDomainsView> publicDomainsView() {
+        var cached = domainsCache;
+        if (cached != null && System.currentTimeMillis() < domainsCacheExpiresAt) {
+            return Mono.just(cached);
+        }
+        return client.listAll(Signup.class, null, Sort.unsorted())
+            .take(MAX_DOMAIN_SCAN)
             .mapNotNull(signup -> {
                 var email = normalizeEmail(signup.getSpec() == null ? "" : signup.getSpec().getEmail());
                 var at = email.lastIndexOf('@');
@@ -354,10 +403,10 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             })
             .collect(java.util.stream.Collectors.toCollection(java.util.TreeSet::new))
             .map(domains -> new EmailDomainsView(new java.util.ArrayList<>(domains)))
-            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view))
-            .onErrorResume(TooManyRequestsException.class, e -> ServerResponse.status(429)
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(new ErrorResponse(e.getMessage()))));
+            .doOnNext(view -> {
+                domainsCache = view;
+                domainsCacheExpiresAt = System.currentTimeMillis() + DOMAINS_CACHE_TTL.toMillis();
+            });
     }
 
     /**
@@ -422,7 +471,11 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         }
         return withRateLimit(request, Mono.fromCallable(() -> {
             // 只读查询不消费验证码：同一个弹层里查完紧接着改，码仍需有效
-            if (!codeService.check(email, code)) {
+            var checkIp = clientIp(request);
+            var checkOk = "unknown".equals(checkIp)
+                ? codeService.check(email, code)
+                : codeService.check(email, code, checkIp);
+            if (!checkOk) {
                 throw new IllegalArgumentException("验证码错误或已过期，请重新获取");
             }
             return true;
@@ -469,7 +522,11 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                     // defer：窗口校验失败时不得触发查库，只有通过窗口校验才去查报名记录
                     .then(Mono.defer(() -> findMySignup(email)))
                     .flatMap(signup -> {
-                        if (!codeService.verify(email, code)) {
+                        var verifyIp = clientIp(request);
+                        var verifyOk = "unknown".equals(verifyIp)
+                            ? codeService.verify(email, code)
+                            : codeService.verify(email, code, verifyIp);
+                        if (!verifyOk) {
                             throw new IllegalArgumentException("验证码错误或已过期，请重新获取");
                         }
                         signup.getSpec().setWish(wish);
@@ -645,8 +702,8 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
     }
 
     /** 验证码校验放在最后：前面准入都通过才消费验证码，用户体验更好。 */
-    private Mono<SignupRequest> verifyCode(SignupRequest body) {
-        if (!codeService.verify(body.email(), body.code() == null ? "" : body.code())) {
+    private Mono<SignupRequest> verifyCode(SignupRequest body, String ip) {
+        if (!codeService.verify(body.email(), body.code() == null ? "" : body.code(), ip)) {
             return Mono.error(new IllegalArgumentException("验证码错误或已过期，请重新获取"));
         }
         return Mono.just(body);
@@ -729,18 +786,28 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
 
     private Mono<ServerResponse> waitlistCaptcha(ServerRequest request) {
         var ip = clientIp(request);
-        return withRateLimit(request, Mono.fromCallable(() -> {
+        return withRateLimit(request, Mono.<CaptchaView>fromCallable(() -> {
             var code = new StringBuilder(4);
             for (int i = 0; i < 4; i++) {
                 code.append(CAPTCHA_ALPHABET.charAt(CAPTCHA_RANDOM.nextInt(CAPTCHA_ALPHABET.length())));
             }
             pruneWaitlistCaptchas();
             var token = randomCaptchaToken();
+            String image;
+            try {
+                image = captchaPng(code.toString());
+            } catch (Exception e) {
+                WAITLIST_CAPTCHAS.remove(token);
+                log.warn("候补验证码图片生成失败: {}", e.toString());
+                throw new IllegalStateException("验证码图片暂不可用，请稍后重试", e);
+            }
             WAITLIST_CAPTCHAS.put(token, new WaitlistCaptcha(code.toString(),
                 System.currentTimeMillis() + CAPTCHA_TTL_MS, ip));
-            return new CaptchaView(token, captchaSvg(code.toString()));
-        }).flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-            .bodyValue(view)));
+            return new CaptchaView(token, image);
+        }).flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view))
+            .onErrorResume(IllegalStateException.class, e -> ServerResponse.status(503)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage() == null ? "验证码图片暂不可用" : e.getMessage()))));
     }
 
     /** 候补登记：两次邮箱一致 + 图形验证码通过（一次性、绑 IP），登记到独立名单，不占报名名额。 */
@@ -791,10 +858,96 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 spec.setEmail(normalized);
                 spec.setCreatedAt(TIME_FORMATTER.format(Instant.now().atZone(ZONE_SHANGHAI)));
                 spec.setSource("quota-full");
+                spec.setVerified(false);
                 item.setSpec(spec);
                 return client.create(item)
+                    .flatMap(saved -> sendWaitlistConfirmation(normalized).thenReturn(saved))
                     .then(ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                        .bodyValue(new OkView(true, "已登记，下一轮开放会通知你")));
+                        .bodyValue(new OkView(true, "已登记，请到邮箱点击确认链接完成订阅")));
+            });
+    }
+
+    /** 候补邮箱所有权确认（双重选择加入）：HMAC 校验通过后把该邮箱标记为已验证。 */
+    private Mono<ServerResponse> confirmWaitlist(ServerRequest request) {
+        var email = StringUtils.trimToNull(request.queryParam("email").orElse(null));
+        var token = StringUtils.trimToNull(request.queryParam("token").orElse(null));
+        if (email == null || token == null) {
+            return htmlResponse("确认链接无效", "确认链接缺少必要参数。");
+        }
+        var normalized = normalizeEmail(email);
+        return waitlistConfirmToken(normalized)
+            .flatMap(expected -> {
+                if (!MessageDigest.isEqual(expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    token.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+                    return htmlResponse("确认链接无效", "链接已失效或邮箱不匹配，请重新登记。");
+                }
+                var options = ListOptions.builder()
+                    .andQuery(equal("spec.email", normalized)).build();
+                return client.listAll(GoodnightWaitlist.class, options, Sort.unsorted())
+                    .collectList()
+                    .flatMap(items -> {
+                        if (items.isEmpty()) {
+                            return htmlResponse("未找到登记", "该邮箱尚未登记候补，无需确认。");
+                        }
+                        return Mono.when(items.stream()
+                                .filter(item -> item.getSpec() != null
+                                    && !Boolean.TRUE.equals(item.getSpec().getVerified()))
+                                .map(item -> {
+                                    item.getSpec().setVerified(true);
+                                    return client.update(item).then();
+                                })
+                                .toList())
+                            .then(htmlResponse("订阅已确认", "邮箱已验证，下一轮报名开放时将通知你。"));
+                    });
+            })
+            .onErrorResume(error -> {
+                log.warn("候补邮箱确认失败: {}", error.toString());
+                return htmlResponse("确认失败", "系统暂时不可用，请稍后重试。");
+            });
+    }
+
+    /** 与退订密钥隔离域名的 HMAC，防止退订令牌复用为候补确认令牌。 */
+    private Mono<String> waitlistConfirmToken(String normalizedEmail) {
+        return secretStore.get().map(secret -> signHmac(
+            "waitlist-confirm|" + normalizedEmail + "|" + secret, secret));
+    }
+
+    private static String signHmac(String payload, String secret) {
+        try {
+            var mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(java.nio.charset.StandardCharsets.UTF_8), "HmacSHA256"));
+            var raw = mac.doFinal(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            var sb = new StringBuilder(raw.length * 2);
+            for (byte b : raw) {
+                sb.append(String.format("%02x", b & 0xff));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            throw new IllegalStateException("生成候补确认签名失败", e);
+        }
+    }
+
+    private Mono<Void> sendWaitlistConfirmation(String normalizedEmail) {
+        return waitlistConfirmToken(normalizedEmail).flatMap(token -> setting.get()
+            .map(cfg -> {
+                var root = cfg.getSiteBaseUrl() == null || cfg.getSiteBaseUrl().isBlank()
+                    ? "https://nucma.cn" : cfg.getSiteBaseUrl().replaceAll("/+$", "");
+                var link = root + "/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/waitlist/confirm"
+                    + "?email=" + java.net.URLEncoder.encode(normalizedEmail, java.nio.charset.StandardCharsets.UTF_8)
+                    + "&token=" + token;
+                var html = "<div style='max-width:560px;margin:0 auto;padding:24px;font-family:sans-serif;color:#3b3450'>"
+                    + "<h2>晚安计划 · 候补通知确认</h2>"
+                    + "<p>你已登记下一轮报名开放通知。请点击下面链接确认邮箱所有权，未确认的邮箱不会进入通知名单：</p>"
+                    + "<p><a href='" + link + "' style='display:inline-block;padding:10px 18px;background:#6d4f96;color:#fff;border-radius:8px;text-decoration:none'>确认订阅</a></p>"
+                    + "<p style='font-size:12px;color:#9a8fae'>若非本人操作，忽略本邮件即可。</p></div>";
+                return receiptMailService.sendRaw(normalizedEmail, null,
+                    "晚安计划 · 请确认候补通知订阅", html);
+            }))
+            .then()
+            .onErrorResume(error -> {
+                // 确认信非关键路径：发信失败不回滚登记，管理员仍可在后台手动删除未确认条目
+                log.warn("候补确认邮件发送失败: {}", error.toString());
+                return Mono.empty();
             });
     }
 
@@ -828,10 +981,9 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
     }
 
     /** 候补图形验证码：栅格化为 PNG（随机字体/旋转/噪线），不再是可按路径指纹反推的矢量笔画。 */
-    private static String captchaSvg(String code) {
-        try {
-            var image = new java.awt.image.BufferedImage(112, 40,
-                java.awt.image.BufferedImage.TYPE_INT_RGB);
+    private static String captchaPng(String code) throws Exception {
+        var image = new java.awt.image.BufferedImage(112, 40,
+            java.awt.image.BufferedImage.TYPE_INT_RGB);
             var g = image.createGraphics();
             g.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING,
                 java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
@@ -842,6 +994,11 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                     170 + CAPTCHA_RANDOM.nextInt(40), 200 + CAPTCHA_RANDOM.nextInt(30)));
                 g.drawLine(CAPTCHA_RANDOM.nextInt(112), CAPTCHA_RANDOM.nextInt(40),
                     CAPTCHA_RANDOM.nextInt(112), CAPTCHA_RANDOM.nextInt(40));
+            }
+            // 无字体容器中 AWT 逻辑字体可能缺字形：显式检测字体表并在缺失时抛出，由上层返回明确错误
+            var fonts = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().getAllFonts();
+            if (fonts == null || fonts.length == 0) {
+                throw new IllegalStateException("容器缺少可用 AWT 字体，无法生成验证码");
             }
             g.setFont(new java.awt.Font(java.awt.Font.SANS_SERIF, java.awt.Font.BOLD, 22));
             for (int i = 0; i < code.length(); i++) {
@@ -861,11 +1018,10 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             }
             g.dispose();
             var out = new java.io.ByteArrayOutputStream();
-            javax.imageio.ImageIO.write(image, "png", out);
+            if (!javax.imageio.ImageIO.write(image, "png", out)) {
+                throw new IllegalStateException("PNG 编码器不可用");
+            }
             return "data:image/png;base64," + Base64.getEncoder().encodeToString(out.toByteArray());
-        } catch (Exception e) {
-            return "";
-        }
     }
 
     /**
@@ -1210,6 +1366,11 @@ h1{font-size:21px;margin:0 0 18px;color:#f4dfae;font-weight:600}
 </div>
 </body></html>
 """.formatted(escapeHtml(doneTitle), escapeHtml(doneTitle), doneBody);
+    }
+
+    private static Mono<ServerResponse> htmlResponse(String title, String message) {
+        return ServerResponse.ok().contentType(MediaType.TEXT_HTML)
+            .bodyValue(errorPage(title, message));
     }
 
     private static String errorPage(String title, String message) {

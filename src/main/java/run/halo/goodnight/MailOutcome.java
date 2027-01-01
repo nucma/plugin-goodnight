@@ -1,5 +1,6 @@
 package run.halo.goodnight;
 
+import jakarta.mail.AuthenticationFailedException;
 import jakarta.mail.MessagingException;
 import java.io.EOFException;
 import java.net.SocketException;
@@ -29,10 +30,26 @@ public enum MailOutcome {
         return this == SENT;
     }
 
-    /** 将发信异常归类：超时/网络中断视为结果未知，其余视为确认未投递。 */
+    /** 标记已进入 Transport.send 投递阶段的结构化异常（与异常文案完全解耦）。 */
+    static final class DeliveryPhaseException extends RuntimeException {
+        DeliveryPhaseException(Throwable cause) {
+            super(cause);
+        }
+    }
+
+    /**
+     * 结构化阶段分类：只有明确发生在投递前（认证失败 / 连接建立失败 / DNS 解析失败）
+     * 才判 FAILED 允许换通道；已进入 Transport.send 的一律 UNKNOWN，绝不按 message 子串判断。
+     */
     static MailOutcome fromError(Throwable error) {
         Throwable current = error;
         while (current != null) {
+            if (current instanceof DeliveryPhaseException) {
+                return UNKNOWN;
+            }
+            if (current instanceof AuthenticationFailedException) {
+                return FAILED;
+            }
             if (current instanceof TimeoutException
                 || current instanceof SocketTimeoutException
                 || current instanceof SocketException
@@ -49,11 +66,8 @@ public enum MailOutcome {
                 if (message.contains("timeout") || message.contains("timed out")) {
                     return UNKNOWN;
                 }
-                // 只有明确发生在投递前（认证/连接/解析）的失败才判定为确认未投递；
-                // 发送后的连接中断、协议异常等一律按「结果未知」处理，避免换通道重复投递。
-                if (message.contains("authentication")
-                    || message.contains("auth")
-                    || message.contains("unknown host")
+                // 仅识别明确的连接层失败短语；不再用宽泛的 "auth" 子串（投递后异常文案含 auth 会误判 FAILED）
+                if (message.contains("unknown host")
                     || message.contains("could not connect")
                     || message.contains("couldn't connect")
                     || message.contains("connection refused")

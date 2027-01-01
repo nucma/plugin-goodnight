@@ -41,7 +41,7 @@ function toggle() {
   if (open.value) {
     keyword.value = "";
     setTimeout(() => {
-      const el = root.value?.querySelector("input.gs-search") as HTMLInputElement | null;
+      const el = root.value?.querySelector("input.gn-sel-search") as HTMLInputElement | null;
       if (el) el.focus();
     }, 0);
   }
@@ -93,6 +93,8 @@ watch(
       :disabled="disabled"
       :aria-expanded="open"
       aria-haspopup="listbox"
+      aria-controls="gn-sel-listbox"
+      :aria-label="placeholder || '请选择'"
       @click="toggle"
     >
       <span class="gn-sel-val" :class="{ ph: !selectedLabel }">
@@ -101,6 +103,9 @@ watch(
       <span
         v-if="clearable !== false && !disabled && modelValue !== undefined && modelValue !== ''"
         class="gn-sel-x"
+        role="button"
+        aria-label="清除选择"
+        tabindex="-1"
         @click.stop="clear"
       >×</span>
       <span class="gn-sel-caret"></span>
@@ -111,14 +116,18 @@ watch(
         v-model="keyword"
         class="gn-sel-search"
         type="text"
+        role="searchbox"
+        aria-label="搜索选项"
         placeholder="搜索…"
         @keydown.stop
       />
-      <div class="gn-sel-opts">
+      <div id="gn-sel-listbox" class="gn-sel-opts" role="listbox" :aria-label="placeholder || '选项'">
         <button
           v-for="(opt, i) in filtered"
           :key="i"
           type="button"
+          role="option"
+          :aria-selected="opt.value === modelValue"
           class="gn-sel-opt"
           :class="{ sel: opt.value === modelValue }"
           @click="choose(opt)"
@@ -126,7 +135,7 @@ watch(
           <span class="gn-sel-opt-label">{{ opt.label }}</span>
           <span v-if="opt.value === modelValue" class="gn-sel-check">✓</span>
         </button>
-        <div v-if="filtered.length === 0" class="gn-sel-empty">无匹配项</div>
+        <div v-if="filtered.length === 0" class="gn-sel-empty" role="status">无匹配项</div>
       </div>
     </div>
   </div>

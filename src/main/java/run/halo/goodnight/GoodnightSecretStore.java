@@ -30,29 +30,18 @@ public class GoodnightSecretStore {
     /** 历史键名：只读兼容，新写入一律用带前缀的键（HALO-141）。 */
     private static final String LEGACY_SECRET_KEY = "secret";
     private static final SecureRandom RANDOM = new SecureRandom();
-    private static final long CACHE_TTL_MS = 300_000L;
-    private volatile String cachedValue;
-    private volatile long cachedAt;
 
     private final ReactiveExtensionClient client;
     private final GoodnightSetting setting;
 
+    /**
+     * 不再使用 5 分钟内存缓存：外部在 Halo Secret 轮换签名密钥后立即生效，
+     * 避免旧链接/new link 校验窗口不一致。Secret 读取是轻量扩展查询，失败仍 fail-closed。
+     */
     public Mono<String> get() {
         return setting.get()
             .map(cfg -> cfg.getUnsubscribeSecret() == null ? "" : cfg.getUnsubscribeSecret().trim())
-            .flatMap(configured -> {
-                if (!configured.isEmpty()) {
-                    return Mono.just(configured);
-                }
-                String hit = cachedValue;
-                if (hit != null && System.currentTimeMillis() - cachedAt < CACHE_TTL_MS) {
-                    return Mono.just(hit);
-                }
-                return ensureSecret().doOnNext(value -> {
-                    cachedValue = value;
-                    cachedAt = System.currentTimeMillis();
-                });
-            });
+            .flatMap(configured -> configured.isEmpty() ? ensureSecret() : Mono.just(configured));
     }
 
     private Mono<String> ensureSecret() {
@@ -63,7 +52,21 @@ public class GoodnightSecretStore {
                     return Mono.just(raw);
                 }
                 String fresh = generate();
-                existing.setStringData(Map.of(SECRET_KEY, fresh));
+                // 合并现有键，绝不覆盖管理员在同一 Secret 中保存的其它条目（HALO-211）
+                var data = new java.util.LinkedHashMap<String, String>();
+                if (existing.getData() != null) {
+                    existing.getData().forEach((k, v) -> {
+                        if (k != null && v != null) {
+                            data.put(k, new String(v, StandardCharsets.UTF_8));
+                        }
+                    });
+                }
+                if (existing.getStringData() != null) {
+                    data.putAll(existing.getStringData());
+                }
+                data.put(SECRET_KEY, fresh);
+                existing.setStringData(data);
+                existing.setData(null);
                 return client.update(existing).thenReturn(fresh);
             })
             .switchIfEmpty(Mono.defer(this::createSecret))

@@ -33,7 +33,12 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
     static final ZoneId ZONE_ID = ZoneId.of("Asia/Shanghai");
     /** 错过计划时间超过该时长不再自动补跑（插件停用数日后重启用不补发过期 cron）。 */
     static final Duration MAX_LATE_AUTO = Duration.ofMinutes(10);
-    static final Duration SEND_TIMEOUT = Duration.ofMinutes(5);
+    /**
+     * 等待整批发信结果的超时：必须大于批量发信设计的目标时长（1 小时，见
+     * GoodnightMailService.BATCH_TARGET_MS）与单封 SMTP 极限耗时，避免大名单在
+     * 5 分钟被误判失败而底层仍在发、reconciler 重试造成重复投递。
+     */
+    static final Duration SEND_TIMEOUT = Duration.ofMinutes(70);
 
     private final ExtensionClient client;
     private final GoodnightSendExecutor executor;
@@ -64,11 +69,14 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
             task.setStatus(status);
         }
 
+        var name = task.getMetadata() == null ? null : task.getMetadata().getName();
         if (!spec.isEnabled()) {
             if (status.getNextRunAt() != null || !"定时发信已停用".equals(status.getMessage())) {
-                status.setNextRunAt(null);
-                status.setMessage("定时发信已停用");
-                client.update(task);
+                updateSchedule(name, fresh -> {
+                    var st = ensureStatus(fresh);
+                    st.setNextRunAt(null);
+                    st.setMessage("定时发信已停用");
+                });
             }
             return Result.doNotRetry();
         }
@@ -85,9 +93,11 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
         String cron = spec.getCron();
         if (cron == null || !CronExpression.isValidExpression(cron)) {
             if (!"定时表达式无效".equals(status.getMessage())) {
-                status.setNextRunAt(null);
-                status.setMessage("定时表达式无效");
-                client.update(task);
+                updateSchedule(name, fresh -> {
+                    var st = ensureStatus(fresh);
+                    st.setNextRunAt(null);
+                    st.setMessage("定时表达式无效");
+                });
             }
             return Result.doNotRetry();
         }
@@ -142,21 +152,39 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
         } catch (SendLockBusyException lockConflict) {
             var nextAfterSkip = expression.next(now.atZone(ZONE_ID));
             var nextIso = nextAfterSkip == null ? null : nextAfterSkip.toInstant().toString();
-            status.setLastRunAt(now.toString());
-            status.setNextRunAt(nextIso);
-            status.setMessage("本次到点时已有其他发信任务执行中，已跳过以防并发重复投递");
-            client.update(task);
+            updateSchedule(name, fresh -> {
+                var st = ensureStatus(fresh);
+                st.setLastRunAt(now.toString());
+                st.setNextRunAt(nextIso);
+                st.setMessage("本次到点时已有其他发信任务执行中，已跳过以防并发重复投递");
+            });
             log.warn("晚安计划定时发信跳过并发触发");
             return nextIso == null ? Result.doNotRetry()
                 : requeueAt(now, Instant.parse(nextIso));
         } catch (RuntimeException error) {
+            if (hasTimeoutCause(error)) {
+                // 底层批次可能仍在发送：记录为“状态未知”，不自动重试、不把已发者标失败
+                var nextAfterTimeout = expression.next(now.atZone(ZONE_ID));
+                var nextIso = nextAfterTimeout == null ? null : nextAfterTimeout.toInstant().toString();
+                updateSchedule(name, fresh -> {
+                    var st = ensureStatus(fresh);
+                    st.setLastRunAt(now.toString());
+                    st.setNextRunAt(nextIso);
+                    st.setMessage("发信等待超时，底层批次可能仍在发送，已跳过自动重跑以防重复投递；请核对发信记录");
+                });
+                log.warn("晚安计划定时发信等待超时，跳过自动重跑", error);
+                return nextIso == null ? Result.doNotRetry()
+                    : requeueAt(now, Instant.parse(nextIso));
+            }
             var nextAfterErr = expression.next(now.atZone(ZONE_ID));
             var nextIso = nextAfterErr == null ? null : nextAfterErr.toInstant().toString();
-            status.setLastRunAt(now.toString());
-            status.setNextRunAt(nextIso);
-            status.setMessage("本次发信异常中断（已跳过自动重跑防重复，请用失败补发处理未发者）："
-                + briefError(error));
-            client.update(task);
+            updateSchedule(name, fresh -> {
+                var st = ensureStatus(fresh);
+                st.setLastRunAt(now.toString());
+                st.setNextRunAt(nextIso);
+                st.setMessage("本次发信异常中断（已跳过自动重跑防重复，请用失败补发处理未发者）："
+                    + briefError(error));
+            });
             log.warn("晚安计划定时发信异常中断", error);
             return nextIso == null ? Result.doNotRetry()
                 : requeueAt(now, Instant.parse(nextIso));
@@ -188,9 +216,11 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
             due = local.atZone(ZONE_ID).toInstant();
         } catch (DateTimeParseException e) {
             if (!"发送时间格式无效".equals(status.getMessage())) {
-                status.setNextRunAt(null);
-                status.setMessage("发送时间格式无效，应为 yyyy-MM-ddTHH:mm");
-                client.update(task);
+                updateSchedule(nameOf(task), fresh -> {
+                    var st = ensureStatus(fresh);
+                    st.setNextRunAt(null);
+                    st.setMessage("发送时间格式无效，应为 yyyy-MM-ddTHH:mm");
+                });
             }
             return Result.doNotRetry();
         }
@@ -199,9 +229,11 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
         var lastRun = parseInstant(status.getLastRunAt());
         if (lastRun != null && !lastRun.isBefore(due)) {
             if (!"本次定时发信已完成".equals(status.getMessage())) {
-                status.setNextRunAt(null);
-                status.setMessage("本次定时发信已完成");
-                client.update(task);
+                updateSchedule(nameOf(task), fresh -> {
+                    var st = ensureStatus(fresh);
+                    st.setNextRunAt(null);
+                    st.setMessage("本次定时发信已完成");
+                });
             }
             return Result.doNotRetry();
         }
@@ -209,18 +241,22 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
         if (due.isAfter(now)) {
             var dueIso = due.toString();
             if (!Objects.equals(status.getNextRunAt(), dueIso)) {
-                status.setNextRunAt(dueIso);
-                status.setMessage("等待指定时间发送");
-                client.update(task);
+                updateSchedule(nameOf(task), fresh -> {
+                    var st = ensureStatus(fresh);
+                    st.setNextRunAt(dueIso);
+                    st.setMessage("等待指定时间发送");
+                });
             }
             return requeueAt(now, due);
         }
 
         if (Duration.between(due, now).compareTo(MAX_LATE_AUTO) > 0) {
-            status.setLastRunAt(now.toString());
-            status.setNextRunAt(null);
-            status.setMessage("已超过预定发送时间 10 分钟，已跳过过期的一次性任务（不自动补发）");
-            client.update(task);
+            updateSchedule(nameOf(task), fresh -> {
+                var st = ensureStatus(fresh);
+                st.setLastRunAt(now.toString());
+                st.setNextRunAt(null);
+                st.setMessage("已超过预定发送时间 10 分钟，已跳过过期的一次性任务（不自动补发）");
+            });
             return Result.doNotRetry();
         }
 
@@ -231,32 +267,66 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
                 .block(SEND_TIMEOUT);
         } catch (SendLockBusyException lockConflict) {
             // 尚未发出任何邮件：不更新 lastRunAt、不停用，1 分钟后重试本次定点任务
-            status.setNextRunAt(now.plusSeconds(60).toString());
-            status.setMessage("已有其他发信任务执行中，1 分钟后重试本次定时（防并发重复）");
-            client.update(task);
+            updateSchedule(nameOf(task), fresh -> {
+                var st = ensureStatus(fresh);
+                st.setNextRunAt(now.plusSeconds(60).toString());
+                st.setMessage("已有其他发信任务执行中，1 分钟后重试本次定时（防并发重复）");
+            });
             log.warn("晚安计划定点发信因全局发信锁占用推迟 1 分钟重试");
             return new Result(true, Duration.ofMinutes(1));
         } catch (RuntimeException error) {
-            status.setLastRunAt(now.toString());
-            status.setNextRunAt(null);
-            status.setMessage("发送异常中断（已自动停用防重复，请核对失败名单后用失败补发）："
-                + briefError(error));
-            spec.setEnabled(false);
-            client.update(task);
+            if (hasTimeoutCause(error)) {
+                updateSchedule(nameOf(task), fresh -> {
+                    var st = ensureStatus(fresh);
+                    st.setLastRunAt(now.toString());
+                    st.setNextRunAt(null);
+                    st.setMessage("发信等待超时，底层批次可能仍在发送；已自动停用防重复，请核对发信记录后再处理");
+                    if (fresh.getSpec() != null) fresh.getSpec().setEnabled(false);
+                });
+                log.warn("晚安计划定点发信等待超时，已停用防重复", error);
+                return Result.doNotRetry();
+            }
+            updateSchedule(nameOf(task), fresh -> {
+                var st = ensureStatus(fresh);
+                st.setLastRunAt(now.toString());
+                st.setNextRunAt(null);
+                st.setMessage("发送异常中断（已自动停用防重复，请核对失败名单后用失败补发）："
+                    + briefError(error));
+                if (fresh.getSpec() != null) fresh.getSpec().setEnabled(false);
+            });
             log.warn("晚安计划定点发信异常中断，已停用防重复", error);
             return Result.doNotRetry();
         }
         var sent = result == null ? 0 : result.sent();
         var failed = result == null ? 0 : result.failed();
-        status.setLastRunAt(now.toString());
-        status.setNextRunAt(null);
-        status.setLastSentCount(sent);
-        status.setLastFailedCount(failed);
-        status.setMessage("定时发送成功 " + sent + " 封，失败 " + failed + " 封（已自动停用）");
-        spec.setEnabled(false);
-        client.update(task);
-        log.info("晚安计划定点发信完成：{}", status.getMessage());
+        var doneMessage = "定时发送成功 " + sent + " 封，失败 " + failed + " 封（已自动停用）";
+        updateSchedule(nameOf(task), fresh -> {
+            var st = ensureStatus(fresh);
+            st.setLastRunAt(now.toString());
+            st.setNextRunAt(null);
+            st.setLastSentCount(sent);
+            st.setLastFailedCount(failed);
+            st.setMessage(doneMessage);
+            if (fresh.getSpec() != null) fresh.getSpec().setEnabled(false);
+        });
+        log.info("晚安计划定点发信完成：{}", doneMessage);
         return Result.doNotRetry();
+    }
+
+    private static String nameOf(GoodnightSchedule task) {
+        return task.getMetadata() == null ? null : task.getMetadata().getName();
+    }
+
+    /** Mono.block(Duration) 超时会包装为 RuntimeException，需沿 cause 链识别。 */
+    private static boolean hasTimeoutCause(Throwable error) {
+        Throwable cursor = error;
+        while (cursor != null) {
+            if (cursor instanceof java.util.concurrent.TimeoutException) {
+                return true;
+            }
+            cursor = cursor.getCause();
+        }
+        return false;
     }
 
     private static Instant parseInstant(String iso) {

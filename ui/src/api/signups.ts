@@ -53,16 +53,24 @@ export interface MemberItem {
   };
 }
 
+/** 按安全分页逐页拉取全部成员，不再用单次 size:100 静默截断，也不吞错误为空数组。 */
 export async function listMembers(): Promise<MemberItem[]> {
-  try {
+  const all: MemberItem[] = [];
+  const size = 100;
+  for (let page = 0; ; page++) {
     const { data } = await axiosInstance.get(
       "/apis/api.plugin.halo.run/v1alpha1/plugins/PluginMembers/members",
-      { params: { size: 100 } }
+      { params: { page, size } }
     );
-    return (data?.items || []) as MemberItem[];
-  } catch {
-    return [];
+    const items = (data?.items || []) as MemberItem[];
+    all.push(...items);
+    const total = data?.total ?? all.length;
+    if (items.length === 0 || all.length >= total || page > 500) {
+      if (all.length < total) throw new Error("成员列表分页拉取未完整，请刷新重试");
+      break;
+    }
   }
+  return all;
 }
 
 /** 读取插件全部设置 */
@@ -88,6 +96,12 @@ export async function getTextLabels(): Promise<Record<string, string>> {
   }
 }
 
+/** 前台文案的系统默认值（供「还原默认」使用） */
+export async function getTextDefaults(): Promise<Record<string, string>> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/settings/text-defaults`);
+  return data as Record<string, string>;
+}
+
 /** 读取公开配置（含名额使用情况），后台进度卡片与前台报名页共用。 */
 export async function getPublicConfig(): Promise<PublicConfig | undefined> {
   try {
@@ -100,15 +114,45 @@ export async function getPublicConfig(): Promise<PublicConfig | undefined> {
   }
 }
 
-export async function listSignups(page: number, size: number): Promise<SignupList> {
+export async function listSignups(
+  page: number,
+  size: number,
+  keyword?: string,
+  status?: string
+): Promise<SignupList> {
+  const kw = (keyword || "").trim();
+  const st = (status || "").trim();
+  if (kw || st) {
+    // 服务端全量筛选后分页：搜索/状态过滤不再局限于当前页
+    const { data } = await axiosInstance.get(`${ADMIN_URL}/signups/-/search`, {
+      params: { page: page - 1, size, keyword: kw, status: st },
+    });
+    return { items: (data.items || []) as SignupList["items"], total: data.total || 0 } as SignupList;
+  }
   const { data } = await axiosInstance.get(SIGNUPS_URL, {
     params: { page: page - 1, size }, // Halo 分页从 0 开始
   });
   return data as SignupList;
 }
 
+/** 按安全分页大小逐页拉取全部报名（不依赖单次 size:10000，也不会静默截断）。 */
+export async function listAllSignupsPaged(pageSize = 200): Promise<SignupList["items"]> {
+  const all: SignupList["items"] = [];
+  let page = 1;
+  for (;;) {
+    const data = await listSignups(page, pageSize);
+    const items = data.items || [];
+    all.push(...items);
+    const total = data.total || 0;
+    if (items.length === 0 || all.length >= total) break;
+    if (page > 500) throw new Error("报名列表分页拉取未完整，请刷新重试");
+    page++;
+  }
+  return all;
+}
+
 export async function deleteSignup(name: string): Promise<void> {
-  await axiosInstance.delete(`${SIGNUPS_URL}/${name}`);
+  await axiosInstance.delete(`${SIGNUPS_URL}/${encodeURIComponent(name)}`);
 }
 
 /** 下载导出 CSV（带 BOM），用 blob 触发浏览器下载。 */
@@ -118,15 +162,21 @@ export async function exportCsv(): Promise<void> {
   });
   const blob = new Blob([data], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  const now = new Date();
-  const p = (n: number) => String(n).padStart(2, "0");
-  a.download = `goodnight-signups-${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}.csv`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
+  try {
+    const a = document.createElement("a");
+    a.href = url;
+    const now = new Date();
+    const p = (n: number) => String(n).padStart(2, "0");
+    a.download = `goodnight-signups-${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    // 过早 revoke 会让部分浏览器下载失败；延后释放并吞掉异常
+    setTimeout(() => {
+      try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+    }, 60000);
+  }
 }
 
 /** 修改整条报名记录（称呼/邮箱/学校/校墙/晚安内容）。先取回完整对象再整体写回，避免丢字段。 */
@@ -137,9 +187,9 @@ export async function updateSignup(name: string, patch: {
   wall?: string;
   wish?: string;
 }): Promise<void> {
-  const { data } = await axiosInstance.get(`${SIGNUPS_URL}/${name}`);
+  const { data } = await axiosInstance.get(`${SIGNUPS_URL}/${encodeURIComponent(name)}`);
   await axiosInstance.put(
-    `${SIGNUPS_URL}/${name}`,
+    `${SIGNUPS_URL}/${encodeURIComponent(name)}`,
     { ...data, spec: { ...(data?.spec || {}), ...patch } },
     { headers: { "Content-Type": "application/json" } }
   );
@@ -147,9 +197,9 @@ export async function updateSignup(name: string, patch: {
 
 /** 修改某条报名的晚安内容（先取回完整对象再整体写回，避免丢字段）。 */
 export async function updateSignupWish(name: string, wish: string): Promise<void> {
-  const { data } = await axiosInstance.get(`${SIGNUPS_URL}/${name}`);
+  const { data } = await axiosInstance.get(`${SIGNUPS_URL}/${encodeURIComponent(name)}`);
   await axiosInstance.put(
-    `${SIGNUPS_URL}/${name}`,
+    `${SIGNUPS_URL}/${encodeURIComponent(name)}`,
     { ...data, spec: { ...(data?.spec || {}), wish } },
     { headers: { "Content-Type": "application/json" } }
   );
@@ -267,6 +317,14 @@ export async function saveLetter(input: {
     timeout: 60000,
   });
   return data?.name || "";
+}
+
+/** 仅切换任务启停：不提交未保存的正文与其它字段（HALO-041） */
+export async function toggleLetterEnabled(name: string, enabled: boolean): Promise<void> {
+  await axiosInstance.patch(
+    `${ADMIN_URL}/letters/${encodeURIComponent(name)}/enabled`,
+    { enabled }
+  );
 }
 
 /** 删除一条任务 */

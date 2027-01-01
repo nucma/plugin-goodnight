@@ -25,7 +25,7 @@ export default definePlugin({
         name: "GoodnightSignups",
         component: () => import("./views/SignupList.vue"),
         meta: {
-          permissions: ["plugin:goodnight:view"],
+          permissions: ["plugin:goodnight:manage"],
           title: "晚安",
           menu: {
             name: "晚安",

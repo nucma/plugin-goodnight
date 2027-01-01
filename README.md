@@ -31,4 +31,4 @@ export CI=true
 
 ## 版本
 
-`0.MINOR.PATCH`：体系级改动升 MINOR，修复升 PATCH；分支 `cqxql` 开发，`main` 只发版。当前版本 `0.0.61`。
+`0.MINOR.PATCH`：体系级改动升 MINOR，修复升 PATCH；分支 `cqxql` 开发，`main` 只发版。当前版本 `0.0.62`。

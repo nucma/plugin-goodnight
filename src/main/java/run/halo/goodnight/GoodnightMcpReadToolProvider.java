@@ -17,6 +17,10 @@ import org.springframework.data.domain.Sort;
 /** 晚安计划只读 MCP 工具：查询报名、晚安信、统计、退订、等候名单与配置。 */
 final class GoodnightMcpReadToolProvider implements McpToolProvider {
 
+    /** MCP 只读工具单次返回/扫描上限，防止大表把结果全部拉进内存（HALO-025）。 */
+    private static final int MAX_MCP_ROWS = 500;
+    private static final int MAX_MCP_SCAN = 20000;
+
     private final ReactiveExtensionClient client;
     private final GoodnightSettingStore settingStore;
     private final UnsubscribeService unsubscribeService;
@@ -106,7 +110,8 @@ final class GoodnightMcpReadToolProvider implements McpToolProvider {
             "列出晚安信任务",
             McpToolSupport.emptySchema(),
             true)
-            .handler(inv -> client.listAll(GoodnightLetter.class, null, Sort.unsorted()).collectList().map(all -> {
+            .handler(inv -> client.listAll(GoodnightLetter.class, null, Sort.unsorted())
+                .take(MAX_MCP_ROWS).collectList().map(all -> {
                 var items = all.stream().map(l -> {
                     var m = new LinkedHashMap<String, Object>();
                     var spec = l.getSpec();
@@ -169,7 +174,8 @@ final class GoodnightMcpReadToolProvider implements McpToolProvider {
             "列出等候名单",
             McpToolSupport.emptySchema(),
             true)
-            .handler(inv -> client.listAll(GoodnightWaitlist.class, null, Sort.unsorted()).collectList().map(all -> {
+            .handler(inv -> client.listAll(GoodnightWaitlist.class, null, Sort.unsorted())
+                .take(MAX_MCP_ROWS).collectList().map(all -> {
                 var items = all.stream().map(w -> {
                     var m = new LinkedHashMap<String, Object>();
                     var spec = w.getSpec();
@@ -193,7 +199,8 @@ final class GoodnightMcpReadToolProvider implements McpToolProvider {
             "列出退订名单",
             McpToolSupport.emptySchema(),
             true)
-            .handler(inv -> client.listAll(Unsubscribe.class, null, Sort.unsorted()).collectList().map(all -> {
+            .handler(inv -> client.listAll(Unsubscribe.class, null, Sort.unsorted())
+                .take(MAX_MCP_ROWS).collectList().map(all -> {
                 var emails = all.stream().map(u -> u.getSpec() == null ? "" :
                     McpToolSupport.maskEmail(u.getSpec().getEmail())).filter(e -> !e.isEmpty()).toList();
                 return McpToolSupport.okResult("count", emails.size(), "emails", emails);
@@ -225,7 +232,8 @@ final class GoodnightMcpReadToolProvider implements McpToolProvider {
             "列出报名邮箱域名",
             McpToolSupport.emptySchema(),
             true)
-            .handler(inv -> client.listAll(Signup.class, null, Sort.unsorted()).collectList().map(all -> {
+            .handler(inv -> client.listAll(Signup.class, null, Sort.unsorted())
+                .take(MAX_MCP_SCAN).collectList().map(all -> {
                 var domains = all.stream().map(s -> s.getSpec() == null ? "" :
                     McpToolSupport.nz(s.getSpec().getEmail()))
                     .filter(e -> e.contains("@"))

@@ -37,7 +37,8 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
     /** 锁冲突重试最长持续时间：超过则停止自动重试，避免无限推迟。 */
     static final Duration MAX_LOCK_RETRY_WINDOW = Duration.ofMinutes(30);
     /** 单次发送阻塞上限（略大于邮件服务 6 小时整批超时）。 */
-    static final Duration SEND_TIMEOUT = Duration.ofMinutes(5);
+    /** 与批量发信目标时长（1 小时）对齐，避免大名单 5 分钟超时后被误判失败/重复投递。 */
+    static final Duration SEND_TIMEOUT = Duration.ofMinutes(70);
     /** sending 状态卡死阈值：大名单发送可能超过 90 分钟，阈值放宽到 8 小时避免误判。 */
     static final Duration SENDING_STALE = Duration.ofHours(8);
     static final String LOCK_RETRY_FLAG = "锁冲突推迟重试";
@@ -233,11 +234,27 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
             log.warn("定时晚安信[{}]因全局发信锁占用推迟 1 分钟重试", spec.getTitle());
             return new Result(true, Duration.ofMinutes(1));
         } catch (OutOfMemoryError | RuntimeException error) {
+            if (hasTimeoutCause(error)) {
+                log.warn("定时晚安信[{}]等待发信结果超时，底层可能仍在发送，已停止自动重试", spec.getTitle(), error);
+                markAbortedSafely(name, "发信等待超时，底层批次可能仍在发送（已停止自动重试防重复，请核对发信记录）");
+                return Result.doNotRetry();
+            }
             log.error("定时晚安信[{}]异常中断（含 OOM），已停止自动重试防重复投递", spec.getTitle(), error);
             markAbortedSafely(name, "发送异常中断（已停止自动重试以防重复投递，请核对失败名单后用失败补发）："
                 + briefError(error));
         }
         return Result.doNotRetry();
+    }
+
+    private static boolean hasTimeoutCause(Throwable error) {
+        Throwable cursor = error;
+        while (cursor != null) {
+            if (cursor instanceof java.util.concurrent.TimeoutException) {
+                return true;
+            }
+            cursor = cursor.getCause();
+        }
+        return false;
     }
 
     private void markAbortedSafely(String name, String message) {

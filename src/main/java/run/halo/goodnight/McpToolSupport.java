@@ -117,7 +117,7 @@ final class McpToolSupport {
         m.put("nickname", nz(spec.getNickname()));
         m.put("school", nz(spec.getSchool()));
         m.put("status", nz(spec.getStatus()));
-        m.put("exchangeSelected", spec.isExchangeSelected());
+        m.put("exchangeSelected", !Boolean.FALSE.equals(spec.getExchangeSelected()));
         return m;
     }
 

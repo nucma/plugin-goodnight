@@ -194,17 +194,22 @@ public class HaloMailService {
                                String to, String subject, String htmlBody, boolean large) throws Exception {
         var props = new Properties();
         props.put("mail.smtp.auth", "true");
-        SmtpMailService.validateSmtpEndpoint(host, port);
+        var addresses = SmtpMailService.validateSmtpEndpoint(host, port);
         props.put("mail.smtp.host", host);
         props.put("mail.smtp.port", String.valueOf(port));
         props.put("mail.smtp.connectiontimeout", large ? "15000" : "10000");
         props.put("mail.smtp.timeout", large ? "60000" : "10000");
         props.put("mail.smtp.writetimeout", large ? "60000" : "10000");
+        if (addresses != null) {
+            var factory = new SmtpMailService.PinnedSocketFactory(addresses);
+            props.put("mail.smtp.socketFactory", factory);
+            props.put("mail.smtp.socketFactory.fallback", "false");
+            props.put("mail.smtp.ssl.socketFactory", factory);
+        }
         if ("SSL".equalsIgnoreCase(encryption)) {
             props.put("mail.smtp.ssl.enable", "true");
-            props.put("mail.smtp.socketFactory.class", "javax.net.ssl.SSLSocketFactory");
-            props.put("mail.smtp.socketFactory.port", String.valueOf(port));
-        } else if ("TLS".equalsIgnoreCase(encryption)) {
+        } else if (!Boolean.getBoolean("nucma.mail.allowLoopbackForTests")) {
+            // Halo 系统邮箱同样不允许明文降级；TLS/未声明加密均强制 STARTTLS
             props.put("mail.smtp.starttls.enable", "true");
             props.put("mail.smtp.starttls.required", "true");
         }
@@ -236,7 +241,12 @@ public class HaloMailService {
         message.setContent(htmlBody == null ? "" : htmlBody, "text/html;charset=UTF-8");
         message.saveChanges();
 
-        Transport.send(message);
+        try {
+            Transport.send(message);
+        } catch (Exception e) {
+            // 已进入投递阶段：无论异常文案是否含 auth，一律按「结果未知」处理，避免换通道重发
+            throw new MailOutcome.DeliveryPhaseException(e);
+        }
         // 这个方法被验证码、群发、测试发信、报名回执共用，日志不能写死「验证码邮件」；
         // 带上主题即可准确区分是哪种邮件。
         log.info("邮件已由插件通过 Halo 邮箱配置发出（{} → {}，主题：{}）", from, to,
