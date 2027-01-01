@@ -62,6 +62,7 @@ public class HaloMailService {
      */
     public Mono<MailOutcome> send(String to, String subject, String htmlBody) {
         return settingStore.get().flatMap(cfg -> {
+            SmtpMailService.configureAllowedSmtpHosts(cfg.getAllowedSmtpHosts());
             var account = fallbackAccount(cfg);
             if (account == null) {
                 return Mono.just(MailOutcome.NOT_CONFIGURED);

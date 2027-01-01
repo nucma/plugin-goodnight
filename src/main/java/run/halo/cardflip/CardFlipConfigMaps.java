@@ -17,8 +17,10 @@ final class CardFlipConfigMaps {
     }
 
     static Mono<ConfigMap> fetch(ReactiveExtensionClient client, String name) {
-        return client.fetch(ConfigMap.class, name)
-            .onErrorResume(CardFlipConfigMaps::isNotFound, e -> Mono.empty());
+        return Mono.defer(() -> {
+            var result = client.fetch(ConfigMap.class, name);
+            return result == null ? Mono.<ConfigMap>empty() : result;
+        }).onErrorResume(CardFlipConfigMaps::isNotFound, e -> Mono.empty());
     }
 
     static boolean isNotFound(Throwable error) {

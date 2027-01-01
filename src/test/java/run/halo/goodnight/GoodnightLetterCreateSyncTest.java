@@ -63,6 +63,7 @@ class GoodnightLetterCreateSyncTest {
             extensionClient,
             mock(ExtensionClient.class),
             mock(MailboxCleanupService.class),
+            mock(GoodnightSendLock.class),
             mock(GoodnightSignupService.class),
             mock(GoodnightResendService.class),
             new GoodnightLetterBodyStore(java.nio.file.Path.of(System.getProperty("java.io.tmpdir"), "gn-test-bodies")));
@@ -112,6 +113,7 @@ class GoodnightLetterCreateSyncTest {
                 mock(ReactiveExtensionClient.class),
                 mock(ExtensionClient.class),
                 mock(MailboxCleanupService.class),
+                mock(GoodnightSendLock.class),
                 mock(GoodnightSignupService.class),
                 mock(GoodnightResendService.class),
                 bodyStore);

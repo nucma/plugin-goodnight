@@ -43,14 +43,48 @@ public class ExchangeDistributionService {
             return new AbstractMap<>() {
                 @Override
                 public Set<Entry<String, LetterSnapshot>> entrySet() {
-                    Set<Entry<String, LetterSnapshot>> out = new LinkedHashSet<>();
-                    for (var e : assignments.entrySet()) {
-                        var snap = snapshotOf(e.getValue());
-                        if (snap != null) {
-                            out.add(Map.entry(e.getKey(), snap));
+                    // 惰性视图：按迭代逐条生成快照，绝不一次性物化全量快照集合（HALO-042）
+                    return new java.util.AbstractSet<>() {
+                        @Override
+                        public java.util.Iterator<Entry<String, LetterSnapshot>> iterator() {
+                            var it = assignments.entrySet().iterator();
+                            return new java.util.Iterator<>() {
+                                private Entry<String, LetterSnapshot> next;
+                                private boolean ready;
+
+                                @Override
+                                public boolean hasNext() {
+                                    if (ready) return true;
+                                    while (it.hasNext()) {
+                                        var e = it.next();
+                                        var snap = snapshotOf(e.getValue());
+                                        if (snap != null) {
+                                            next = Map.entry(e.getKey(), snap);
+                                            ready = true;
+                                            return true;
+                                        }
+                                    }
+                                    return false;
+                                }
+
+                                @Override
+                                public Entry<String, LetterSnapshot> next() {
+                                    if (!hasNext()) throw new java.util.NoSuchElementException();
+                                    ready = false;
+                                    return next;
+                                }
+                            };
                         }
-                    }
-                    return out;
+
+                        @Override
+                        public int size() {
+                            int count = 0;
+                            for (var e : assignments.entrySet()) {
+                                if (snapshotOf(e.getValue()) != null) count++;
+                            }
+                            return count;
+                        }
+                    };
                 }
 
                 @Override
@@ -78,9 +112,8 @@ public class ExchangeDistributionService {
         }
     }
 
-    /** 信件池条目：每封信只保留一份紧凑正文与哈希摘要，供稳定性/去重判定。 */
-    public record LetterEntry(String subject, String body, String compactBody,
-                              boolean hasWishToken, String key) {}
+    /** 信件池条目：每封信只保留一份正文与哈希摘要，不再额外持有 compactBody 副本（HALO-042）。 */
+    public record LetterEntry(String subject, String body, boolean hasWishToken, String key) {}
 
     /** 从任务配置生成分发计划（纯内存，无需访问存储；CPU 计算切到 boundedElastic）。 */
     public Mono<Plan> build(List<Signup> recipients, GoodnightLetter.Spec spec) {
@@ -157,14 +190,14 @@ public class ExchangeDistributionService {
                 continue;
             }
             var email = normalize(s.getEmail());
-            var wishCompact = compact(nz(s.getWish()));
+            var wishCompact = compactNeedle(nz(s.getWish()));
             int seen = 0;
             int chosenIdx = -1;
             // 按该邮箱的固定排列找第 nightIndex 个可用信件（不重复、不把本人寄语发回本人）
             for (var idx : shuffledOrder(size, email)) {
                 var entry = entries.get(idx);
                 boolean blocked = entry.hasWishToken()
-                    || (!wishCompact.isEmpty() && entry.compactBody().contains(wishCompact));
+                    || (!wishCompact.isEmpty() && containsIgnoringWhitespace(entry.body(), wishCompact));
                 if (blocked) {
                     continue;
                 }
@@ -202,8 +235,36 @@ public class ExchangeDistributionService {
     }
 
     private static LetterEntry toEntry(String subject, String body) {
-        return new LetterEntry(subject, body, compact(body),
+        return new LetterEntry(subject, body,
             body.toLowerCase(Locale.ROOT).contains("{{wish}}"), digestKey(subject, body));
+    }
+
+    /** 流式忽略空白的子串匹配，不构造紧凑正文副本（HALO-042）。 */
+    /** 去掉空白得到紧凑匹配串，避免保留整份正文双份拷贝（HALO-042）。 */
+    private static String compactNeedle(String value) {
+        if (value == null || value.isEmpty()) return "";
+        var sb = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (!Character.isWhitespace(c)) sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    static boolean containsIgnoringWhitespace(String body, String compactNeedle) {
+        if (body == null || compactNeedle == null || compactNeedle.isEmpty()) return false;
+        int matched = 0;
+        for (int i = 0; i < body.length(); i++) {
+            char c = body.charAt(i);
+            if (Character.isWhitespace(c)) continue;
+            if (c == compactNeedle.charAt(matched)) {
+                matched++;
+                if (matched == compactNeedle.length()) return true;
+            } else {
+                matched = (c == compactNeedle.charAt(0)) ? 1 : 0;
+            }
+        }
+        return false;
     }
 
     private static int nightIndex(List<GoodnightLetter> tasks, GoodnightLetter current) {
@@ -249,17 +310,6 @@ public class ExchangeDistributionService {
             Collections.swap(order, i, j);
         }
         return order;
-    }
-
-    private static String compact(String value) {
-        var sb = new StringBuilder(value.length());
-        for (var i = 0; i < value.length(); i++) {
-            var ch = value.charAt(i);
-            if (!Character.isWhitespace(ch)) {
-                sb.append(ch);
-            }
-        }
-        return sb.toString();
     }
 
     private static List<GoodnightLetter.Letter> enabledLetters(GoodnightLetter.Spec spec) {

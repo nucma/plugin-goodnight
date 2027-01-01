@@ -23,28 +23,31 @@ import reactor.core.publisher.Mono;
  * <p>身份由服务端从客户端 IP 归一并哈希生成，不接受客户端自报 device 决定额度。
  * 读失败、解析失败一律向上传播而不是返回空表，避免一次瞬时错误清空当天记录。</p>
  *
- * <p>容量治理（HALO-147/237）：{@code v2|} 明细列表最多保留 100 条（仅用于去重与展示），
- * 当日额度计数单独保存在 {@code q|} 键中，不会被 100 条上限截断；超过身份上限时按最后活动
- * 时间只淘汰 {@code v2|} 明细，永不淘汰当日仍影响额度的 {@code q|} 计数与 {@code idem|} 幂等键，
- * 因此被淘汰的活跃用户不会重置额度或重复抽卡。</p>
+ * <p>容量治理与按日分片（HALO-147/237/284/285）：{@code v2|} 明细列表最多保留 100 条（仅展示），
+ * 当日额度 {@code q|}、幂等 {@code idem|}、去重 {@code d|} 与活动键独立保存在按日分片的
+ * {@code cardflip-draw-quota-YYYY-MM-DD} ConfigMap 中；过期分片与超额身份按最后活动时间淘汰，
+ * 单日身份总量有硬护栏，绝不因明细截断/淘汰而重置额度或让已抽卡重复抽到。</p>
  *
- * <p>写入采用「单次 fetch 的同一实体上合并修改再 update」：额度判定、追加记录与幂等键写入
- * 都在同一次读-改-写内完成，并发写靠乐观锁冲突重试，其它错误不重试以免重复记账。</p>
+ * <p>写入采用「同一实体上合并修改再 update」+ 乐观锁冲突重试；其它错误不重试以免重复记账。</p>
  */
 @Component
 public class CardFlipDrawStore {
 
     public static final String CONFIG_MAP_NAME = "cardflip-draw-records";
+    public static final String QUOTA_CONFIG_MAP_PREFIX = "cardflip-draw-quota-";
     public static final String DRAW_KEY = "draw";
 
     private static final String RECORD_PREFIX = "v2|";
     private static final String IDEM_PREFIX = "idem|";
     private static final String QUOTA_PREFIX = "q|";
     private static final String ACTIVE_PREFIX = "act|";
-    private static final int MAX_IDEM_IDS = 50;
+    private static final String DEDUP_PREFIX = "d|";
+    private static final int MAX_IDEM_IDS = 500;
+    private static final int MAX_DEDUP_IDS = 500;
     private static final int MAX_RETRY = 5;
-    /** 单 ConfigMap 容量护栏：明细身份键上限与单身份明细上限，防止读改写放大与 OOM（HALO-147）。 */
+    /** 容量护栏（HALO-147/285）：明细身份键、配额分片身份键与单身份明细上限。 */
     static final int MAX_IDENTITIES_PER_DAY = 3000;
+    static final int MAX_QUOTA_IDENTITIES_PER_DAY = 6000;
     static final int MAX_RECORDS_PER_IDENTITY = 100;
 
     private static final Logger log = LoggerFactory.getLogger(CardFlipDrawStore.class);
@@ -59,18 +62,27 @@ public class CardFlipDrawStore {
         .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
 
     /** 单次写入结果；quotaExhausted / duplicate 时不会落盘；replayed 表示幂等键命中未重复记账。 */
-    public record DrawResult(List<String> drawn, boolean quotaExhausted, boolean duplicate, boolean replayed) {
+    public record DrawResult(List<String> drawn, boolean quotaExhausted, boolean duplicate,
+                             boolean replayed, int usedToday) {
         public DrawResult(List<String> drawn, boolean quotaExhausted, boolean duplicate) {
-            this(drawn, quotaExhausted, duplicate, false);
+            this(drawn, quotaExhausted, duplicate, false, drawn.size());
+        }
+
+        public DrawResult(List<String> drawn, boolean quotaExhausted, boolean duplicate, boolean replayed) {
+            this(drawn, quotaExhausted, duplicate, replayed, drawn.size());
         }
 
         public static DrawResult empty() {
-            return new DrawResult(List.of(), false, false, false);
+            return new DrawResult(List.of(), false, false, false, 0);
         }
     }
 
     private static String today() {
         return LocalDate.now(ZoneId.of("Asia/Shanghai")).toString();
+    }
+
+    static String quotaConfigMapName() {
+        return QUOTA_CONFIG_MAP_PREFIX + today();
     }
 
     private static String keyOf(String identity) {
@@ -89,6 +101,10 @@ public class CardFlipDrawStore {
         return ACTIVE_PREFIX + today() + "|" + identity;
     }
 
+    private static String dedupKeyOf(String identity) {
+        return DEDUP_PREFIX + today() + "|" + identity;
+    }
+
     private static boolean isCurrentKey(String key) {
         if (key == null) {
             return false;
@@ -97,15 +113,18 @@ public class CardFlipDrawStore {
         return key.startsWith(RECORD_PREFIX + date + "|")
             || key.startsWith(IDEM_PREFIX + date + "|")
             || key.startsWith(QUOTA_PREFIX + date + "|")
-            || key.startsWith(ACTIVE_PREFIX + date + "|");
+            || key.startsWith(ACTIVE_PREFIX + date + "|")
+            || key.startsWith(DEDUP_PREFIX + date + "|");
     }
 
     /** 今日全站已记录抽卡总条数（按独立额度计数汇总，不受单身份 100 条明细上限影响）。 */
     public Mono<Integer> todayDrawTotal() {
         String prefix = QUOTA_PREFIX + today() + "|";
-        return readAll().map(all -> {
+        return Mono.zip(readQuotaAll(), readAll()).map(tuple -> {
+            var quota = tuple.getT1();
+            var detail = tuple.getT2();
             int sum = 0;
-            for (var entry : all.entrySet()) {
+            for (var entry : quota.entrySet()) {
                 if (entry.getKey() == null || !entry.getKey().startsWith(prefix)) {
                     continue;
                 }
@@ -113,17 +132,27 @@ public class CardFlipDrawStore {
             }
             // 兼容升级前只有 v2| 明细的存量数据
             String legacyPrefix = RECORD_PREFIX + today() + "|";
-            for (var entry : all.entrySet()) {
+            for (var entry : detail.entrySet()) {
                 if (entry.getKey() == null || !entry.getKey().startsWith(legacyPrefix)) {
                     continue;
                 }
                 String identity = entry.getKey().substring(legacyPrefix.length());
-                if (!all.containsKey(quotaKeyOf(identity))) {
+                if (!quota.containsKey(quotaKeyOf(identity))) {
                     sum += parseList(entry.getValue(), entry.getKey()).size();
                 }
             }
             return sum;
         });
+    }
+
+    /** 今日已用额度（来自独立 q| 计数，明细截断/淘汰不影响）。 */
+    public Mono<Integer> usedToday(String identity) {
+        if (identity == null || identity.isBlank()) {
+            return Mono.just(0);
+        }
+        return Mono.zip(readQuotaAll(), drawnToday(identity)).map(tuple ->
+            usedTodayOf(tuple.getT1().get(quotaKeyOf(identity)), quotaKeyOf(identity),
+                tuple.getT2().size()));
     }
 
     /** 读取某 identity 当天已抽卡片 id 列表。读失败不吞错，避免把额度误判为 0。 */
@@ -160,26 +189,34 @@ public class CardFlipDrawStore {
         final String idemKey = idemKeyOf(identity);
         final String quotaKey = quotaKeyOf(identity);
         final String activeKey = activeKeyOf(identity);
+        final String dedupKey = dedupKeyOf(identity);
         final String reqId = requestId == null ? "" : requestId.trim();
-        return CardFlipConfigMaps.fetch(client, CONFIG_MAP_NAME)
-            .flatMap(cm -> {
-                Map<String, String> data = cm.getData() == null
-                    ? new HashMap<>() : new HashMap<>(cm.getData());
-                List<String> existing = parseList(data.get(key), key);
-                int usedToday = Math.max(parseQuotaCount(data.get(quotaKey), quotaKey), existing.size());
+        return Mono.zip(fetchOptional(quotaConfigMapName()), fetchOptional(CONFIG_MAP_NAME))
+            .flatMap(tuple -> {
+                var quotaCm = tuple.getT1().orElse(null);
+                var detailCm = tuple.getT2().orElse(null);
+                Map<String, String> quota = quotaCm == null || quotaCm.getData() == null
+                    ? new HashMap<>() : new HashMap<>(quotaCm.getData());
+                Map<String, String> detail = detailCm == null || detailCm.getData() == null
+                    ? new HashMap<>() : new HashMap<>(detailCm.getData());
+                List<String> existing = parseList(detail.get(key), key);
+                int usedToday = usedTodayOf(quota.get(quotaKey), quotaKey, existing.size());
 
-                // 幂等命中：同一请求重试不再追加也不再计数
-                if (!reqId.isEmpty()) {
-                    List<String> seen = parseIdemList(data.get(idemKey));
-                    if (seen.contains(reqId)) {
-                        return Mono.just(new DrawResult(existing, false, false, true));
-                    }
+                // 幂等命中：只存请求 ID 摘要，避免长 nonce 撑大 ConfigMap（HALO-237）
+                String reqHash = reqId.isEmpty() ? "" : sha256Hex(reqId);
+                List<String> seen = parseIdemList(quota.get(idemKey));
+                if (!reqHash.isEmpty() && seen.contains(reqHash)) {
+                    return Mono.just(new DrawResult(existing, false, false, true, usedToday));
                 }
                 if (dailyDrawLimit > 0 && usedToday >= dailyDrawLimit) {
-                    return Mono.just(new DrawResult(existing, true, false));
+                    return Mono.just(new DrawResult(existing, true, false, false, usedToday));
                 }
-                if (!allowDuplicates && existing.contains(cardId)) {
-                    return Mono.just(new DrawResult(existing, false, true));
+                // 独立去重键 d| 不随明细 100 条截断或身份淘汰失效（HALO-284）；
+                // 并按存量 v2| 明细种子初始化，避免按日分片上线当天旧卡被重复抽到
+                var dedup = new java.util.LinkedHashSet<>(parseIdemList(quota.get(dedupKey)));
+                dedup.addAll(existing);
+                if (!allowDuplicates && (dedup.contains(cardId) || existing.contains(cardId))) {
+                    return Mono.just(new DrawResult(existing, false, true, false, usedToday));
                 }
 
                 List<String> updated = new ArrayList<>(existing);
@@ -188,66 +225,98 @@ public class CardFlipDrawStore {
                     updated.remove(0);
                 }
                 try {
-                    data.put(key, MAPPER.writeValueAsString(updated));
-                    // 独立计数键：明细列表截断到 100 条也不影响当日额度判定
-                    data.put(quotaKey, String.valueOf(usedToday + 1));
-                    data.put(activeKey, String.valueOf(System.currentTimeMillis()));
-                    if (!reqId.isEmpty()) {
-                        List<String> seen = parseIdemList(data.get(idemKey));
-                        seen.add(reqId);
-                        while (seen.size() > MAX_IDEM_IDS) {
-                            seen.remove(0);
-                        }
-                        data.put(idemKey, MAPPER.writeValueAsString(seen));
+                    detail.put(key, MAPPER.writeValueAsString(updated));
+                    quota.put(quotaKey, String.valueOf(usedToday + 1));
+                    quota.put(activeKey, String.valueOf(System.currentTimeMillis()));
+                    dedup.add(cardId);
+                    quota.put(dedupKey, MAPPER.writeValueAsString(trimTail(dedup, MAX_DEDUP_IDS)));
+                    if (!reqHash.isEmpty()) {
+                        seen.add(reqHash);
+                        quota.put(idemKey, MAPPER.writeValueAsString(trimTail(seen, MAX_IDEM_IDS)));
                     }
                 } catch (Exception e) {
                     return Mono.error(e);
                 }
-                // 只保留今天（含额度与幂等键）；明细超限时按最后活动淘汰旧明细，不动额度/幂等键
-                pruneData(data, key);
-                cm.setData(data);
-                return client.update(cm).thenReturn(new DrawResult(updated, false, false));
+                pruneQuotaData(quota, identity);
+                pruneData(detail, key, quota);
+                return saveConfigMap(quotaCm, quotaConfigMapName(), quota)
+                    .then(Mono.defer(() -> saveConfigMap(detailCm, CONFIG_MAP_NAME, detail)))
+                    .thenReturn(new DrawResult(updated, false, false, false, usedToday + 1));
             })
-            .switchIfEmpty(Mono.defer(() -> {
-                ConfigMap fresh = new ConfigMap();
-                Metadata meta = new Metadata();
-                meta.setName(CONFIG_MAP_NAME);
-                fresh.setMetadata(meta);
-                Map<String, String> data = new HashMap<>();
-                List<String> updated = new ArrayList<>();
-                updated.add(cardId);
-                try {
-                    data.put(key, MAPPER.writeValueAsString(updated));
-                    data.put(quotaKey, "1");
-                    data.put(activeKey, String.valueOf(System.currentTimeMillis()));
-                    if (!reqId.isEmpty()) {
-                        List<String> seen = new ArrayList<>();
-                        seen.add(reqId);
-                        data.put(idemKey, MAPPER.writeValueAsString(seen));
-                    }
-                } catch (Exception e) {
-                    return Mono.<DrawResult>error(e);
-                }
-                fresh.setData(data);
-                return client.create(fresh).thenReturn(new DrawResult(updated, false, false));
-            }))
             .onErrorResume(e -> retryable(attempt, e)
                 ? Mono.delay(Duration.ofMillis(60L * (attempt + 1)))
                     .then(recordWithRetry(identity, cardId, reqId, dailyDrawLimit, allowDuplicates, attempt + 1))
                 : Mono.error(e));
     }
 
+    private Mono<java.util.Optional<ConfigMap>> fetchOptional(String name) {
+        return CardFlipConfigMaps.fetch(client, name).map(java.util.Optional::of)
+            .defaultIfEmpty(java.util.Optional.empty());
+    }
+
+    private Mono<Void> saveConfigMap(ConfigMap cm, String name, Map<String, String> data) {
+        if (cm != null) {
+            cm.setData(data);
+            return client.update(cm).then();
+        }
+        var fresh = new ConfigMap();
+        var meta = new Metadata();
+        meta.setName(name);
+        fresh.setMetadata(meta);
+        fresh.setData(data);
+        return client.create(fresh).then();
+    }
+
+    private static <T> List<T> trimTail(java.util.Collection<T> items, int max) {
+        var list = new ArrayList<>(items);
+        while (list.size() > max) {
+            list.remove(0);
+        }
+        return list;
+    }
+
+    private static String sha256Hex(String raw) {
+        try {
+            var md = java.security.MessageDigest.getInstance("SHA-256");
+            return java.util.HexFormat.of().formatHex(
+                md.digest(raw.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            return Integer.toHexString(raw.hashCode());
+        }
+    }
+
+    private static void pruneQuotaData(Map<String, String> quota, String currentIdentity) {
+        quota.keySet().removeIf(k -> !isCurrentKey(k));
+        String prefix = QUOTA_PREFIX + today() + "|";
+        var others = quota.keySet().stream()
+            .filter(k -> k != null && k.startsWith(prefix))
+            .map(k -> k.substring(prefix.length()))
+            .filter(id -> !id.equals(currentIdentity))
+            .sorted(java.util.Comparator.comparingLong(id ->
+                parseLongSafe(quota.get(ACTIVE_PREFIX + today() + "|" + id))))
+            .toList();
+        int excess = others.size() + 1 - MAX_QUOTA_IDENTITIES_PER_DAY;
+        for (int i = 0; i < Math.min(Math.max(0, excess), others.size()); i++) {
+            String id = others.get(i);
+            quota.remove(QUOTA_PREFIX + today() + "|" + id);
+            quota.remove(IDEM_PREFIX + today() + "|" + id);
+            quota.remove(DEDUP_PREFIX + today() + "|" + id);
+            quota.remove(ACTIVE_PREFIX + today() + "|" + id);
+        }
+    }
+
     /**
      * 只保留当日键；当明细身份键超过上限时，按最后活动时间淘汰最旧的非当前身份明细
      * （同时删其活动键），绝不删除当日额度计数 {@code q|} 与幂等键 {@code idem|}（HALO-237）。
      */
-    private static void pruneData(Map<String, String> data, String currentKey) {
+    private static void pruneData(Map<String, String> data, String currentKey,
+                                  Map<String, String> quota) {
         data.keySet().removeIf(k -> !isCurrentKey(k));
         String prefix = RECORD_PREFIX + today() + "|";
         var identityKeys = data.keySet().stream()
             .filter(k -> k != null && k.startsWith(prefix) && !k.equals(currentKey))
             .sorted(java.util.Comparator.comparingLong(k ->
-                parseLongSafe(data.get(ACTIVE_PREFIX + today() + "|"
+                parseLongSafe(quota.get(ACTIVE_PREFIX + today() + "|"
                     + k.substring(prefix.length())))))
             .toList();
         int excess = identityKeys.size() + 1 - MAX_IDENTITIES_PER_DAY;
@@ -268,6 +337,14 @@ public class CardFlipDrawStore {
         } catch (NumberFormatException e) {
             return 0L;
         }
+    }
+
+    /** 有独立 q| 计数时以它为准；仅升级前没有 q| 的存量身份回退到明细条数（HALO-284）。 */
+    private static int usedTodayOf(String quotaRaw, String quotaKey, int detailSize) {
+        if (quotaRaw == null || quotaRaw.isBlank()) {
+            return detailSize;
+        }
+        return Math.max(0, parseQuotaCount(quotaRaw, quotaKey));
     }
 
     private static int parseQuotaCount(String raw, String key) {
@@ -310,13 +387,36 @@ public class CardFlipDrawStore {
     }
 
     private Mono<Map<String, String>> readAll() {
-        return CardFlipConfigMaps.fetch(client, CONFIG_MAP_NAME)
+        return readData(CONFIG_MAP_NAME);
+    }
+
+    private Mono<Map<String, String>> readQuotaAll() {
+        return readData(quotaConfigMapName());
+    }
+
+    private Mono<Map<String, String>> readData(String name) {
+        return CardFlipConfigMaps.fetch(client, name)
             .map(cm -> {
-                Map<String, String> data = cm.getData() == null
-                    ? new HashMap<>() : new HashMap<>(cm.getData());
+                Map<String, String> data =
+                    cm.getData() == null ? new HashMap<>() : new HashMap<>(cm.getData());
                 return data;
             })
             .defaultIfEmpty(new HashMap<String, String>());
+    }
+
+    /** 清理过期按日配额分片（保留 2 天，便于排查），避免 ConfigMap 数量无上限增长（HALO-285）。 */
+    public Mono<Void> pruneExpiredShards() {
+        var cutoff = LocalDate.now(ZoneId.of("Asia/Shanghai")).minusDays(2).toString();
+        return CardFlipConfigMaps.fetch(client, CONFIG_MAP_NAME)
+            .thenMany(reactor.core.publisher.Flux.defer(() ->
+                client.listAllNames(ConfigMap.class, null,
+                    org.springframework.data.domain.Sort.unsorted())))
+            .filter(name -> name != null && name.startsWith(QUOTA_CONFIG_MAP_PREFIX)
+                && name.substring(QUOTA_CONFIG_MAP_PREFIX.length()).compareTo(cutoff) < 0)
+            .flatMap(name -> client.fetch(ConfigMap.class, name)
+                .flatMap(client::delete)
+                .onErrorResume(CardFlipConfigMaps::isNotFound, e -> Mono.empty()))
+            .then();
     }
 
     /** 只对乐观锁/并发创建冲突重试；写成功但响应失败等其它错误不重试，避免重复记账。 */

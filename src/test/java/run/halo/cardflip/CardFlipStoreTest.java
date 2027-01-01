@@ -50,33 +50,63 @@ class CardFlipStoreTest {
         return "idem|" + today() + "|" + identity;
     }
 
+    private static String quotaKey(String identity) {
+        return "q|" + today() + "|" + identity;
+    }
+
+    private static String quotaMapName() {
+        return CardFlipDrawStore.QUOTA_CONFIG_MAP_PREFIX + today();
+    }
+
+    private static String sha256(String raw) {
+        try {
+            return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(raw.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     @Test
     void drawRecordUpdatesSameEntityAndStoresIdempotencyKey() {
         var client = mock(ReactiveExtensionClient.class);
         var store = new CardFlipDrawStore(client);
         var key = drawKey("id-a");
         var existing = cm(CardFlipDrawStore.CONFIG_MAP_NAME, Map.of(key, "[\"c1\"]"));
+        var quotaCm = cm(quotaMapName(), Map.of());
         when(client.fetch(eq(ConfigMap.class), eq(CardFlipDrawStore.CONFIG_MAP_NAME)))
             .thenReturn(Mono.just(existing));
+        when(client.fetch(eq(ConfigMap.class), eq(quotaMapName())))
+            .thenReturn(Mono.just(quotaCm));
         when(client.update(any(ConfigMap.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
 
         var result = store.recordDraw("id-a", "c2", "req-1", 5, false).block();
 
         assertThat(result.drawn()).containsExactly("c1", "c2");
+        assertThat(result.usedToday()).isEqualTo(2);
         assertThat(result.quotaExhausted()).isFalse();
         assertThat(result.duplicate()).isFalse();
         assertThat(result.replayed()).isFalse();
         var captor = ArgumentCaptor.forClass(ConfigMap.class);
-        verify(client).update(captor.capture());
-        var saved = captor.getValue().getData();
+        verify(client, times(2)).update(captor.capture());
+        var saved = captor.getAllValues().stream()
+            .filter(c -> CardFlipDrawStore.CONFIG_MAP_NAME.equals(c.getMetadata().getName()))
+            .findFirst().orElseThrow().getData();
+        var savedQuota = captor.getAllValues().stream()
+            .filter(c -> quotaMapName().equals(c.getMetadata().getName()))
+            .findFirst().orElseThrow().getData();
         assertThat(saved.get(key)).contains("c1").contains("c2");
-        assertThat(saved.get(idemKey("id-a"))).contains("req-1");
+        assertThat(savedQuota.get(quotaKey("id-a"))).isEqualTo("2");
+        assertThat(savedQuota.get(idemKey("id-a"))).contains(sha256("req-1")).doesNotContain("req-1");
+        assertThat(savedQuota.get("d|" + today() + "|id-a")).contains("c1").contains("c2");
     }
 
     @Test
     void drawReadFailurePropagatesAndNeverWritesEmpty() {
         var client = mock(ReactiveExtensionClient.class);
         var store = new CardFlipDrawStore(client);
+        when(client.fetch(eq(ConfigMap.class), eq(quotaMapName())))
+            .thenReturn(Mono.just(cm(quotaMapName(), Map.of())));
         when(client.fetch(eq(ConfigMap.class), eq(CardFlipDrawStore.CONFIG_MAP_NAME)))
             .thenReturn(Mono.error(new RuntimeException("db unavailable")));
 
@@ -91,6 +121,8 @@ class CardFlipStoreTest {
         var client = mock(ReactiveExtensionClient.class);
         var store = new CardFlipDrawStore(client);
         var key = drawKey("id-a");
+        when(client.fetch(eq(ConfigMap.class), eq(quotaMapName())))
+            .thenReturn(Mono.just(cm(quotaMapName(), Map.of())));
         when(client.fetch(eq(ConfigMap.class), eq(CardFlipDrawStore.CONFIG_MAP_NAME)))
             .thenReturn(Mono.just(cm(CardFlipDrawStore.CONFIG_MAP_NAME, Map.of(key, "{broken"))));
 
@@ -106,10 +138,13 @@ class CardFlipStoreTest {
         var client = mock(ReactiveExtensionClient.class);
         var store = new CardFlipDrawStore(client);
         var key = drawKey("id-a");
-        var existing = cm(CardFlipDrawStore.CONFIG_MAP_NAME,
-            Map.of(key, "[\"c1\"]", idemKey("id-a"), "[\"req-1\"]"));
+        var existing = cm(CardFlipDrawStore.CONFIG_MAP_NAME, Map.of(key, "[\"c1\"]"));
+        var quotaCm = cm(quotaMapName(),
+            Map.of(idemKey("id-a"), "[\"" + sha256("req-1") + "\"]", quotaKey("id-a"), "1"));
         when(client.fetch(eq(ConfigMap.class), eq(CardFlipDrawStore.CONFIG_MAP_NAME)))
             .thenReturn(Mono.just(existing));
+        when(client.fetch(eq(ConfigMap.class), eq(quotaMapName())))
+            .thenReturn(Mono.just(quotaCm));
 
         var result = store.recordDraw("id-a", "c2", "req-1", 5, false).block();
 
@@ -123,6 +158,8 @@ class CardFlipStoreTest {
         var client = mock(ReactiveExtensionClient.class);
         var store = new CardFlipDrawStore(client);
         var key = drawKey("id-a");
+        when(client.fetch(eq(ConfigMap.class), eq(quotaMapName())))
+            .thenReturn(Mono.just(cm(quotaMapName(), Map.of(quotaKey("id-a"), "1"))));
         when(client.fetch(eq(ConfigMap.class), eq(CardFlipDrawStore.CONFIG_MAP_NAME)))
             .thenReturn(Mono.just(cm(CardFlipDrawStore.CONFIG_MAP_NAME, Map.of(key, "[\"c1\"]"))));
 
@@ -137,6 +174,8 @@ class CardFlipStoreTest {
         var client = mock(ReactiveExtensionClient.class);
         var store = new CardFlipDrawStore(client);
         var key = drawKey("id-a");
+        when(client.fetch(eq(ConfigMap.class), eq(quotaMapName())))
+            .thenAnswer(inv -> Mono.just(cm(quotaMapName(), Map.of())));
         when(client.fetch(eq(ConfigMap.class), eq(CardFlipDrawStore.CONFIG_MAP_NAME)))
             .thenAnswer(inv -> Mono.just(cm(CardFlipDrawStore.CONFIG_MAP_NAME, Map.of(key, "[\"c1\"]"))));
         when(client.update(any(ConfigMap.class))).thenReturn(Mono.error(new RuntimeException("response timeout")));
@@ -152,6 +191,8 @@ class CardFlipStoreTest {
         var client = mock(ReactiveExtensionClient.class);
         var store = new CardFlipDrawStore(client);
         var key = drawKey("id-a");
+        when(client.fetch(eq(ConfigMap.class), eq(quotaMapName())))
+            .thenAnswer(inv -> Mono.just(cm(quotaMapName(), Map.of())));
         when(client.fetch(eq(ConfigMap.class), eq(CardFlipDrawStore.CONFIG_MAP_NAME)))
             .thenAnswer(inv -> Mono.just(cm(CardFlipDrawStore.CONFIG_MAP_NAME, Map.of(key, "[\"c1\"]"))));
         when(client.update(any(ConfigMap.class)))
@@ -161,7 +202,50 @@ class CardFlipStoreTest {
         var result = store.recordDraw("id-a", "c2", "req-1", 5, false).block();
 
         assertThat(result.drawn()).containsExactly("c1", "c2");
-        verify(client, times(2)).update(any(ConfigMap.class));
+        verify(client, times(3)).update(any(ConfigMap.class));
+    }
+
+    @Test
+    void quotaAndDedupSurviveDetailTruncation() {
+        var client = mock(ReactiveExtensionClient.class);
+        var store = new CardFlipDrawStore(client);
+        var key = drawKey("id-c");
+        // 明细已达 100 条上限，但独立 q| 计数只有 3：剩余额度仍按 q| 计算
+        var fullDetail = new java.util.ArrayList<String>();
+        for (int i = 0; i < 100; i++) fullDetail.add("c" + i);
+        var detailJson = "[\"" + String.join("\",\"", fullDetail) + "\"]";
+        when(client.fetch(eq(ConfigMap.class), eq(CardFlipDrawStore.CONFIG_MAP_NAME)))
+            .thenReturn(Mono.just(cm(CardFlipDrawStore.CONFIG_MAP_NAME, Map.of(key, detailJson))));
+        when(client.fetch(eq(ConfigMap.class), eq(quotaMapName())))
+            .thenReturn(Mono.just(cm(quotaMapName(), Map.of(quotaKey("id-c"), "3"))));
+
+        var result = store.recordDraw("id-c", "c0", "req-x", 5, false).block();
+
+        assertThat(result.duplicate()).isTrue();
+        assertThat(result.usedToday()).isEqualTo(3);
+        assertThat(result.drawn()).hasSize(100);
+        verify(client, never()).update(any(ConfigMap.class));
+    }
+
+    @Test
+    void pruneExpiredShardsDeletesOnlyStaleShards() {
+        var client = mock(ReactiveExtensionClient.class);
+        var store = new CardFlipDrawStore(client);
+        when(client.fetch(eq(ConfigMap.class), eq(CardFlipDrawStore.CONFIG_MAP_NAME)))
+            .thenReturn(Mono.just(cm(CardFlipDrawStore.CONFIG_MAP_NAME, Map.of())));
+        when(client.listAllNames(eq(ConfigMap.class), any(), any()))
+            .thenReturn(reactor.core.publisher.Flux.just(
+                CardFlipDrawStore.QUOTA_CONFIG_MAP_PREFIX + "2020-01-01",
+                CardFlipDrawStore.QUOTA_CONFIG_MAP_PREFIX + today(),
+                "other-configmap"));
+        when(client.fetch(eq(ConfigMap.class),
+            eq(CardFlipDrawStore.QUOTA_CONFIG_MAP_PREFIX + "2020-01-01")))
+            .thenReturn(Mono.just(cm(CardFlipDrawStore.QUOTA_CONFIG_MAP_PREFIX + "2020-01-01", Map.of())));
+        when(client.delete(any(ConfigMap.class))).thenReturn(Mono.empty());
+
+        store.pruneExpiredShards().block();
+
+        verify(client, times(1)).delete(any(ConfigMap.class));
     }
 
     /* ---------------- CardFlipStatsStore ---------------- */

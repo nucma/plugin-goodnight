@@ -6,6 +6,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import run.halo.app.extension.ConfigMap;
@@ -22,13 +23,19 @@ import run.halo.app.extension.Metadata;
  * 每次获取用乐观锁递增 fencing token；进程崩溃后租约到期（默认 8 小时，大于 7 小时整批超时）
  * 自动失效，避免死锁。获取返回一次性持有 token，释放必须携带同一 token（CAS）。</p>
  */
+@Slf4j
 @Component
 public class GoodnightSendLock {
 
     public static final String LEASE_CONFIG_MAP = "plugin-goodnight-send-lease";
     public static final String LEASE_KEY = "lease";
-    /** 租约有效期：略大于 reconciler 7 小时整批超时，避免发信未完就被别的实例抢占。 */
-    static final long LEASE_TTL_MS = 8L * 60 * 60 * 1000;
+    /**
+     * 租约有效期 30 分钟：由活跃持有者每 5 分钟心跳续期（HALO-045），
+     * 长批次不会过期，持有者崩溃后最多 30 分钟自动释放，不再挡满 8 小时。
+     */
+    static final long LEASE_TTL_MS = 30L * 60 * 1000;
+    /** 心跳续期间隔。 */
+    static final long LEASE_RENEW_INTERVAL_MS = 5L * 60 * 1000;
     private static final int MAX_CONFLICT_RETRIES = 5;
     private static final ObjectMapper MAPPER = new ObjectMapper()
         .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
@@ -81,12 +88,11 @@ public class GoodnightSendLock {
         }
     }
 
-    /** 仅当 token 与当前持有者一致时才释放；返回是否由本次调用释放成功。 */
+    /** 仅当 token 与当前持有者一致时才释放；先释放远程租约再清本地，紧接着的 acquire 不会误撞未释放租约（HALO-289）。 */
     public boolean release(String token) {
-        if (token == null || !holder.compareAndSet(token, null)) {
+        if (token == null || !holder.compareAndSet(token, token)) {
             return false;
         }
-        CURRENT_FENCE.set(0L);
         if (client != null) {
             try {
                 releaseRemoteLease(token);
@@ -94,7 +100,82 @@ public class GoodnightSendLock {
                 // 释放失败不阻塞流程：租约到期后会自动失效
             }
         }
+        holder.compareAndSet(token, null);
+        CURRENT_FENCE.set(0L);
         return true;
+    }
+
+    /**
+     * 活跃持有者心跳续期：仅当远端租约仍属于该 token 时延长过期时间，
+     * 崩溃进程因不再续期会在 TTL 后自动失效；返回是否续期成功。
+     */
+    public boolean renew(String token) {
+        if (token == null || !token.equals(holder.get()) || client == null) {
+            return false;
+        }
+        try {
+            var cm = client.fetch(ConfigMap.class, LEASE_CONFIG_MAP).orElse(null);
+            if (cm == null) return false;
+            Lease current = parseLease(cm);
+            if (current == null || !token.equals(current.token())) {
+                return false;
+            }
+            var data = cm.getData() == null ? new HashMap<String, String>() : new HashMap<>(cm.getData());
+            var extended = new Lease(current.token(), System.currentTimeMillis() + LEASE_TTL_MS,
+                current.fence(), current.owner());
+            data.put(LEASE_KEY, serialize(extended));
+            cm.setData(data);
+            for (int attempt = 0; attempt < MAX_CONFLICT_RETRIES; attempt++) {
+                try {
+                    client.update(cm);
+                    return true;
+                } catch (RuntimeException conflict) {
+                    if (!isConflict(conflict) || attempt == MAX_CONFLICT_RETRIES - 1) {
+                        return false;
+                    }
+                    var fresh = client.fetch(ConfigMap.class, LEASE_CONFIG_MAP).orElse(null);
+                    var latest = fresh == null ? null : parseLease(fresh);
+                    if (latest == null || !token.equals(latest.token())) return false;
+                    var freshData = fresh.getData() == null
+                        ? new HashMap<String, String>() : new HashMap<>(fresh.getData());
+                    freshData.put(LEASE_KEY, serialize(extended));
+                    fresh.setData(freshData);
+                    cm = fresh;
+                }
+            }
+            return false;
+        } catch (RuntimeException e) {
+            log.warn("发信租约续期失败: {}", e.toString());
+            return false;
+        }
+    }
+
+    /**
+     * 人工重置损坏/僵尸租约（仅限 manage 权限的站长调用，且本 JVM 无活跃批次时）：
+     * 保留 fencing 计数单调递增，清空 token 与过期时间，恢复后可重新获取锁（HALO-045）。
+     */
+    public boolean resetLease() {
+        if (holder.get() != null || client == null) {
+            return false;
+        }
+        try {
+            var cm = client.fetch(ConfigMap.class, LEASE_CONFIG_MAP).orElse(null);
+            if (cm == null) return true;
+            Lease current = parseLease(cm);
+            if (current != null && current.active(System.currentTimeMillis())) {
+                return false; // 活跃租约不可被人工抢占
+            }
+            var data = cm.getData() == null ? new HashMap<String, String>() : new HashMap<>(cm.getData());
+            long fence = current == null ? 0L : Math.max(0L, current.fence());
+            data.put(LEASE_KEY, serialize(new Lease("", 0L, fence, owner)));
+            cm.setData(data);
+            client.update(cm);
+            log.info("站长已人工重置损坏/过期的发信租约（fence 保留为 {}）", fence);
+            return true;
+        } catch (RuntimeException e) {
+            log.warn("人工重置发信租约失败: {}", e.toString());
+            return false;
+        }
     }
 
     public boolean isBusy() {
@@ -107,6 +188,23 @@ public class GoodnightSendLock {
     /** 当前持有者的 fencing token（单调递增），供下游写入做新旧持有者隔离。 */
     public long currentFence() {
         return CURRENT_FENCE.get() == null ? 0L : CURRENT_FENCE.get();
+    }
+
+    /** 下游写入前确认自己仍是远端租约与本地 fencing 的合法持有者。 */
+    public boolean isHeldBy(String token) {
+        if (token == null || !token.equals(holder.get())) {
+            return false;
+        }
+        if (client == null) {
+            return true;
+        }
+        try {
+            var cm = client.fetch(ConfigMap.class, LEASE_CONFIG_MAP).orElse(null);
+            Lease lease = parseLease(cm);
+            return lease != null && token.equals(lease.token()) && lease.active(System.currentTimeMillis());
+        } catch (RuntimeException e) {
+            return false; // 读不到租约按失去持有权处理，fail-closed
+        }
     }
 
     /** 仅供测试/诊断查看当前持有 token。 */

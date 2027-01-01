@@ -2972,6 +2972,9 @@ body.gallery-open .bottom-chrome { display: none; }
   outline: none;
 }
 .self-mail-input:focus { border-color: #d4af5a; }
+.self-mail-code-row { display: flex; gap: 8px; align-items: center; }
+.self-mail-code-row .self-mail-input { flex: 1; min-width: 0; }
+.self-mail-code-row .self-mail-btn { white-space: nowrap; }
 .self-mail-msg { min-height: 18px; margin: 8px 0 4px; font-size: 12.5px; line-height: 1.4; }
 .self-mail-msg.is-error { color: #ff9fae; font-weight: 600; }
 .self-mail-msg.is-loading { color: #e5c677; }

@@ -869,8 +869,9 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                             .bodyValue(new OkView(true, "已登记，确认邮件已发送，请查收邮箱（稍后可重新发送）"));
                     }
                     // 未确认重复登记：换发一次性新令牌并重发确认信，避免首封丢失导致卡死（HALO-235/021）
+                    // CRD 只存 SHA-256 哈希，杜绝明文令牌泄露（HALO-021）
                     var token = randomCaptchaToken() + randomCaptchaToken();
-                    first.getSpec().setConfirmToken(token);
+                    first.getSpec().setConfirmToken(sha256Hex(token));
                     first.getSpec().setConfirmExpiresAt(Instant.now().plus(WAITLIST_CONFIRM_TTL).toString());
                     first.getSpec().setConfirmSentAt(String.valueOf(System.currentTimeMillis()));
                     return client.update(first)
@@ -888,7 +889,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 spec.setSource("quota-full");
                 spec.setVerified(false);
                 var token = randomCaptchaToken() + randomCaptchaToken();
-                spec.setConfirmToken(token);
+                spec.setConfirmToken(sha256Hex(token));
                 spec.setConfirmExpiresAt(Instant.now().plus(WAITLIST_CONFIRM_TTL).toString());
                 spec.setConfirmSentAt(String.valueOf(System.currentTimeMillis()));
                 item.setSpec(spec);
@@ -932,9 +933,10 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                     return htmlResponse("订阅已确认", "邮箱已验证，无需重复确认。");
                 }
                 var expected = spec.getConfirmToken();
+                var presentedHash = sha256Hex(token);
                 if (expected == null || expected.isBlank()
                     || !MessageDigest.isEqual(expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                        token.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+                        presentedHash.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
                     return htmlResponse("确认链接无效", "链接已失效或已被使用，请重新登记获取新链接。");
                 }
                 try {
@@ -957,6 +959,21 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             });
     }
 
+    /** 一次性确认令牌只以 SHA-256 十六进制存 CRD，邮件里发送的是原文。 */
+    static String sha256Hex(String raw) {
+        try {
+            var digest = MessageDigest.getInstance("SHA-256");
+            var bytes = digest.digest(raw.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            var sb = new StringBuilder(bytes.length * 2);
+            for (var b : bytes) {
+                sb.append(String.format("%02x", b & 0xff));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            throw new IllegalStateException("生成候补确认令牌摘要失败", e);
+        }
+    }
+
     private static String signHmac(String payload, String secret) {
         try {
             var mac = Mac.getInstance("HmacSHA256");
@@ -973,35 +990,28 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
     }
 
     /**
-     * 动态解析站点根地址：优先后台 siteBaseUrl，未配置时按请求 Host/Forwarded 头生成，
-     * 绝不硬编码第三方域名（HALO-235）。
+     * 站点根地址只采信后台显式配置的 siteBaseUrl，绝不采信请求 Host / X-Forwarded-Host
+     * （HALO-235 / HALO-283：防 Host 头投毒把确认令牌发到攻击者域名），也不硬编码第三方域名。
      */
     private Mono<String> resolveSiteBaseUrl(ServerRequest request) {
         return setting.get().map(cfg -> {
             var configured = cfg.getSiteBaseUrl();
-            if (configured != null && !configured.isBlank()) {
-                var value = configured.trim().replaceAll("/+$", "");
-                if (value.startsWith("http://") || value.startsWith("https://")) {
+            if (configured == null || configured.isBlank()) {
+                return "";
+            }
+            var value = configured.trim().replaceAll("/+$", "");
+            try {
+                var uri = java.net.URI.create(value);
+                var scheme = uri.getScheme();
+                var host = uri.getHost();
+                if (("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                    && host != null && !host.isBlank() && uri.getRawUserInfo() == null
+                    && host.matches("[A-Za-z0-9.-]+")
+                    && (uri.getPort() == -1 || (uri.getPort() >= 1 && uri.getPort() <= 65535))) {
                     return value;
                 }
-            }
-            String scheme = request.uri().getScheme() == null ? "https" : request.uri().getScheme();
-            var forwardedProto = request.headers().firstHeader("X-Forwarded-Proto");
-            if (forwardedProto != null && !forwardedProto.isBlank()) {
-                var first = forwardedProto.split(",")[0].trim().toLowerCase(Locale.ROOT);
-                if (first.equals("http") || first.equals("https")) {
-                    scheme = first;
-                }
-            }
-            var host = request.headers().firstHeader("X-Forwarded-Host");
-            if (host == null || host.isBlank()) {
-                host = request.headers().firstHeader("Host");
-            }
-            if (host != null && !host.isBlank()) {
-                var first = host.split(",")[0].trim();
-                if (first.matches("[A-Za-z0-9.-]+(?::\\d{1,5})?")) {
-                    return scheme + "://" + first;
-                }
+            } catch (Exception ignored) {
+                // 无效配置按未配置处理，由调用方明确报错
             }
             return "";
         });
@@ -1076,12 +1086,24 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 g.drawLine(CAPTCHA_RANDOM.nextInt(112), CAPTCHA_RANDOM.nextInt(40),
                     CAPTCHA_RANDOM.nextInt(112), CAPTCHA_RANDOM.nextInt(40));
             }
-            // 无字体容器中 AWT 逻辑字体可能缺字形：显式检测字体表并在缺失时抛出，由上层返回明确错误
+            // 无字体容器中 AWT 逻辑字体可能缺字形：优先挑一个能完整渲染验证码字符的物理字体，
+            // 避免豆腐块；全都没有时明确报错由上层返回 503，而不是返回空图（HALO-213）
             var fonts = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().getAllFonts();
             if (fonts == null || fonts.length == 0) {
                 throw new IllegalStateException("容器缺少可用 AWT 字体，无法生成验证码");
             }
-            g.setFont(new java.awt.Font(java.awt.Font.SANS_SERIF, java.awt.Font.BOLD, 22));
+            java.awt.Font chosen = null;
+            for (var candidate : fonts) {
+                var bold = candidate.deriveFont(java.awt.Font.BOLD, 22f);
+                if (bold.canDisplayUpTo(code) == -1) {
+                    chosen = bold;
+                    break;
+                }
+            }
+            if (chosen == null) {
+                throw new IllegalStateException("容器字体缺少验证码所需字形，无法生成验证码");
+            }
+            g.setFont(chosen);
             for (int i = 0; i < code.length(); i++) {
                 var backup = g.getTransform();
                 double angle = (CAPTCHA_RANDOM.nextInt(31) - 15) / 100.0;
