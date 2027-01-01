@@ -1,6 +1,13 @@
 # CHANGELOG
 
+## 0.0.65 · 2027-01-02（0.0.64 Spring 启动失败修复）
+
+*影响面：仅修复 `CardFlipRouter` 双构造函数导致 Spring 无法自动装配、插件启动 FAILED 的问题；无功能与数据变更。*
+- 【高】为 5 参构造补 `@Autowired`，保留 4 参测试构造；补 `springCanAutowireFiveArgConstructor` 回归断言，防止再次因多构造无主构造导致 `AggregatedRouterFunction` 启动失败。
+
 ## 0.0.64 · 2027-01-01（第五轮复检 · 晚安与抽卡残留收口）
+
+> 说明：0.0.64 生产启动时因 `CardFlipRouter` 无 `@Autowired` 构造进入 `FAILED`，已由 0.0.65 修复，未覆盖已发布制品。
 
 *影响面：发信租约与落库背压、交换同意与卡池/额度、备用发信通道、后台统计与搜索；报名、退订与抽卡数据零迁移。*
 - 【高】候补确认链接基址只采信后台配置并校验 URI，忽略 Host/X-Forwarded-Host；候补令牌改 SHA-256 摘要存储、CSV 默认排除未确认候补；报名 `exchangeSelected` 明示同意落库，后台报名列表与报名页提供补录入口（需搭配 `theme-nucma 0.2.64+` 勾选）。
