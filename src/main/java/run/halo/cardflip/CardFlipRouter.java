@@ -67,11 +67,17 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
     private static final long NONCE_TTL_MS = 5L * 60L * 1000L;
 
     private static final class RateWindow {
-        private final long start = System.currentTimeMillis();
+        /** 窗口起点：窗口过期时滑动重置（旧值 final 永不重置，运行 1 分钟后限流就永久失效）。 */
+        private long start = System.currentTimeMillis();
         private int count;
+        /** 最近访问时间，供表满时淘汰最旧条目。 */
+        private volatile long lastUsed = start;
 
         synchronized boolean tryAcquire(int limit) {
-            if (System.currentTimeMillis() - start >= 60_000L) {
+            long now = System.currentTimeMillis();
+            lastUsed = now;
+            if (now - start >= 60_000L) {
+                start = now;
                 count = 0;
             }
             if (count >= limit) {
@@ -226,9 +232,10 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                 if (cardId.isEmpty()) {
                     return jsonResponse(reject("invalid_card", "卡片不存在"));
                 }
-                if (!nonce.isEmpty()) {
+                final String nonceKey = nonce.isEmpty() ? null : nonce + "|" + identity;
+                if (nonceKey != null) {
                     purgeExpiredNonces();
-                    if (seenNonces.putIfAbsent(nonce + "|" + identity, System.currentTimeMillis()) != null) {
+                    if (seenNonces.putIfAbsent(nonceKey, System.currentTimeMillis()) != null) {
                         return jsonResponse(reject("duplicate_request", "重复请求，请重新抽卡"));
                     }
                 }
@@ -237,6 +244,9 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                         var cfg = tuple.getT1();
                         var validIds = tuple.getT2();
                         if (!validIds.contains(cardId)) {
+                            if (nonceKey != null) {
+                                seenNonces.remove(nonceKey);
+                            }
                             return jsonResponse(reject("invalid_card", "卡片不存在"));
                         }
                         return drawStore.recordDraw(identity, cardId, nonce,
@@ -251,8 +261,8 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                                     resp.put("ok", false);
                                     resp.put("reason", "quota_exhausted");
                                     resp.put("message", cfg.getQuotaExhaustedMessage());
-                                    if (!nonce.isEmpty()) {
-                                        seenNonces.remove(nonce + "|" + identity);
+                                    if (nonceKey != null) {
+                                        seenNonces.remove(nonceKey);
                                     }
                                     return jsonResponse(resp);
                                 }
@@ -260,8 +270,8 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                                     resp.put("ok", false);
                                     resp.put("reason", "duplicate_card");
                                     resp.put("message", "这张卡已收录，请重新抽卡");
-                                    if (!nonce.isEmpty()) {
-                                        seenNonces.remove(nonce + "|" + identity);
+                                    if (nonceKey != null) {
+                                        seenNonces.remove(nonceKey);
                                     }
                                     return jsonResponse(resp);
                                 }
@@ -274,6 +284,17 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                                 resp.put("ok", true);
                                 return fillTotalBestEffort(resp, true).flatMap(this::jsonResponse);
                             });
+                    })
+                    .onErrorResume(error -> {
+                        // 未受理/处理失败时释放 nonce，允许用户原样重试；并返回结构化 500 而不是裸异常
+                        if (nonceKey != null) {
+                            seenNonces.remove(nonceKey);
+                        }
+                        LoggerFactory.getLogger(CardFlipRouter.class)
+                            .warn("抽卡记录处理失败: {}", error.toString());
+                        return ServerResponse.status(org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .bodyValue(reject("server_error", "抽卡失败，请稍后重试"));
                     });
             });
     }
@@ -371,9 +392,16 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         if (rateWindows.size() > 2000) {
             long now = System.currentTimeMillis();
             rateWindows.entrySet().removeIf(e -> e.getValue() == null
-                || now - e.getValue().start > 60_000L);
-            if (rateWindows.size() > 2000) {
-                rateWindows.clear();
+                || now - e.getValue().lastUsed > 60_000L);
+            // 表满只淘汰最旧条目，不清空整表（清表会顺带把仍在窗口内的限流计数一起放掉）
+            int excess = rateWindows.size() - 1500;
+            if (excess > 0) {
+                var evict = rateWindows.entrySet().stream()
+                    .sorted(java.util.Comparator.comparingLong(e -> e.getValue().lastUsed))
+                    .limit(excess)
+                    .map(Map.Entry::getKey)
+                    .toList();
+                evict.forEach(rateWindows::remove);
             }
         }
         return rateWindows.computeIfAbsent(key, ignored -> new RateWindow()).tryAcquire(limit);
@@ -483,6 +511,10 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             }
             var status = spec.getStatus() == null ? "" : spec.getStatus().trim().toUpperCase(Locale.ROOT);
             if (!"SENT".equals(status)) {
+                continue;
+            }
+            // 公开卡池只收录明确同意公开交换的报名者；本人查询（my-card）可查看自己的卡片
+            if (!includeInternalCode && !spec.isExchangeSelected()) {
                 continue;
             }
             var idx = exchangeSeq[0] + exchangeSeq[1];
@@ -649,6 +681,16 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             private String wish;
             private String status;
             private String sentAt;
+            /** 是否同意公开交换（默认 false）；旧数据缺省也按未同意处理。 */
+            private boolean exchangeSelected;
+
+            public boolean isExchangeSelected() {
+                return exchangeSelected;
+            }
+
+            public void setExchangeSelected(boolean exchangeSelected) {
+                this.exchangeSelected = exchangeSelected;
+            }
 
             public String getEmail() {
                 return email;

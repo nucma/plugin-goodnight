@@ -229,7 +229,13 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
     private Map<String, Object> sanitizeBasic(Map<?, ?> patch, Map<String, Object> base) {
         Map<String, Object> out = new LinkedHashMap<>(base);
         if (patch != null) {
-            patch.forEach((k, v) -> out.put(String.valueOf(k), v));
+            // 只接受已知配置键，防止任意键被写进 ConfigMap
+            patch.forEach((k, v) -> {
+                var key = String.valueOf(k);
+                if (out.containsKey(key)) {
+                    out.put(key, v);
+                }
+            });
         }
         out.put("dailyDrawLimit", parseNonNegativeInt(out.get("dailyDrawLimit"), 5));
         out.put("allowDuplicates", parseBool(out.get("allowDuplicates"), false));
