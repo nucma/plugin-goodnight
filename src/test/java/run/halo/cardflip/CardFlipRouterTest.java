@@ -123,6 +123,15 @@ class CardFlipRouterTest {
     }
 
     @Test
+    void springCanAutowireFiveArgConstructor() throws Exception {
+        var ctor = CardFlipRouter.class.getConstructor(
+            run.halo.app.extension.ReactiveExtensionClient.class,
+            CardFlipSetting.class, CardFlipDrawStore.class, CardFlipStatsStore.class,
+            run.halo.goodnight.VerificationCodeService.class);
+        assertThat(ctor.isAnnotationPresent(org.springframework.beans.factory.annotation.Autowired.class)).isTrue();
+    }
+
+    @Test
     void myCardUsesPostBodyAndStripsUuid() {
         when(client.listAll(org.mockito.ArgumentMatchers.eq(SignupView.class),
             any(ListOptions.class), any(Sort.class)))

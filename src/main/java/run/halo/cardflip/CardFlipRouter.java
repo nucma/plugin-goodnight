@@ -9,6 +9,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
@@ -107,6 +108,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         this(client, setting, drawStore, statsStore, null);
     }
 
+    @Autowired
     public CardFlipRouter(ReactiveExtensionClient client, CardFlipSetting setting, CardFlipDrawStore drawStore,
                           CardFlipStatsStore statsStore, VerificationCodeService codeService) {
         this.client = client;
