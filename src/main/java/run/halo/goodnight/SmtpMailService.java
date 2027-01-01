@@ -166,6 +166,8 @@ public class SmtpMailService {
             props.put("mail.smtp.socketFactory.port", String.valueOf(account.getPort()));
         } else if (account.getPort() == 587) {
             props.put("mail.smtp.starttls.enable", "true");
+            // 强制 STARTTLS 升级成功后再发信，防止明文降级（服务器不支持 STARTTLS 时直接失败）
+            props.put("mail.smtp.starttls.required", "true");
         }
         // QQ 邮箱要求 HELO 与账号域名一致时可开启；一般无需，留默认。
 
@@ -180,7 +182,14 @@ public class SmtpMailService {
         var message = new MimeMessage(session);
         var fromName = notBlank(account.getFromName()) ? account.getFromName() : "全国高校自媒体联盟";
         message.setFrom(new InternetAddress(username, fromName, StandardCharsets.UTF_8.name()));
-        message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to.trim()));
+        // 严格按单个地址解析：被污染的收件人字段不能扩成多收件人
+        if (to == null || to.trim().isEmpty() || to.indexOf(',') >= 0 || to.indexOf(';') >= 0
+            || to.indexOf(' ') >= 0 || to.indexOf('\n') >= 0 || to.indexOf('\r') >= 0) {
+            throw new IllegalArgumentException("收件地址不是有效的单个邮箱");
+        }
+        var recipient = new InternetAddress(to.trim());
+        recipient.validate();
+        message.setRecipient(Message.RecipientType.TO, recipient);
         // 主题先净化装饰符号：✦ 等非 GBK 符号在部分手机状态栏会乱码（详见 MailSubject）。
         // 这里同时是最后一道非空保护：调用方已净化兜底时结果不变，若净化后为空则回退默认主题，
         // 保证不会发出空主题邮件。

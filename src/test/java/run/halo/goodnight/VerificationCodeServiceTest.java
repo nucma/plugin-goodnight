@@ -208,22 +208,19 @@ class VerificationCodeServiceTest {
     }
 
     @Test
-    void 同一邮箱最多保留最近五个有效码() {
+    void 同一邮箱最多保留最近两个有效码() {
         var service = service(mock(SmtpMailService.class));
         var email = "cap-code@qq.com";
         var expires = java.time.Instant.now().plusSeconds(600);
-        for (var i = 1; i <= 6; i++) {
+        for (var i = 1; i <= 3; i++) {
             service.putCode(email, String.format("%06d", i), expires);
         }
 
-        assertFalse(service.check(email, "000001"), "写入第 6 个码时应淘汰最旧的");
-        for (var i = 2; i <= 6; i++) {
-            assertTrue(service.check(email, String.format("%06d", i)), "最近 5 个码都应保留: " + i);
-        }
-        assertTrue(service.verify(email, "000006"));
-        for (var i = 2; i <= 5; i++) {
-            assertFalse(service.check(email, String.format("%06d", i)), "verify 成功后旧码应清空");
-        }
+        assertFalse(service.check(email, "000001"), "写入第 3 个码时应淘汰最旧的");
+        assertTrue(service.check(email, "000002"), "最近 2 个码应保留");
+        assertTrue(service.check(email, "000003"), "最近 2 个码应保留");
+        assertTrue(service.verify(email, "000003"));
+        assertFalse(service.check(email, "000002"), "verify 成功后旧码应清空");
     }
 
     @Test

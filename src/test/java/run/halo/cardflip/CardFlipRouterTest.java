@@ -52,6 +52,7 @@ class CardFlipRouterTest {
         spec.setEmail(email);
         spec.setWish(wish);
         spec.setNickname("同学");
+        spec.setExchangeSelected(true);
         view.setSpec(spec);
         return view;
     }

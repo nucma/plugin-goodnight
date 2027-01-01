@@ -16,6 +16,10 @@ spec:
       type: string
       optional: true
       description: "报名邮箱"
+    - name: wall
+      type: string
+      optional: true
+      description: "校墙名称（模板中按转义文本输出）"
 ---
 apiVersion: notification.halo.run/v1alpha1
 kind: ReasonType

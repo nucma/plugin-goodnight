@@ -216,6 +216,13 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 }
                 var school = body.school() == null ? "" : body.school().trim();
                 var wall = body.wall() == null ? "" : body.wall().trim();
+                if (hasUnsafeMarkup(school) || hasUnsafeMarkup(wall)) {
+                    return Mono.error(new IllegalArgumentException(
+                        "校墙/学校名称不能包含 < > & 引号等特殊符号"));
+                }
+                if (wall.length() > WALL_MAX || school.length() > SCHOOL_MAX) {
+                    return Mono.error(new IllegalArgumentException("填写内容过长"));
+                }
                 // 前置校验收制在发码之前：名额满/学校未参与时直接拦截，不发送验证码邮件，减轻邮件负担
                 var probe = new SignupRequest(email, null, null, school, null, null, null);
                 return ensureSignupOpen(probe)
@@ -602,6 +609,11 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             || wall.length() > WALL_MAX) {
             return Mono.error(new IllegalArgumentException("填写内容过长"));
         }
+        // 称呼/学校/校墙会进报名回执与验证码邮件 HTML，禁止 HTML 元字符，防邮件内容注入钓鱼
+        if (hasUnsafeMarkup(nickname) || hasUnsafeMarkup(school) || hasUnsafeMarkup(wall)) {
+            return Mono.error(new IllegalArgumentException(
+                "称呼、学校、校墙不能包含 < > & 引号等特殊符号"));
+        }
         var wish = body.wish() == null ? "" : body.wish().trim();
         if (wish.length() < WISH_MIN) {
             return Mono.error(new IllegalArgumentException("晚安内容至少要写 "
@@ -616,6 +628,21 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             deviceId = deviceId.substring(0, 128);
         }
         return Mono.just(new SignupRequest(email, body.code(), nickname, school, wall, wish, deviceId));
+    }
+
+    /** 是否含会破坏 HTML 上下文的字符（< > & " ' \\ 以及控制字符）。 */
+    static boolean hasUnsafeMarkup(String value) {
+        if (value == null) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < 0x20 || c == 0x7f || c == '<' || c == '>' || c == '&'
+                || c == '"' || c == '\'' || c == '\\') {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 验证码校验放在最后：前面准入都通过才消费验证码，用户体验更好。 */
@@ -659,27 +686,59 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         return "perSchool".equalsIgnoreCase(cfg.getQuotaMode());
     }
 
-    /** 候补登记图形验证码：4 位大写字母，token 用 HMAC 签名，5 分钟内有效。 */
+    /** 候补登记图形验证码：4 位大写字母，服务端一次性状态、绑 IP，5 分钟内有效。 */
     private static final SecureRandom CAPTCHA_RANDOM = new SecureRandom();
     private static final String CAPTCHA_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ";
-    private static final long CAPTCHA_TTL_SECONDS = 300;
+    private static final long CAPTCHA_TTL_MS = Duration.ofMinutes(5).toMillis();
+    private static final int MAX_TRACKED_CAPTCHAS = 5000;
+    private static final Map<String, WaitlistCaptcha> WAITLIST_CAPTCHAS =
+        new java.util.concurrent.ConcurrentHashMap<>();
 
-    private Mono<ServerResponse> waitlistCaptcha(ServerRequest request) {
-        var code = new StringBuilder(4);
-        for (int i = 0; i < 4; i++) {
-            code.append(CAPTCHA_ALPHABET.charAt(CAPTCHA_RANDOM.nextInt(CAPTCHA_ALPHABET.length())));
-        }
-        return secretStore.get().flatMap(secret -> {
-            var expiry = String.valueOf(Instant.now().getEpochSecond() + CAPTCHA_TTL_SECONDS);
-            var token = expiry + "." + waitlistSign(code.toString() + "|" + expiry, secret);
-            return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(new CaptchaView(token, captchaSvg(code.toString())));
-        });
+    private record WaitlistCaptcha(String code, long expiresAt, String ip) {}
+
+    /** 随机不透明 token：答案不再编码进 token（旧方案 token 用答案做 HMAC，换码即可猜）。 */
+    private static String randomCaptchaToken() {
+        var bytes = new byte[18];
+        CAPTCHA_RANDOM.nextBytes(bytes);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 
-    /** 候补登记：两次邮箱一致 + 图形验证码通过，登记到独立名单，不占报名名额。 */
+    private static void pruneWaitlistCaptchas() {
+        if (WAITLIST_CAPTCHAS.size() <= MAX_TRACKED_CAPTCHAS) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        WAITLIST_CAPTCHAS.entrySet().removeIf(e -> e.getValue() == null || e.getValue().expiresAt() < now);
+        if (WAITLIST_CAPTCHAS.size() > MAX_TRACKED_CAPTCHAS) {
+            var oldest = WAITLIST_CAPTCHAS.entrySet().stream()
+                .min(java.util.Comparator.comparingLong(e -> e.getValue().expiresAt()))
+                .map(Map.Entry::getKey).orElse(null);
+            if (oldest != null) {
+                WAITLIST_CAPTCHAS.remove(oldest);
+            }
+        }
+    }
+
+    private Mono<ServerResponse> waitlistCaptcha(ServerRequest request) {
+        var ip = clientIp(request);
+        return withRateLimit(request, Mono.fromCallable(() -> {
+            var code = new StringBuilder(4);
+            for (int i = 0; i < 4; i++) {
+                code.append(CAPTCHA_ALPHABET.charAt(CAPTCHA_RANDOM.nextInt(CAPTCHA_ALPHABET.length())));
+            }
+            pruneWaitlistCaptchas();
+            var token = randomCaptchaToken();
+            WAITLIST_CAPTCHAS.put(token, new WaitlistCaptcha(code.toString(),
+                System.currentTimeMillis() + CAPTCHA_TTL_MS, ip));
+            return new CaptchaView(token, captchaSvg(code.toString()));
+        }).flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+            .bodyValue(view)));
+    }
+
+    /** 候补登记：两次邮箱一致 + 图形验证码通过（一次性、绑 IP），登记到独立名单，不占报名名额。 */
     private Mono<ServerResponse> createWaitlist(ServerRequest request) {
-        return request.bodyToMono(WaitlistRequest.class)
+        var ip = clientIp(request);
+        return withRateLimit(request, request.bodyToMono(WaitlistRequest.class)
             .defaultIfEmpty(new WaitlistRequest(null, null, null, null))
             .flatMap(body -> {
                 var email = StringUtils.trimToNull(body.email());
@@ -692,10 +751,10 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                     return Mono.error(new IllegalArgumentException("两次填写的邮箱不一致"));
                 }
                 var answer = body.captcha() == null ? "" : body.captcha().trim().toUpperCase(Locale.ROOT);
-                return isValidCaptchaToken(body.captchaToken(), answer)
-                    .flatMap(ok -> Boolean.TRUE.equals(ok)
-                        ? registerWaitlist(normalizeEmail(email))
-                        : Mono.error(new IllegalArgumentException("验证码错误或已过期，请重新输入")));
+                if (!consumeWaitlistCaptcha(body.captchaToken(), answer, ip)) {
+                    return Mono.error(new IllegalArgumentException("验证码错误或已过期，请重新输入"));
+                }
+                return registerWaitlist(normalizeEmail(email));
             })
             .onErrorResume(IllegalArgumentException.class, e -> ServerResponse.badRequest()
                 .contentType(MediaType.APPLICATION_JSON)
@@ -704,7 +763,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 log.warn("候补登记失败: {}", error.toString());
                 return ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
                     .bodyValue(new ErrorResponse("登记失败，请稍后重试"));
-            });
+            }));
     }
 
     private Mono<ServerResponse> registerWaitlist(String normalized) {
@@ -731,42 +790,55 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             });
     }
 
-    private Mono<Boolean> isValidCaptchaToken(String token, String answer) {
-        if (token == null || answer == null || answer.length() != 4) {
-            return Mono.just(false);
+    /** 校验并一次性消费候补图形验证码：绑发码 IP、过期即删，原子移除成功才算通过。 */
+    private boolean consumeWaitlistCaptcha(String token, String answer, String ip) {
+        if (token == null || token.isBlank() || answer == null || answer.length() != 4) {
+            return false;
         }
-        var parts = token.split("\\.", 2);
-        if (parts.length != 2) {
-            return Mono.just(false);
+        var entry = WAITLIST_CAPTCHAS.get(token);
+        if (entry == null) {
+            return false;
         }
-        try {
-            var expiry = Long.parseLong(parts[0]);
-            if (expiry < Instant.now().getEpochSecond()) {
-                return Mono.just(false);
-            }
-            return secretStore.get()
-                .map(secret -> {
-                    var expected = waitlistSign(answer + "|" + parts[0], secret);
-                    return MessageDigest.isEqual(expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                        parts[1].getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                })
-                .defaultIfEmpty(false)
-                .onErrorReturn(false);
-        } catch (NumberFormatException e) {
-            return Mono.just(false);
+        if (entry.expiresAt() < System.currentTimeMillis()) {
+            WAITLIST_CAPTCHAS.remove(token, entry);
+            return false;
         }
+        if (!entry.ip().equals(ip)) {
+            return false;
+        }
+        if (!MessageDigest.isEqual(entry.code().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+            answer.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+            return false;
+        }
+        return WAITLIST_CAPTCHAS.remove(token, entry);
     }
 
-    private static String waitlistSign(String payload, String secret) {
-        try {
-            var mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(secret.getBytes(java.nio.charset.StandardCharsets.UTF_8), "HmacSHA256"));
-            return Base64.getUrlEncoder().withoutPadding().encodeToString(
-                mac.doFinal(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-        } catch (Exception e) {
-            throw new IllegalStateException("无法生成候补验证码签名", e);
-        }
-    }
+    /** 字符到矢量笔画的映射（10×14 网格）：SVG 只用 <path> 画字，不输出明文 <text> 字母。 */
+    private static final Map<Character, String> GLYPH_PATHS = Map.ofEntries(
+        Map.entry('A', "M1 14 L5 0 L9 14 M2.5 9 H7.5"),
+        Map.entry('B', "M1 0 V14 H6 Q9 14 9 10.5 Q9 7 6 7 H1 M6 7 Q9.5 7 9.5 3.5 Q9.5 0 6 0 H1"),
+        Map.entry('C', "M9 3 Q9 0 5 0 Q1 0 1 7 Q1 14 5 14 Q9 14 9 11"),
+        Map.entry('D', "M1 0 V14 H5 Q9.5 14 9.5 7 Q9.5 0 5 0 Z"),
+        Map.entry('E', "M9 0 H1 V14 H9 M1 7 H7"),
+        Map.entry('F', "M9 0 H1 V14 M1 7 H7"),
+        Map.entry('G', "M9 3 Q9 0 5 0 Q1 0 1 7 Q1 14 5 14 Q9 14 9 11 V8 H5"),
+        Map.entry('H', "M1 0 V14 M9 0 V14 M1 7 H9"),
+        Map.entry('J', "M8 0 V11 Q8 14 5 14 Q2 14 2 11"),
+        Map.entry('K', "M1 0 V14 M9 0 L1 7 M4 5 L9 14"),
+        Map.entry('L', "M1 0 V14 H9"),
+        Map.entry('M', "M1 14 V0 L5 7 L9 0 V14"),
+        Map.entry('N', "M1 14 V0 L9 14 V0"),
+        Map.entry('P', "M1 14 V0 H6 Q9 0 9 4 Q9 8 6 8 H1"),
+        Map.entry('Q', "M5 0 Q1 0 1 7 Q1 14 5 14 Q9 14 9 7 Q9 0 5 0 M6 10 L10 15"),
+        Map.entry('R', "M1 14 V0 H6 Q9 0 9 4 Q9 7 6 7 H1 M5 7 L9 14"),
+        Map.entry('S', "M9 3 Q9 0 5 0 Q1 0 1 3.5 Q1 7 5 7 Q9 7 9 10.5 Q9 14 5 14 Q1 14 1 11"),
+        Map.entry('T', "M0 0 H10 M5 0 V14"),
+        Map.entry('U', "M1 0 V10 Q1 14 5 14 Q9 14 9 10 V0"),
+        Map.entry('V', "M0 0 L5 14 L10 0"),
+        Map.entry('W', "M0 0 L2.5 14 L5 5 L7.5 14 L10 0"),
+        Map.entry('X', "M1 0 L9 14 M9 0 L1 14"),
+        Map.entry('Y', "M0 0 L5 7 L10 0 M5 7 V14"),
+        Map.entry('Z', "M0 0 H9 L0 14 H9"));
 
     private static String captchaSvg(String code) {
         var noise = new StringBuilder();
@@ -781,11 +853,19 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         }
         var chars = new StringBuilder();
         for (int i = 0; i < code.length(); i++) {
-            var rotate = CAPTCHA_RANDOM.nextInt(16) - 8;
-            chars.append("<text x='").append(15 + i * 25).append("' y='29' font-size='23' "
-                + "font-family='Georgia,serif' font-weight='700' fill='#5b4278' "
-                + "transform='rotate(").append(rotate).append(" ").append(15 + i * 25).append(" 24)'>")
-                .append(code.charAt(i)).append("</text>");
+            var path = GLYPH_PATHS.get(code.charAt(i));
+            if (path == null) {
+                continue;
+            }
+            var x = 8 + i * 25 + CAPTCHA_RANDOM.nextInt(4);
+            var y = 11 + CAPTCHA_RANDOM.nextInt(4);
+            var rotate = CAPTCHA_RANDOM.nextInt(17) - 8;
+            var scale = 1.25 + CAPTCHA_RANDOM.nextInt(16) / 100.0;
+            chars.append("<path d='").append(path)
+                .append("' fill='none' stroke='#5b4278' stroke-width='2' stroke-linecap='round'")
+                .append(" stroke-linejoin='round' transform='translate(").append(x).append(" ")
+                .append(y).append(") rotate(").append(rotate).append(" 5 7) scale(")
+                .append(String.format(Locale.ROOT, "%.2f", scale)).append(")'/>");
         }
         var svg = "<svg xmlns='http://www.w3.org/2000/svg' width='112' height='40' viewBox='0 0 112 40'>"
             + "<rect width='112' height='40' rx='7' fill='#faf7fd'/>" + noise + chars + "</svg>";
@@ -1161,7 +1241,10 @@ h1{font-size:20px;color:#f4dfae}p{line-height:1.9;color:#ded6c6}
                 case '\r' -> sb.append("\\r");
                 case '\t' -> sb.append("\\t");
                 default -> {
-                    if (c < 0x20) {
+                    if (c == '<' || c == '>' || c == '\u2028' || c == '\u2029') {
+                        // 防止 </script> 或行分隔符截断内联脚本块
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else if (c < 0x20) {
                         sb.append(String.format("\\u%04x", (int) c));
                     } else {
                         sb.append(c);
