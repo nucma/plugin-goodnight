@@ -60,7 +60,19 @@ public class LoginGuard {
             return lockExpired && windowExpired;
         });
         if (attempts.size() > MAX_TRACKED_IPS) {
-            attempts.clear();
+            // 只淘汰最旧且未处于锁定期的记录：不再整表 clear，避免 2000+ IP 灌满后把既有锁定一起清掉
+            int excess = attempts.size() - MAX_TRACKED_IPS;
+            var evict = attempts.entrySet().stream()
+                .filter(entry -> {
+                    var a = entry.getValue();
+                    return a != null && (a.lockedUntil() == null || !a.lockedUntil().isAfter(now));
+                })
+                .sorted(java.util.Comparator.comparing(e ->
+                    e.getValue().lastAt() == null ? Instant.EPOCH : e.getValue().lastAt()))
+                .limit(excess)
+                .map(java.util.Map.Entry::getKey)
+                .toList();
+            evict.forEach(attempts::remove);
         }
     }
 

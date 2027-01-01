@@ -57,10 +57,19 @@ public class VerificationCodeService {
         }
     }
 
+    static String escapeHtml(String value) {
+        if (value == null) {
+            return "";
+        }
+        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace("\"", "&quot;").replace("'", "&#39;");
+    }
+
     /** 把 6 位码灌进模板：完整码用于预文本与标题，逐位用于六个格子。 */
     static String renderCodeHtml(String code, String wall) {
+        var safeWall = wall == null || wall.isBlank() ? "全国高校自媒体联盟" : escapeHtml(wall);
         var html = CODE_HTML.replace("{{CODE}}", code)
-            .replace("{{WALL}}", wall == null || wall.isBlank() ? "全国高校自媒体联盟" : wall);
+            .replace("{{WALL}}", safeWall);
         for (var i = 0; i < 6 && i < code.length(); i++) {
             html = html.replace("{{D" + (i + 1) + "}}", String.valueOf(code.charAt(i)));
         }
@@ -76,10 +85,10 @@ public class VerificationCodeService {
     /**
      * 同一邮箱可保留最近几次发出的有效验证码：重发会换新码（旧邮件可能还在路上/置顶），
      * 若只认最后一个码，用户照着上一封邮件填就会提示「验证码不对」。这里保留 10 分钟内
-     * 最近 5 个码，任一个通过都算验证成功；修改成功时一次性清空该邮箱全部码。
+     * 最近 2 个码（并行有效码越少爆破命中面越小），任一个通过都算验证成功；修改成功时一次性清空该邮箱全部码。
      */
     private final Map<String, java.util.List<CodeEntry>> codes = new ConcurrentHashMap<>();
-    private static final int MAX_CODES_PER_EMAIL = 5;
+    private static final int MAX_CODES_PER_EMAIL = 2;
     private final Map<String, Instant> lastSent = new ConcurrentHashMap<>();
     private final SecureRandom random = new SecureRandom();
 
@@ -206,7 +215,8 @@ public class VerificationCodeService {
 
         var html = renderCodeHtml(code, wall);
         // 验证码同时放进标题：收件箱列表、锁屏推送里不用点开邮件就能看到。
-        // 与通知中心模板 "晚安计划 · 邮箱验证码 [(${code})]" 保持同一口径。
+        // 与通知中心模板 "晚安计划 · 邮箱验证码 [(${code})]" 保持同一口径；
+        // Halo 邮箱通道日志已对主题中的 6 位数字脱敏，不会把码明文写进日志。
         return smtpMailService.sendOne(normalized, CODE_SUBJECT + code, html, school)
             .flatMap(smtpOutcome -> {
                 if (smtpOutcome.delivered()) {
@@ -246,6 +256,39 @@ public class VerificationCodeService {
             });
     }
 
+    /** 同一邮箱验证码连续输错上限与锁定时长（换 IP 也不能绕过）。 */
+    private static final int MAX_FAILURES_PER_EMAIL = 5;
+    private static final Duration FAILURE_LOCK = Duration.ofMinutes(10);
+    private static final int MAX_TRACKED_FAILURES = 2000;
+    private record FailureState(int count, Instant lockedUntil) {}
+    private final Map<String, FailureState> failures = new ConcurrentHashMap<>();
+
+    private void pruneFailures(Instant now) {
+        if (failures.size() <= MAX_TRACKED_FAILURES) {
+            return;
+        }
+        failures.entrySet().removeIf(e -> e.getValue() == null
+            || (e.getValue().lockedUntil() != null && !e.getValue().lockedUntil().isAfter(now))
+                && e.getValue().count() == 0);
+        if (failures.size() > MAX_TRACKED_FAILURES) {
+            failures.clear();
+        }
+    }
+
+    private void recordFailure(String normalized, Instant now) {
+        pruneFailures(now);
+        failures.compute(normalized, (key, old) -> {
+            int count = old == null ? 1 : old.count() + 1;
+            if (old != null && old.lockedUntil() != null && old.lockedUntil().isAfter(now)) {
+                return old; // 仍在锁定期，不累加也不解锁
+            }
+            if (count >= MAX_FAILURES_PER_EMAIL) {
+                return new FailureState(0, now.plus(FAILURE_LOCK));
+            }
+            return new FailureState(count, null);
+        });
+    }
+
     /** 校验验证码，成功即消费（一次性）：匹配到就清空该邮箱全部码，未匹配不得消费任何码。 */
     public boolean verify(String email, String code) {
         if (email == null || code == null) {
@@ -254,6 +297,13 @@ public class VerificationCodeService {
         var normalized = normalize(email);
         var trimmed = code.trim();
         var now = Instant.now();
+        var failure = failures.get(normalized);
+        if (failure != null && failure.lockedUntil() != null && failure.lockedUntil().isAfter(now)) {
+            return false;
+        }
+        if (failure != null && failure.lockedUntil() != null && !failure.lockedUntil().isAfter(now)) {
+            failures.remove(normalized, failure);
+        }
         boolean[] matched = {false};
         // 校验与消费合并为同一次 compute（ConcurrentHashMap 对同 key 原子执行）：
         // 旧写法「先 check 再 codes.remove」在并发下存在中间窗口，会误删校验期间刚重发的新码。
@@ -280,6 +330,11 @@ public class VerificationCodeService {
             // 未匹配：保留仍存活的条目，仅清理过期项
             return alive.isEmpty() ? null : alive;
         });
+        if (matched[0]) {
+            failures.remove(normalized);
+        } else {
+            recordFailure(normalized, now);
+        }
         return matched[0];
     }
 

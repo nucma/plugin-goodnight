@@ -25,6 +25,19 @@ rules:
     resources: [ "plugins/signups" ]
     resourceNames: [ "PluginGoodnight" ]
     verbs: [ "create" ]
+  # 已报名邮箱域名联想、邮箱是否已报名查询、查改本人寄语（发码 / 查询 / 修改）
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/signups/email-domains", "plugins/signups/check" ]
+    resourceNames: [ "PluginGoodnight" ]
+    verbs: [ "get" ]
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/signups/mine" ]
+    resourceNames: [ "PluginGoodnight" ]
+    verbs: [ "get", "update" ]
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/signups/mine/send-code" ]
+    resourceNames: [ "PluginGoodnight" ]
+    verbs: [ "create" ]
   # 退订：GET 打开确认页、POST 二次确认后退订
   - apiGroups: [ "api.plugin.halo.run" ]
     resources: [ "plugins/unsubscribe" ]
@@ -39,7 +52,7 @@ rules:
   # PUT 请求在 Halo 里按「父资源 plugins/console + 末段作为对象名」鉴权，
   # 所以 update 必须挂在 plugins/console 上，否则 /console/content、/console/schedule 的保存会 403。
   - apiGroups: [ "api.plugin.halo.run" ]
-    resources: [ "plugins/console", "plugins/console/login" ]
+    resources: [ "plugins/console", "plugins/console/login", "plugins/console/logout" ]
     resourceNames: [ "PluginGoodnight" ]
     verbs: [ "get", "create", "update" ]
   - apiGroups: [ "api.plugin.halo.run" ]
@@ -80,11 +93,12 @@ metadata:
       ["plugin:goodnight:view"]
 rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "signups", "goodnightschedules", "goodnightletters", "sendrecords", "unsubscribes", "goodnightwaitlists", "evaluations" ]
+    resources: [ "signups", "goodnightschedules", "goodnightletters", "sendrecords", "evaluations" ]
     verbs: [ "get", "list" ]
-  # 配置读取（仅公开文案/状态；完整设置含 SMTP 凭据与签名密钥，归 manage）
+  # 只读角色只能看公开文案/状态与非敏感统计；退订名单、候补名单、失败队列、
+  # 信件正文与全文预览含个人邮箱或正文内容，统一归 manage
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "settings/text-labels", "mailbox/status", "letters", "letters/-/detail", "letters/preview", "waitlist", "unsubscribes", "stats", "failures", "failures/resend",
+    resources: [ "settings/text-labels", "mailbox/status", "stats",
                  "evaluation/analytics", "evaluation/list", "evaluation/form", "evaluation/groups" ]
     verbs: [ "get" ]
 ---
@@ -117,9 +131,18 @@ rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "settings", "signups/-/export.csv", "waitlist/-/export.csv", "stats/-/failures.csv", "evaluation/-/export.csv", "mailbox/messages" ]
     verbs: [ "get" ]
+  # 退订名单、候补名单、失败队列、信件全文与内容预览含邮箱或正文内容，读取权限仅限 manage
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "unsubscribes", "goodnightwaitlists", "letters", "letters/-/detail", "letters/preview",
+                 "waitlist", "failures", "failures/resend" ]
+    verbs: [ "get" ]
   # 测试发信动作（含任意收件邮箱）仅限 manage
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "mail/test", "letters/test", "letters/upload-test" ]
+    verbs: [ "create" ]
+  # 给指定报名者单独发一封邮件：POST /signups/-/mail
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "signups/-/mail" ]
     verbs: [ "create" ]
   # 上传正文 / 选择回落通道 / 单条定时信立即发送 / 大正文分片上传 / 立即检查邮箱容量
   - apiGroups: [ "goodnight.plugin.halo.run" ]

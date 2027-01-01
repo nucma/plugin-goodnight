@@ -349,7 +349,36 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 if (!Files.isDirectory(dir)) {
                     throw new IllegalArgumentException("上传会话不存在或已过期");
                 }
+                // 分片总数以 init 写入的 meta.txt 为准，拒绝超界序号；累计字节不超过会话总量上限，防止灌盘
+                int totalParts;
+                try {
+                    totalParts = Integer.parseInt(Files.readString(dir.resolve("meta.txt"), StandardCharsets.UTF_8).trim());
+                } catch (Exception e) {
+                    throw new IllegalArgumentException("上传会话已损坏，请重新上传");
+                }
+                if (index >= totalParts) {
+                    throw new IllegalArgumentException("分片序号超出本次上传范围");
+                }
                 Path part = dir.resolve(String.format(java.util.Locale.ROOT, "%04d.part", index));
+                long usedBytes = 0L;
+                try (var files = Files.list(dir)) {
+                    var parts = files.filter(Files::isRegularFile)
+                        .filter(p -> p.getFileName().toString().endsWith(".part"))
+                        .toList();
+                    int existing = 0;
+                    for (var p : parts) {
+                        usedBytes += Files.size(p);
+                        existing++;
+                    }
+                    if (existing >= totalParts && !Files.exists(part)) {
+                        throw new IllegalArgumentException("分片数量已达上限");
+                    }
+                }
+                long incomingBytes = content.getBytes(StandardCharsets.UTF_8).length;
+                long replacedBytes = Files.isRegularFile(part) ? Files.size(part) : 0L;
+                if (usedBytes - replacedBytes + incomingBytes > MAX_UPLOAD_BYTES) {
+                    throw new IllegalArgumentException("正文总大小超过上限（40MB）");
+                }
                 Path tmp = dir.resolve(part.getFileName() + ".tmp-" + java.util.UUID.randomUUID());
                 Files.writeString(tmp, content, StandardCharsets.UTF_8);
                 try {
@@ -1112,6 +1141,24 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     private Mono<ServerResponse> saveSettings(ServerRequest request) {
         return request.bodyToMono(GoodnightSetting.BasicConfig.class)
             .flatMap(incoming -> {
+                var code = incoming.getConsoleCode() == null ? "" : incoming.getConsoleCode().trim();
+                if (!code.isEmpty() && !CONSOLE_CODE_MASK.equals(code) && code.length() < 8) {
+                    return Mono.error(new IllegalArgumentException("发信台授权码至少 8 位"));
+                }
+                if (incoming.getMailAccounts() != null) {
+                    for (var account : incoming.getMailAccounts()) {
+                        if (account == null) {
+                            continue;
+                        }
+                        var host = account.getHost() == null ? "" : account.getHost().trim();
+                        if (!host.isEmpty() && !host.matches("[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")) {
+                            return Mono.error(new IllegalArgumentException("SMTP 服务器地址格式无效"));
+                        }
+                        if (account.getPort() < 1 || account.getPort() > 65535) {
+                            return Mono.error(new IllegalArgumentException("SMTP 端口需在 1-65535 之间"));
+                        }
+                    }
+                }
                 boolean hasMask = CONSOLE_CODE_MASK.equals(incoming.getConsoleCode())
                     || CONSOLE_CODE_MASK.equals(incoming.getUnsubscribeSecret())
                     || (incoming.getMailAccounts() != null && incoming.getMailAccounts().stream()
@@ -1144,9 +1191,23 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                         return incoming;
                     });
             })
-            .flatMap(settingStore::save)
+            .flatMap(incoming -> settingStore.get()
+                .map(old -> new Object[]{incoming, old})
+                // 授权码变更后立即吊销所有已登录的发信台会话，旧码签发的 token 不再可用
+                .flatMap(pair -> {
+                    var next = (GoodnightSetting.BasicConfig) pair[0];
+                    var old = (GoodnightSetting.BasicConfig) pair[1];
+                    if (next.getConsoleCode() != null && old.getConsoleCode() != null
+                        && !next.getConsoleCode().equals(old.getConsoleCode())) {
+                        GoodnightConsoleEndpoint.revokeAllSessions();
+                    }
+                    return settingStore.save(next);
+                }))
             .flatMap(cfg -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(new OkView(true)));
+                .bodyValue(new OkView(true)))
+            .onErrorResume(IllegalArgumentException.class, error -> ServerResponse.badRequest()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage(error.getMessage() == null ? "设置无效" : error.getMessage())));
     }
 
     private Mono<ServerResponse> getTextLabels(ServerRequest request) {
@@ -1377,7 +1438,9 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             return "";
         }
         var s = value.replace("\"", "\"\"");
-        if (s.startsWith("=") || s.startsWith("+") || s.startsWith("-") || s.startsWith("@")) {
+        // 前导空白/制表符也能绕过 Excel 公式判定，先去空白再判断首字符
+        String probe = s.replaceAll("^[\\s\\u00A0\\u3000]+", "");
+        if (!probe.isEmpty() && "=+-@\t\r".indexOf(probe.charAt(0)) >= 0) {
             s = "'" + s;
         }
         return "\"" + s + "\"";

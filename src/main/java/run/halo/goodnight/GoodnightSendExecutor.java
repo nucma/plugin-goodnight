@@ -47,9 +47,12 @@ public class GoodnightSendExecutor {
     private record CachedPool(List<GoodnightLetter> letters, long expiresAt) {}
     private final java.util.concurrent.atomic.AtomicReference<CachedPool> previewPool =
         new java.util.concurrent.atomic.AtomicReference<>();
+    private final java.util.concurrent.atomic.AtomicLong previewVersion =
+        new java.util.concurrent.atomic.AtomicLong();
 
     /** 任务保存/删除/上传正文后主动失效，避免预览读到旧内容。 */
     public void invalidatePreviewCache() {
+        previewVersion.incrementAndGet();
         previewPool.set(null);
     }
 
@@ -136,6 +139,12 @@ public class GoodnightSendExecutor {
         }
         final String subject = effectiveSubject;
         final String body = effectiveBody;
+        if (nz(subject).isBlank()) {
+            return Mono.error(new IllegalStateException("邮件主题为空，已停止发送"));
+        }
+        if (!"multi".equals(effectiveMode) && nz(body).isBlank()) {
+            return Mono.error(new IllegalStateException("邮件正文为空，已停止发送"));
+        }
         final String taskTitle = nz(spec.getTitle()).isBlank()
             ? (letter.getMetadata() == null ? "定时信任务" : nz(letter.getMetadata().getName()))
             : nz(spec.getTitle());
@@ -275,6 +284,7 @@ public class GoodnightSendExecutor {
                 return Mono.just(cached.letters());
             }
         }
+        long version = previewVersion.get();
         return reactiveClient.listAll(GoodnightLetter.class, null, Sort.unsorted())
             .filter(letter -> letter.getSpec() != null && letter.getSpec().isEnabled())
             .sort(Comparator
@@ -284,7 +294,8 @@ public class GoodnightSendExecutor {
             .map(this::hydrateSafe)
             .collectList()
             .doOnNext(list -> {
-                if (allowCache) {
+                // 加载期间若配置被保存/删除已失效过缓存，旧的结果不再写回，避免旧池覆盖新配置
+                if (allowCache && version == previewVersion.get()) {
                     previewPool.set(new CachedPool(list, System.currentTimeMillis() + PREVIEW_POOL_TTL_MS));
                 }
             });
@@ -364,14 +375,22 @@ public class GoodnightSendExecutor {
                 var snapshot = entry.getValue();
                 var subject = snapshot.subject().isBlank()
                     ? GoodnightMailService.DEFAULT_SUBJECT : snapshot.subject();
-                var itemMono = mailService.sendBatch(List.of(target), subject, snapshot.body(),
-                        rawHtml, dedicated, null)
-                    .map(r -> Boolean.TRUE.equals(r.outcomes().getOrDefault(email, r.sent() > 0)))
-                    .onErrorReturn(false)
-                    .flatMap(ok -> Mono.fromCallable(() -> {
-                        persistOne(target, ok, taskName, subject, subject);
-                        return ok;
-                    }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()));
+                // 长批次间隔数小时，发送前逐封复检退订状态，已退订的直接跳过
+                var unsubscribedMono = unsubscribeService.isUnsubscribed(email);
+                var itemMono = (unsubscribedMono == null ? Mono.just(false) : unsubscribedMono)
+                    .flatMap(unsubscribed -> {
+                        if (Boolean.TRUE.equals(unsubscribed)) {
+                            return Mono.empty();
+                        }
+                        return mailService.sendBatch(List.of(target), subject, snapshot.body(),
+                                rawHtml, dedicated, null)
+                            .map(r -> Boolean.TRUE.equals(r.outcomes().getOrDefault(email, r.sent() > 0)))
+                            .onErrorReturn(false)
+                            .flatMap(ok -> Mono.fromCallable(() -> {
+                                persistOne(target, ok, taskName, subject, subject);
+                                return ok;
+                            }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()));
+                    });
                 if (index >= size - 1) return itemMono;
                 long gap = ThreadLocalRandom.current()
                     .nextLong(GoodnightMailService.SEND_GAP_MIN_MS, GoodnightMailService.SEND_GAP_MAX_MS + 1);

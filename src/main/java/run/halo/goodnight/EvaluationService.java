@@ -785,8 +785,9 @@ public class EvaluationService {
     }
 
     private static String csv(String value) {
-        var s = value.replace("\"", "\"\"");
-        if (s.startsWith("=") || s.startsWith("+") || s.startsWith("-") || s.startsWith("@")) {
+        var s = value == null ? "" : value.replace("\"", "\"\"");
+        String probe = s.replaceAll("^[\\s\\u00A0\\u3000]+", "");
+        if (!probe.isEmpty() && "=+-@\t\r".indexOf(probe.charAt(0)) >= 0) {
             s = "'" + s;
         }
         return "\"" + s + "\"";

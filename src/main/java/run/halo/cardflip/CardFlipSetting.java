@@ -90,11 +90,11 @@ public class CardFlipSetting {
     }
 
     private Mono<BasicConfig> config() {
+        // 读取失败不按默认配置兜底（fail-closed）：默认额度/文案可能放开抽卡或暴露错误规则
         return settingFetcher.fetch(GROUP, BasicConfig.class)
             .doOnError(error -> org.slf4j.LoggerFactory.getLogger(CardFlipSetting.class)
-                .warn("读取 cardflip 设置失败，按默认配置处理: {}", error.toString()))
+                .warn("读取 cardflip 设置失败: {}", error.toString()))
             .defaultIfEmpty(defaults())
-            .onErrorReturn(defaults())
             .map(cfg -> {
                 if (cfg.getDailyDrawLimit() < 0) {
                     cfg.setDailyDrawLimit(5);

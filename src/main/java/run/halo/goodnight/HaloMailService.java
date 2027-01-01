@@ -180,6 +180,11 @@ public class HaloMailService {
         return value.isMissingNode() || value.isNull() ? "" : value.asText();
     }
 
+    /** 日志脱敏：主题里的 6 位数字验证码替换成星号，日志不留明文码。 */
+    static String maskCodes(String value) {
+        return value == null ? "" : value.replaceAll("\\d{6}", "******");
+    }
+
     private static boolean isBlank(String value) {
         return value == null || value.isBlank();
     }
@@ -211,7 +216,14 @@ public class HaloMailService {
         var message = new MimeMessage(session);
         var fromName = isBlank(display) ? "全国高校自媒体联盟" : display;
         message.setFrom(new InternetAddress(from, fromName, StandardCharsets.UTF_8.name()));
-        message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to.trim()));
+        // 严格按单个地址解析：被污染的收件人字段不能扩成多收件人
+        if (to == null || to.trim().isEmpty() || to.indexOf(',') >= 0 || to.indexOf(';') >= 0
+            || to.indexOf(' ') >= 0 || to.indexOf('\n') >= 0 || to.indexOf('\r') >= 0) {
+            throw new IllegalArgumentException("收件地址不是有效的单个邮箱");
+        }
+        var recipient = new InternetAddress(to.trim());
+        recipient.validate();
+        message.setRecipient(Message.RecipientType.TO, recipient);
         // 主题先净化装饰符号：✦ 等非 GBK 符号在部分手机状态栏会乱码（详见 MailSubject）。
         // 这里同时是最后一道非空保护：调用方已净化兜底时结果不变，若净化后为空则回退默认主题，
         // 保证不会发出空主题邮件。
@@ -225,6 +237,7 @@ public class HaloMailService {
         Transport.send(message);
         // 这个方法被验证码、群发、测试发信、报名回执共用，日志不能写死「验证码邮件」；
         // 带上主题即可准确区分是哪种邮件。
-        log.info("邮件已由插件通过 Halo 邮箱配置发出（{} → {}，主题：{}）", from, to, subject);
+        log.info("邮件已由插件通过 Halo 邮箱配置发出（{} → {}，主题：{}）", from, to,
+            maskCodes(subject));
     }
 }

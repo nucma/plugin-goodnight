@@ -56,8 +56,13 @@ public class GoodnightConsoleEndpoint implements CustomEndpoint {
     private final ReactiveExtensionClient extensionClient;
     private final LoginGuard loginGuard;
 
-    /** token -> 过期时间。 */
-    private final Map<String, Instant> sessions = new ConcurrentHashMap<>();
+    /** token -> 过期时间（静态保存，设置页改授权码时可一次性吊销全部旧会话）。 */
+    private static final Map<String, Instant> SESSIONS = new ConcurrentHashMap<>();
+
+    /** 吊销全部发信台会话（授权码变更时调用）。 */
+    public static void revokeAllSessions() {
+        SESSIONS.clear();
+    }
 
     @Override
     public GroupVersion groupVersion() {
@@ -74,6 +79,9 @@ public class GoodnightConsoleEndpoint implements CustomEndpoint {
             .POST("/plugins/PluginGoodnight/console/login", this::login,
                 builder -> builder.operationId("GoodnightConsoleLogin")
                     .description("校验授权码进入发信台").tag(tag))
+            .POST("/plugins/PluginGoodnight/console/logout", this::logout,
+                builder -> builder.operationId("GoodnightConsoleLogout")
+                    .description("退出登录并吊销当前会话 token").tag(tag))
             .GET("/plugins/PluginGoodnight/console/signups", this::signups,
                 builder -> builder.operationId("GoodnightConsoleSignups")
                     .description("报名列表").tag(tag))
@@ -145,15 +153,32 @@ public class GoodnightConsoleEndpoint implements CustomEndpoint {
                 loginGuard.recordSuccess(ip);
                 var token = UUID.randomUUID().toString().replace("-", "");
                 var now = Instant.now();
-                if (sessions.size() > 500) {
-                    sessions.entrySet().removeIf(e -> e.getValue() == null || !e.getValue().isAfter(now));
+                if (SESSIONS.size() > 500) {
+                    SESSIONS.entrySet().removeIf(e -> e.getValue() == null || !e.getValue().isAfter(now));
                 }
-                if (sessions.size() > 500) {
-                    sessions.clear();
+                if (SESSIONS.size() > 500) {
+                    // 只淘汰最早过期的一批，不整表清空（避免把仍在线的管理员会话一起踢掉）
+                    int excess = SESSIONS.size() - 400;
+                    SESSIONS.entrySet().stream()
+                        .sorted(java.util.Comparator.comparing(e -> e.getValue() == null
+                            ? Instant.EPOCH : e.getValue()))
+                        .limit(excess)
+                        .map(Map.Entry::getKey)
+                        .toList()
+                        .forEach(SESSIONS::remove);
                 }
-                sessions.put(token, now.plus(TOKEN_TTL));
+                SESSIONS.put(token, now.plus(TOKEN_TTL));
                 return ok(new LoginView(token, TOKEN_TTL.toSeconds()));
             }));
+    }
+
+    /** 退出登录：吊销请求头携带的会话 token（无 token 也返回成功，幂等）。 */
+    private Mono<ServerResponse> logout(ServerRequest request) {
+        var token = request.headers().firstHeader(TOKEN_HEADER);
+        if (token != null && !token.isBlank()) {
+            SESSIONS.remove(token);
+        }
+        return ok(new OkView(true));
     }
 
     /** 常量时间字符串比较（长度不等时也走完整比较，降低时序差异）。 */
@@ -290,9 +315,9 @@ public class GoodnightConsoleEndpoint implements CustomEndpoint {
         if (token == null || token.isBlank()) {
             return Mono.error(new UnauthorizedException("请先输入授权码登录。"));
         }
-        var exp = sessions.get(token);
+        var exp = SESSIONS.get(token);
         if (exp == null || exp.isBefore(Instant.now())) {
-            sessions.remove(token);
+            SESSIONS.remove(token);
             return Mono.error(new UnauthorizedException("登录已过期，请重新输入授权码。"));
         }
         return Mono.just(token);
