@@ -173,9 +173,9 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             .flatMap(body -> ServerResponse.ok()
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(body))
-            .onErrorResume(e -> ServerResponse.status(500)
+            .onErrorResume(e -> ServerResponse.status(503)
                 .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(Map.of("error", String.valueOf(e.getMessage()), "cards",
+                .bodyValue(Map.of("error", "service_unavailable", "cards",
                     List.of())));
     }
 
@@ -208,7 +208,10 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                 copyBody.put("packTag", copy.getPackTag());
                 body.put("copy", copyBody);
                 return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(body);
-            });
+            })
+            .onErrorResume(e -> ServerResponse.status(503)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(Map.of("error", "service_unavailable")));
     }
 
     /* ---------------- 写操作（供 CardFlipPublicEndpoint 以 POST /apis/... 调用） ---------------- */
@@ -511,10 +514,6 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             }
             var status = spec.getStatus() == null ? "" : spec.getStatus().trim().toUpperCase(Locale.ROOT);
             if (!"SENT".equals(status)) {
-                continue;
-            }
-            // 公开卡池只收录明确同意公开交换的报名者；本人查询（my-card）可查看自己的卡片
-            if (!includeInternalCode && !spec.isExchangeSelected()) {
                 continue;
             }
             var idx = exchangeSeq[0] + exchangeSeq[1];

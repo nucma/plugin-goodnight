@@ -151,7 +151,7 @@ public class CardFlipStatsStore {
             return Mono.error(e);
         }
         cm.setData(data);
-        boolean isNew = cm.getMetadata() == null || cm.getMetadata().getName() == null;
+        boolean isNew = cm.getMetadata() == null || cm.getMetadata().getVersion() == null;
         if (isNew) {
             Metadata meta = new Metadata();
             meta.setName(CONFIG_MAP_NAME);

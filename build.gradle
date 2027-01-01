@@ -6,7 +6,7 @@ plugins {
 }
 
 group 'run.halo.goodnight'
-version '0.0.60'
+version '0.0.61'
 
 repositories {
     maven { url 'https://maven.aliyun.com/repository/public' }
@@ -39,6 +39,8 @@ java {
 
 test {
     useJUnitPlatform()
+    // 仅测试期允许连接本地假 SMTP（MiniSmtpServer 绑定 127.0.0.1）；生产默认拦截回环/内网地址
+    systemProperty 'nucma.mail.allowLoopbackForTests', 'true'
 }
 
 tasks.withType(JavaCompile).configureEach {
@@ -56,7 +58,7 @@ node {
 }
 
 tasks.register('installDepsForUI', PnpmTask) {
-    args = ['install']
+    args = ['install', '--frozen-lockfile']
 }
 
 tasks.register('buildFrontend', PnpmTask) {

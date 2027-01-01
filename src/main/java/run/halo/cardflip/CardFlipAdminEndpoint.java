@@ -118,7 +118,7 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
             })
             .onErrorResume(e -> {
                 log.warn("保存抽卡设置失败", e);
-                return errorJson(500, "保存设置失败：" + e.getMessage());
+                return errorJson(500, "保存设置失败，请稍后重试");
             });
     }
 
@@ -151,7 +151,7 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
                     return Mono.<Map<String, Object>>error(e);
                 }
                 cm.setData(data);
-                boolean isNew = cm.getMetadata() == null || cm.getMetadata().getName() == null;
+                boolean isNew = cm.getMetadata() == null || cm.getMetadata().getVersion() == null;
                 if (isNew) {
                     cm.setMetadata(defaultSettingsCm().getMetadata());
                 }
@@ -241,7 +241,11 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
         out.put("allowDuplicates", parseBool(out.get("allowDuplicates"), false));
         out.put("allowResetArchive", parseBool(out.get("allowResetArchive"), true));
         out.put("quotaExhaustedMessage", cleanText(out.get("quotaExhaustedMessage"), "今日抽卡次数已用完，明天再来吧。"));
-        out.put("pageUrl", out.get("pageUrl") == null ? "" : String.valueOf(out.get("pageUrl")));
+        String pageUrl = out.get("pageUrl") == null ? "" : String.valueOf(out.get("pageUrl")).trim();
+        if (pageUrl.length() > 500) {
+            pageUrl = pageUrl.substring(0, 500);
+        }
+        out.put("pageUrl", pageUrl);
         return out;
     }
 
@@ -290,7 +294,14 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
             .defaultIfEmpty(Map.of())
             .flatMap(body -> {
                 Object raw = body.get("allowResetArchive");
-                boolean value = Boolean.parseBoolean(String.valueOf(raw));
+                if (!(raw instanceof Boolean) && !(raw instanceof String)) {
+                    return errorJson(400, "缺少 allowResetArchive 参数");
+                }
+                String rawText = String.valueOf(raw).trim();
+                if (!"true".equalsIgnoreCase(rawText) && !"false".equalsIgnoreCase(rawText)) {
+                    return errorJson(400, "allowResetArchive 参数无效");
+                }
+                boolean value = Boolean.parseBoolean(rawText);
                 return writeAllowResetArchive(value, 0)
                     .then(Mono.defer(() -> Mono.zip(statsStore.get(), drawStore.todayDrawTotal(), Mono.just(value))))
                     .flatMap(t -> buildStatsBody(t.getT1().totalDrawCount(), t.getT1().updatedAt(), t.getT2(), t.getT3())
@@ -302,7 +313,7 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
             })
             .onErrorResume(e -> {
                 log.warn("保存前台重置存档开关失败", e);
-                return errorJson(500, "保存开关失败：" + e.getMessage());
+                return errorJson(500, "保存开关失败，请稍后重试");
             });
     }
 
@@ -340,7 +351,7 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
                     return Mono.<ConfigMap>error(e);
                 }
                 cm.setData(data);
-                boolean isNew = cm.getMetadata() == null || cm.getMetadata().getName() == null;
+                boolean isNew = cm.getMetadata() == null || cm.getMetadata().getVersion() == null;
                 if (isNew) {
                     cm.setMetadata(defaultSettingsCm().getMetadata());
                 }

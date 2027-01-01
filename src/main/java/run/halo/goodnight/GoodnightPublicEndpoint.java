@@ -630,15 +630,14 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         return Mono.just(new SignupRequest(email, body.code(), nickname, school, wall, wish, deviceId));
     }
 
-    /** 是否含会破坏 HTML 上下文的字符（< > & " ' \\ 以及控制字符）。 */
+    /** 仅拦截控制字符与尖括号；&、引号、反斜杠由输出层统一转义，不再误拒合法校名。 */
     static boolean hasUnsafeMarkup(String value) {
         if (value == null) {
             return false;
         }
         for (int i = 0; i < value.length(); i++) {
             char c = value.charAt(i);
-            if (c < 0x20 || c == 0x7f || c == '<' || c == '>' || c == '&'
-                || c == '"' || c == '\'' || c == '\\') {
+            if (c < 0x20 || c == 0x7f || c == '<' || c == '>') {
                 return true;
             }
         }
@@ -693,6 +692,9 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
     private static final int MAX_TRACKED_CAPTCHAS = 5000;
     private static final Map<String, WaitlistCaptcha> WAITLIST_CAPTCHAS =
         new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, Integer> WAITLIST_CAPTCHA_FAILS =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    private static final int WAITLIST_CAPTCHA_MAX_FAILS = 3;
 
     private record WaitlistCaptcha(String code, long expiresAt, String ip) {}
 
@@ -709,13 +711,19 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         }
         long now = System.currentTimeMillis();
         WAITLIST_CAPTCHAS.entrySet().removeIf(e -> e.getValue() == null || e.getValue().expiresAt() < now);
-        if (WAITLIST_CAPTCHAS.size() > MAX_TRACKED_CAPTCHAS) {
-            var oldest = WAITLIST_CAPTCHAS.entrySet().stream()
-                .min(java.util.Comparator.comparingLong(e -> e.getValue().expiresAt()))
-                .map(Map.Entry::getKey).orElse(null);
-            if (oldest != null) {
-                WAITLIST_CAPTCHAS.remove(oldest);
-            }
+        int excess = WAITLIST_CAPTCHAS.size() - MAX_TRACKED_CAPTCHAS;
+        if (excess > 0) {
+            // 批量淘汰到上限以内（先丢最早过期的），不再每次只删 1 条
+            WAITLIST_CAPTCHAS.entrySet().stream()
+                .sorted(java.util.Comparator.comparingLong(e -> e.getValue() == null
+                    ? Long.MIN_VALUE : e.getValue().expiresAt()))
+                .limit(excess)
+                .map(Map.Entry::getKey)
+                .toList()
+                .forEach(WAITLIST_CAPTCHAS::remove);
+        }
+        if (WAITLIST_CAPTCHA_FAILS.size() > MAX_TRACKED_CAPTCHAS) {
+            WAITLIST_CAPTCHA_FAILS.keySet().removeIf(k -> !WAITLIST_CAPTCHAS.containsKey(k));
         }
     }
 
@@ -808,69 +816,56 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         }
         if (!MessageDigest.isEqual(entry.code().getBytes(java.nio.charset.StandardCharsets.UTF_8),
             answer.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+            int fails = WAITLIST_CAPTCHA_FAILS.merge(token, 1, Integer::sum);
+            if (fails >= WAITLIST_CAPTCHA_MAX_FAILS) {
+                WAITLIST_CAPTCHA_FAILS.remove(token);
+                WAITLIST_CAPTCHAS.remove(token, entry);
+            }
             return false;
         }
+        WAITLIST_CAPTCHA_FAILS.remove(token);
         return WAITLIST_CAPTCHAS.remove(token, entry);
     }
 
-    /** 字符到矢量笔画的映射（10×14 网格）：SVG 只用 <path> 画字，不输出明文 <text> 字母。 */
-    private static final Map<Character, String> GLYPH_PATHS = Map.ofEntries(
-        Map.entry('A', "M1 14 L5 0 L9 14 M2.5 9 H7.5"),
-        Map.entry('B', "M1 0 V14 H6 Q9 14 9 10.5 Q9 7 6 7 H1 M6 7 Q9.5 7 9.5 3.5 Q9.5 0 6 0 H1"),
-        Map.entry('C', "M9 3 Q9 0 5 0 Q1 0 1 7 Q1 14 5 14 Q9 14 9 11"),
-        Map.entry('D', "M1 0 V14 H5 Q9.5 14 9.5 7 Q9.5 0 5 0 Z"),
-        Map.entry('E', "M9 0 H1 V14 H9 M1 7 H7"),
-        Map.entry('F', "M9 0 H1 V14 M1 7 H7"),
-        Map.entry('G', "M9 3 Q9 0 5 0 Q1 0 1 7 Q1 14 5 14 Q9 14 9 11 V8 H5"),
-        Map.entry('H', "M1 0 V14 M9 0 V14 M1 7 H9"),
-        Map.entry('J', "M8 0 V11 Q8 14 5 14 Q2 14 2 11"),
-        Map.entry('K', "M1 0 V14 M9 0 L1 7 M4 5 L9 14"),
-        Map.entry('L', "M1 0 V14 H9"),
-        Map.entry('M', "M1 14 V0 L5 7 L9 0 V14"),
-        Map.entry('N', "M1 14 V0 L9 14 V0"),
-        Map.entry('P', "M1 14 V0 H6 Q9 0 9 4 Q9 8 6 8 H1"),
-        Map.entry('Q', "M5 0 Q1 0 1 7 Q1 14 5 14 Q9 14 9 7 Q9 0 5 0 M6 10 L10 15"),
-        Map.entry('R', "M1 14 V0 H6 Q9 0 9 4 Q9 7 6 7 H1 M5 7 L9 14"),
-        Map.entry('S', "M9 3 Q9 0 5 0 Q1 0 1 3.5 Q1 7 5 7 Q9 7 9 10.5 Q9 14 5 14 Q1 14 1 11"),
-        Map.entry('T', "M0 0 H10 M5 0 V14"),
-        Map.entry('U', "M1 0 V10 Q1 14 5 14 Q9 14 9 10 V0"),
-        Map.entry('V', "M0 0 L5 14 L10 0"),
-        Map.entry('W', "M0 0 L2.5 14 L5 5 L7.5 14 L10 0"),
-        Map.entry('X', "M1 0 L9 14 M9 0 L1 14"),
-        Map.entry('Y', "M0 0 L5 7 L10 0 M5 7 V14"),
-        Map.entry('Z', "M0 0 H9 L0 14 H9"));
-
+    /** 候补图形验证码：栅格化为 PNG（随机字体/旋转/噪线），不再是可按路径指纹反推的矢量笔画。 */
     private static String captchaSvg(String code) {
-        var noise = new StringBuilder();
-        for (int i = 0; i < 6; i++) {
-            var x1 = CAPTCHA_RANDOM.nextInt(110);
-            var y1 = CAPTCHA_RANDOM.nextInt(38);
-            var x2 = CAPTCHA_RANDOM.nextInt(110);
-            var y2 = CAPTCHA_RANDOM.nextInt(38);
-            noise.append("<line x1=\"").append(x1).append("\" y1=\"").append(y1)
-                .append("\" x2=\"").append(x2).append("\" y2=\"").append(y2)
-                .append("\" stroke='#cbb9e0' stroke-width='1' opacity='.7'/>");
-        }
-        var chars = new StringBuilder();
-        for (int i = 0; i < code.length(); i++) {
-            var path = GLYPH_PATHS.get(code.charAt(i));
-            if (path == null) {
-                continue;
+        try {
+            var image = new java.awt.image.BufferedImage(112, 40,
+                java.awt.image.BufferedImage.TYPE_INT_RGB);
+            var g = image.createGraphics();
+            g.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING,
+                java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
+            g.setColor(new java.awt.Color(0xfaf7fd));
+            g.fillRect(0, 0, 112, 40);
+            for (int i = 0; i < 7; i++) {
+                g.setColor(new java.awt.Color(200 + CAPTCHA_RANDOM.nextInt(30),
+                    170 + CAPTCHA_RANDOM.nextInt(40), 200 + CAPTCHA_RANDOM.nextInt(30)));
+                g.drawLine(CAPTCHA_RANDOM.nextInt(112), CAPTCHA_RANDOM.nextInt(40),
+                    CAPTCHA_RANDOM.nextInt(112), CAPTCHA_RANDOM.nextInt(40));
             }
-            var x = 8 + i * 25 + CAPTCHA_RANDOM.nextInt(4);
-            var y = 11 + CAPTCHA_RANDOM.nextInt(4);
-            var rotate = CAPTCHA_RANDOM.nextInt(17) - 8;
-            var scale = 1.25 + CAPTCHA_RANDOM.nextInt(16) / 100.0;
-            chars.append("<path d='").append(path)
-                .append("' fill='none' stroke='#5b4278' stroke-width='2' stroke-linecap='round'")
-                .append(" stroke-linejoin='round' transform='translate(").append(x).append(" ")
-                .append(y).append(") rotate(").append(rotate).append(" 5 7) scale(")
-                .append(String.format(Locale.ROOT, "%.2f", scale)).append(")'/>");
+            g.setFont(new java.awt.Font(java.awt.Font.SANS_SERIF, java.awt.Font.BOLD, 22));
+            for (int i = 0; i < code.length(); i++) {
+                var backup = g.getTransform();
+                double angle = (CAPTCHA_RANDOM.nextInt(31) - 15) / 100.0;
+                g.translate(10 + i * 25 + CAPTCHA_RANDOM.nextInt(4), 29 + CAPTCHA_RANDOM.nextInt(3));
+                g.rotate(angle);
+                g.setColor(new java.awt.Color(70 + CAPTCHA_RANDOM.nextInt(30),
+                    50 + CAPTCHA_RANDOM.nextInt(30), 100 + CAPTCHA_RANDOM.nextInt(30)));
+                g.drawString(String.valueOf(code.charAt(i)), 0, 0);
+                g.setTransform(backup);
+            }
+            for (int i = 0; i < 60; i++) {
+                g.setColor(new java.awt.Color(120 + CAPTCHA_RANDOM.nextInt(80),
+                    100 + CAPTCHA_RANDOM.nextInt(80), 140 + CAPTCHA_RANDOM.nextInt(80)));
+                g.fillRect(CAPTCHA_RANDOM.nextInt(112), CAPTCHA_RANDOM.nextInt(40), 1, 1);
+            }
+            g.dispose();
+            var out = new java.io.ByteArrayOutputStream();
+            javax.imageio.ImageIO.write(image, "png", out);
+            return "data:image/png;base64," + Base64.getEncoder().encodeToString(out.toByteArray());
+        } catch (Exception e) {
+            return "";
         }
-        var svg = "<svg xmlns='http://www.w3.org/2000/svg' width='112' height='40' viewBox='0 0 112 40'>"
-            + "<rect width='112' height='40' rx='7' fill='#faf7fd'/>" + noise + chars + "</svg>";
-        return "data:image/svg+xml;base64,"
-            + Base64.getEncoder().encodeToString(svg.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     /**

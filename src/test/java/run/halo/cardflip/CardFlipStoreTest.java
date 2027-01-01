@@ -33,6 +33,8 @@ class CardFlipStoreTest {
         var cm = new ConfigMap();
         var meta = new Metadata();
         meta.setName(name);
+        // 真实 fetched ConfigMap 一定带 resourceVersion，isNew 判据据此区分新建/更新
+        meta.setVersion(1L);
         cm.setMetadata(meta);
         cm.setData(new HashMap<>(data));
         return cm;
