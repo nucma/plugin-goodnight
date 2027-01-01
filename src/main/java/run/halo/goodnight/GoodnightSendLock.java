@@ -1,46 +1,235 @@
 package run.halo.goodnight;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
+import run.halo.app.extension.ConfigMap;
+import run.halo.app.extension.ExtensionClient;
+import run.halo.app.extension.Metadata;
 
 /**
- * 全局发信互斥锁（单插件实例内共享）。
+ * 全局发信互斥锁：单 JVM 原子锁 + 基于 ConfigMap 乐观锁的跨实例租约与 fencing token（HALO-045）。
  *
  * <p>定时信件、旧版 cron 定时、后台立即发送、独立发信台与失败补发全部共用这个锁：
  * 同一时刻只允许一个发信批次在跑，避免后台看不到进度时重复点击/双任务并发导致同一人收多封。</p>
  *
- * <p>获取返回一次性持有 token，释放必须携带同一 token（CAS）；未拿到锁的调用方
- * 即使误调 release 也不能释放别人持有的锁，重复释放也只会生效一次。</p>
+ * <p>多实例部署时，租约写在 ConfigMap {@code plugin-goodnight-send-lease} 的 {@code lease} 键，
+ * 每次获取用乐观锁递增 fencing token；进程崩溃后租约到期（默认 8 小时，大于 7 小时整批超时）
+ * 自动失效，避免死锁。获取返回一次性持有 token，释放必须携带同一 token（CAS）。</p>
  */
 @Component
 public class GoodnightSendLock {
+
+    public static final String LEASE_CONFIG_MAP = "plugin-goodnight-send-lease";
+    public static final String LEASE_KEY = "lease";
+    /** 租约有效期：略大于 reconciler 7 小时整批超时，避免发信未完就被别的实例抢占。 */
+    static final long LEASE_TTL_MS = 8L * 60 * 60 * 1000;
+    private static final int MAX_CONFLICT_RETRIES = 5;
+    private static final ObjectMapper MAPPER = new ObjectMapper()
+        .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+
+    private record Lease(String token, long expiresAt, long fence, String owner) {
+        boolean active(long now) {
+            return token != null && !token.isBlank() && expiresAt > now;
+        }
+    }
 
     /**
      * 进程级共享持有者：插件 reload/重启会重建 Spring 容器与新实例，
      * 若放在实例字段里新旧实例各拿各的锁，两个批次会同时发信。
      */
     private static final AtomicReference<String> HOLDER = new AtomicReference<>();
+    private static final AtomicReference<Long> CURRENT_FENCE = new AtomicReference<>(0L);
 
     private final AtomicReference<String> holder = HOLDER;
+    private final ExtensionClient client;
+    private final String owner = java.net.InetAddress.getLoopbackAddress().getHostName()
+        + "-" + UUID.randomUUID().toString().substring(0, 8);
 
-    /** 尝试获取锁：成功返回持有 token，已被占用返回 {@code null}。 */
+    /** 无参构造供单元测试/独立工具使用（仅单 JVM 锁）。 */
+    public GoodnightSendLock() {
+        this(null);
+    }
+
+    @Autowired
+    public GoodnightSendLock(ExtensionClient client) {
+        this.client = client;
+    }
+
+    /** 尝试获取锁：先占本 JVM 锁，再基于 ConfigMap 乐观锁抢占分布式租约；成功返回持有 token。 */
     public String acquire() {
         String token = UUID.randomUUID().toString();
-        return holder.compareAndSet(null, token) ? token : null;
+        if (!holder.compareAndSet(null, token)) {
+            return null;
+        }
+        if (client == null) {
+            return token;
+        }
+        try {
+            long fence = acquireRemoteLease(token);
+            CURRENT_FENCE.set(fence);
+            return token;
+        } catch (RuntimeException e) {
+            // 租约不可用（存储故障/乐观锁冲突耗尽）：宁可拒绝发信，绝不退化为多实例并发
+            holder.compareAndSet(token, null);
+            return null;
+        }
     }
 
     /** 仅当 token 与当前持有者一致时才释放；返回是否由本次调用释放成功。 */
     public boolean release(String token) {
-        return token != null && holder.compareAndSet(token, null);
+        if (token == null || !holder.compareAndSet(token, null)) {
+            return false;
+        }
+        CURRENT_FENCE.set(0L);
+        if (client != null) {
+            try {
+                releaseRemoteLease(token);
+            } catch (RuntimeException e) {
+                // 释放失败不阻塞流程：租约到期后会自动失效
+            }
+        }
+        return true;
     }
 
     public boolean isBusy() {
-        return holder.get() != null;
+        if (holder.get() != null) {
+            return true;
+        }
+        return client != null && remoteLeaseActive();
+    }
+
+    /** 当前持有者的 fencing token（单调递增），供下游写入做新旧持有者隔离。 */
+    public long currentFence() {
+        return CURRENT_FENCE.get() == null ? 0L : CURRENT_FENCE.get();
     }
 
     /** 仅供测试/诊断查看当前持有 token。 */
     String currentToken() {
         return holder.get();
+    }
+
+    private long acquireRemoteLease(String token) {
+        for (int attempt = 0; attempt < MAX_CONFLICT_RETRIES; attempt++) {
+            var cm = fetchOrCreate();
+            Lease current = parseLease(cm);
+            long now = System.currentTimeMillis();
+            if (current != null && current.active(now)) {
+                throw new IllegalStateException("其它实例仍持有发信租约");
+            }
+            long fence = (current == null ? 0L : Math.max(0L, current.fence())) + 1L;
+            var next = new Lease(token, now + LEASE_TTL_MS, fence, owner);
+            cm.setData(Map.of(LEASE_KEY, serialize(next)));
+            try {
+                client.update(cm);
+                return fence;
+            } catch (RuntimeException conflict) {
+                if (!isConflict(conflict) || attempt == MAX_CONFLICT_RETRIES - 1) {
+                    throw conflict;
+                }
+            }
+        }
+        throw new IllegalStateException("发信租约乐观锁冲突重试耗尽");
+    }
+
+    private void releaseRemoteLease(String token) {
+        var cm = client.fetch(ConfigMap.class, LEASE_CONFIG_MAP).orElse(null);
+        if (cm == null) return;
+        Lease current = parseLease(cm);
+        if (current == null || !token.equals(current.token())) {
+            return; // 租约已被新持有者接管，绝不清除别人的租约
+        }
+        var data = cm.getData() == null ? new HashMap<String, String>() : new HashMap<>(cm.getData());
+        // 只清 token/过期时间，保留单调递增的 fencing 计数
+        data.put(LEASE_KEY, serialize(new Lease("", 0L, current.fence(), owner)));
+        cm.setData(data);
+        for (int attempt = 0; attempt < MAX_CONFLICT_RETRIES; attempt++) {
+            try {
+                client.update(cm);
+                return;
+            } catch (RuntimeException conflict) {
+                if (!isConflict(conflict) || attempt == MAX_CONFLICT_RETRIES - 1) {
+                    return;
+                }
+                var fresh = client.fetch(ConfigMap.class, LEASE_CONFIG_MAP).orElse(null);
+                if (fresh == null) return;
+                var latest = parseLease(fresh);
+                if (latest == null || !token.equals(latest.token())) return;
+                fresh.setData(data);
+                cm = fresh;
+            }
+        }
+    }
+
+    private boolean remoteLeaseActive() {
+        try {
+            var cm = client.fetch(ConfigMap.class, LEASE_CONFIG_MAP).orElse(null);
+            Lease lease = parseLease(cm);
+            return lease != null && lease.active(System.currentTimeMillis());
+        } catch (RuntimeException e) {
+            return true; // 读不到租约时按占用处理，fail-closed
+        }
+    }
+
+    private ConfigMap fetchOrCreate() {
+        var existing = client.fetch(ConfigMap.class, LEASE_CONFIG_MAP).orElse(null);
+        if (existing != null) {
+            return existing;
+        }
+        var cm = new ConfigMap();
+        var meta = new Metadata();
+        meta.setName(LEASE_CONFIG_MAP);
+        cm.setMetadata(meta);
+        cm.setData(Map.of(LEASE_KEY, serialize(new Lease("", 0L, 0L, owner))));
+        try {
+            client.create(cm);
+            return cm;
+        } catch (RuntimeException e) {
+            if (isConflict(e)) {
+                var created = client.fetch(ConfigMap.class, LEASE_CONFIG_MAP).orElse(null);
+                if (created != null) return created;
+            }
+            throw e;
+        }
+    }
+
+    private static Lease parseLease(ConfigMap cm) {
+        if (cm == null || cm.getData() == null) return null;
+        var raw = cm.getData().get(LEASE_KEY);
+        if (raw == null || raw.isBlank()) return null;
+        try {
+            return MAPPER.readValue(raw, Lease.class);
+        } catch (Exception e) {
+            // 损坏数据按活跃租约处理，避免覆盖未知持有者
+            return new Lease("corrupt", Long.MAX_VALUE, 0L, "unknown");
+        }
+    }
+
+    private static String serialize(Lease lease) {
+        try {
+            return MAPPER.writeValueAsString(lease);
+        } catch (Exception e) {
+            throw new IllegalStateException("序列化发信租约失败", e);
+        }
+    }
+
+    private static boolean isConflict(Throwable e) {
+        Throwable cursor = e;
+        while (cursor != null) {
+            String type = cursor.getClass().getSimpleName().toLowerCase(java.util.Locale.ROOT);
+            if (type.contains("conflict") || type.contains("optimisticlock")
+                || type.contains("alreadyexists") || type.contains("versionmismatch")) {
+                return true;
+            }
+            var msg = String.valueOf(cursor.getMessage());
+            if (msg.contains("409")) return true;
+            cursor = cursor.getCause();
+        }
+        return false;
     }
 }

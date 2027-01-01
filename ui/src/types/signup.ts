@@ -186,8 +186,21 @@ export interface SendStats {
   byDay: { day: string; sent: number }[];
   byUser: { user: string; count: number }[];
   bySchool: { school: string; signups: number; sent: number }[];
-  /** 服务端聚合时一并下发的轻量成员投影，避免前端再拉 10000 条报名 */
-  members?: { school: string; nickname: string; email: string; status: string }[];
+}
+
+/** 统计成员明细（manage 专属，按学校分页懒加载，不随聚合 stats 返回） */
+export interface StatsMember {
+  school: string;
+  nickname: string;
+  email: string;
+  status: string;
+}
+
+export interface StatsMembersView {
+  items: StatsMember[];
+  total: number;
+  page: number;
+  size: number;
 }
 
 /** 待补发的失败人员（按邮箱去重） */

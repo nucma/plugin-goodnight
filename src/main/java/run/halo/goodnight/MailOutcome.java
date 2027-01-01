@@ -41,7 +41,23 @@ public enum MailOutcome {
      * 结构化阶段分类：只有明确发生在投递前（认证失败 / 连接建立失败 / DNS 解析失败）
      * 才判 FAILED 允许换通道；已进入 Transport.send 的一律 UNKNOWN，绝不按 message 子串判断。
      */
+    /** SMTP AUTH 失败必然发生在 MAIL FROM / DATA 之前（确定未投递），可安全换通道。 */
+    static boolean isAuthenticationFailure(Throwable error) {
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof AuthenticationFailedException) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
     static MailOutcome fromError(Throwable error) {
+        // 认证失败属于投递前阶段，即使被外层 Transport.send 包裹也确定未投递，允许换通道
+        if (isAuthenticationFailure(error)) {
+            return FAILED;
+        }
         Throwable current = error;
         while (current != null) {
             if (current instanceof DeliveryPhaseException) {

@@ -38,7 +38,7 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
      * GoodnightMailService.BATCH_TARGET_MS）与单封 SMTP 极限耗时，避免大名单在
      * 5 分钟被误判失败而底层仍在发、reconciler 重试造成重复投递。
      */
-    static final Duration SEND_TIMEOUT = Duration.ofMinutes(70);
+    static final Duration SEND_TIMEOUT = Duration.ofHours(7);
 
     private final ExtensionClient client;
     private final GoodnightSendExecutor executor;

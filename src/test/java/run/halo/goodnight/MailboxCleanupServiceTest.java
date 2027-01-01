@@ -5,11 +5,10 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import java.util.Map;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Mono;
 import run.halo.app.extension.ReactiveExtensionClient;
-import run.halo.app.extension.Secret;
 
 class MailboxCleanupServiceTest {
 
@@ -82,53 +81,59 @@ class MailboxCleanupServiceTest {
         assertThat(MailboxCleanupService.isSentName(null)).isFalse();
     }
 
+    private static GoodnightSetting.MailAccount fallbackAccount(String host, String username,
+                                                               String password, boolean enabled) {
+        var acc = new GoodnightSetting.MailAccount();
+        acc.setId("fallback-1");
+        acc.setLabel("备用邮箱");
+        acc.setHost(host);
+        acc.setPort(465);
+        acc.setUsername(username);
+        acc.setPassword(password);
+        acc.setSsl(true);
+        acc.setEnabled(enabled);
+        acc.setFallback(true);
+        return acc;
+    }
+
     @Test
-    void haloSystemAccountParsedFromSecretJson() {
-        var raw = "{\"enabled\":true,\"sender\":{\"enable\":true,\"host\":\"smtp.qq.com\","
-            + "\"port\":465,\"username\":\"123456@qq.com\",\"password\":\"authcode\","
-            + "\"encryption\":\"SSL\"}}";
-        var acc = HaloMailService.parseSystemAccount(raw);
+    void fallbackAccountResolvedFromPluginConfig() {
+        var cfg = new GoodnightSetting.BasicConfig();
+        cfg.setMailAccounts(List.of(fallbackAccount("smtp.qq.com", "123456@qq.com", "authcode", true)));
+        var acc = HaloMailService.fallbackAccount(cfg);
         assertThat(acc).isNotNull();
         assertThat(acc.getId()).isEqualTo(HaloMailService.SYSTEM_ACCOUNT_ID);
-        assertThat(acc.getLabel()).isEqualTo("Halo 系统邮箱");
+        assertThat(acc.getLabel()).isEqualTo("插件备用发信邮箱");
         assertThat(acc.getHost()).isEqualTo("smtp.qq.com");
         assertThat(acc.getUsername()).isEqualTo("123456@qq.com");
         assertThat(acc.getPassword()).isEqualTo("authcode");
-        // IMAP 固定走 993 SSL
         assertThat(acc.isSsl()).isTrue();
     }
 
     @Test
-    void haloSystemAccountSupportsEmailWrapperAndRejectsDisabledOrIncomplete() {
-        var wrapped = "{\"enabled\":false,\"email\":{\"sender\":{\"enable\":true,"
-            + "\"host\":\"smtp.163.com\",\"port\":465,\"username\":\"a@163.com\",\"password\":\"p\"}}}";
-        var acc = HaloMailService.parseSystemAccount(wrapped);
-        assertThat(acc).isNotNull();
-        assertThat(acc.getUsername()).isEqualTo("a@163.com");
+    void fallbackAccountRejectsDisabledOrIncompleteOrNotMarkedFallback() {
+        var cfg = new GoodnightSetting.BasicConfig();
+        cfg.setMailAccounts(List.of(fallbackAccount("smtp.163.com", "a@163.com", "p", false)));
+        assertThat(HaloMailService.fallbackAccount(cfg)).isNull();
 
-        var disabledSender = "{\"enabled\":true,\"sender\":{\"enable\":false,"
-            + "\"host\":\"smtp.163.com\",\"port\":465,\"username\":\"a@163.com\",\"password\":\"p\"}}";
-        assertThat(HaloMailService.parseSystemAccount(disabledSender)).isNull();
-        var missingPassword = "{\"enabled\":true,\"sender\":{\"enable\":true,"
-            + "\"host\":\"smtp.163.com\",\"port\":465,\"username\":\"a@163.com\",\"password\":\"\"}}";
-        assertThat(HaloMailService.parseSystemAccount(missingPassword)).isNull();
-        assertThat(HaloMailService.parseSystemAccount("")).isNull();
-        assertThat(HaloMailService.parseSystemAccount("not-json")).isNull();
+        cfg.setMailAccounts(List.of(fallbackAccount("smtp.163.com", "a@163.com", "", true)));
+        assertThat(HaloMailService.fallbackAccount(cfg)).isNull();
+
+        var notFallback = fallbackAccount("smtp.163.com", "a@163.com", "p", true);
+        notFallback.setFallback(false);
+        cfg.setMailAccounts(List.of(notFallback));
+        assertThat(HaloMailService.fallbackAccount(cfg)).isNull();
+        assertThat(HaloMailService.fallbackAccount(null)).isNull();
+        assertThat(HaloMailService.fallbackAccount(new GoodnightSetting.BasicConfig())).isNull();
     }
 
     @Test
-    void viewAsyncIncludesUncheckedHaloAccountEvenWhenGnSmtpDisabled() {
+    void viewAsyncIncludesUncheckedFallbackAccountEvenWhenGnSmtpDisabled() {
         var client = mock(ReactiveExtensionClient.class);
-        var secret = new Secret();
-        secret.setStringData(Map.of(HaloMailService.CONFIG_KEY,
-            "{\"enabled\":true,\"sender\":{\"enable\":true,\"host\":\"smtp.qq.com\","
-                + "\"port\":465,\"username\":\"999@qq.com\",\"password\":\"p\"}}"));
-        when(client.fetch(eq(Secret.class), eq(HaloMailService.SECRET_NAME)))
-            .thenReturn(Mono.just(secret));
-
         var settingStore = mock(GoodnightSettingStore.class);
         var cfg = new GoodnightSetting.BasicConfig();
         cfg.setSmtpEnabled(false);
+        cfg.setMailAccounts(List.of(fallbackAccount("smtp.qq.com", "999@qq.com", "p", true)));
         when(settingStore.get()).thenReturn(Mono.just(cfg));
 
         var service = new MailboxCleanupService(settingStore, client);
@@ -143,8 +148,6 @@ class MailboxCleanupServiceTest {
     @Test
     void runOnceWithoutAnyMailboxCompletesCleanly() {
         var client = mock(ReactiveExtensionClient.class);
-        when(client.fetch(eq(Secret.class), eq(HaloMailService.SECRET_NAME)))
-            .thenReturn(Mono.empty());
         var settingStore = mock(GoodnightSettingStore.class);
         var cfg = new GoodnightSetting.BasicConfig();
         cfg.setSmtpEnabled(false);
@@ -215,10 +218,8 @@ class MailboxCleanupServiceTest {
         }
         assertThat(rawReproMsg).contains("not a subtype");
 
-        // 用真实 Halo Secret JSON 调 MailboxCleanupService.checkAndClean（私有入口，通过反射在 foreign TCCL 线程内直调）
+        // 通过反射在 foreign TCCL 线程内直调 MailboxCleanupService.checkAndClean
         var client = mock(ReactiveExtensionClient.class);
-        when(client.fetch(eq(Secret.class), eq(HaloMailService.SECRET_NAME)))
-            .thenReturn(Mono.empty());
         var settingStore = mock(GoodnightSettingStore.class);
         when(settingStore.get()).thenReturn(Mono.just(new GoodnightSetting.BasicConfig()));
         var service = new MailboxCleanupService(settingStore, client);

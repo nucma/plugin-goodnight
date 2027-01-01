@@ -77,7 +77,7 @@ class PageTemplateAndWishLimitTest {
 
     private static GoodnightPublicEndpoint.SignupRequest request(String wish) {
         return new GoodnightPublicEndpoint.SignupRequest(
-            "x@qq.com", "123456", "小明", "某大学", "某校墙", wish, "dev-1");
+            "x@qq.com", "123456", "小明", "某大学", "某校墙", wish, "dev-1", Boolean.TRUE);
     }
 
     private static String read(String path) throws IOException {

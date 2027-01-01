@@ -17,6 +17,10 @@ import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import javax.net.SocketFactory;
@@ -222,7 +226,11 @@ public class SmtpMailService {
         try {
             Transport.send(message);
         } catch (Exception e) {
-            // 一旦进入投递阶段，任何异常都按「结果未知」处理，不依赖异常文案判断阶段
+            // SMTP AUTH 失败发生在 MAIL FROM/DATA 之前，确定未投递，允许换通道（HALO-239）
+            if (MailOutcome.isAuthenticationFailure(e)) {
+                throw e;
+            }
+            // 其余进入投递阶段的异常一律按「结果未知」处理，不依赖异常文案判断阶段
             throw new MailOutcome.DeliveryPhaseException(e);
         }
         log.info("独立 SMTP 发信成功（{} → {}）", account.getLabel(), to);
@@ -251,11 +259,62 @@ public class SmtpMailService {
     /** DNS 解析超时：慢 DNS 不无限拖住发信线程，也不阻塞 WebFlux 事件循环。 */
     static final Duration SMTP_DNS_TIMEOUT = Duration.ofSeconds(3);
 
+    /** 专用有界 DNS 解析池：超时可取消 Future，慢解析不会在 ForkJoin common pool 累积（HALO-212）。 */
+    private static final ExecutorService SMTP_DNS_EXECUTOR = Executors.newFixedThreadPool(4, runnable -> {
+        var thread = new Thread(runnable, "gn-smtp-dns-resolver");
+        thread.setDaemon(true);
+        return thread;
+    });
+
     /**
-     * SMTP 目标校验：拒绝空主机、非法端口与指向本机/内网/链路本地的目标（防 SSRF）。
+     * 合法内网 SMTP 白名单（逗号分隔主机名，精确匹配或 *.suffix）：
+     * 通过系统属性 {@code nucma.mail.allowedSmtpHosts} 显式授权，未配置时一律拦截内网（HALO-034）。
+     */
+    static boolean isAllowlistedSmtpHost(String host) {
+        var raw = System.getProperty("nucma.mail.allowedSmtpHosts", "");
+        if (raw.isBlank() || host == null || host.isBlank()) {
+            return false;
+        }
+        String lower = host.toLowerCase(java.util.Locale.ROOT).trim();
+        for (var part : raw.split(",")) {
+            var entry = part.trim().toLowerCase(java.util.Locale.ROOT);
+            if (entry.isEmpty()) {
+                continue;
+            }
+            if (entry.equals(lower)
+                || (entry.startsWith("*.") && lower.endsWith(entry.substring(1)))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 拦截 CGNAT（100.64/10）、运营商级与保留特殊段，避免 SSRF 绕过私网判断。 */
+    private static boolean isBlockedSpecialAddress(InetAddress address) {
+        byte[] raw = address.getAddress();
+        if (raw.length == 4) {
+            int a = raw[0] & 0xff;
+            int b = raw[1] & 0xff;
+            if (a == 100 && b >= 64 && b <= 127) return true;    // CGNAT 100.64.0.0/10
+            if (a == 192 && b == 0 && (raw[2] & 0xff) == 0) return true; // 192.0.0.0/24
+            if (a == 192 && b == 0 && (raw[2] & 0xff) == 2) return true; // 192.0.2.0/24 TEST-NET-1
+            if (a == 198 && (b & 0xfe) == 18) return true;       // 198.18.0.0/15 benchmarking
+            if (a == 198 && b == 51 && (raw[2] & 0xff) == 100) return true; // 198.51.100.0/24
+            if (a == 203 && b == 0 && (raw[2] & 0xff) == 113) return true; // 203.0.113.0/24
+            if (a >= 224) return true;                           // 组播与保留段
+        } else if (raw.length == 16) {
+            if ((raw[0] & 0xfe) == 0xfc) return true;            // ULA fc00::/7
+            if (raw[0] == 0x20 && raw[1] == 0x01 && raw[2] == 0x04 && raw[3] == 0x00) return true; // 2001:db8::/32
+            if (raw[0] == 0x64 && raw[1] == 0xff && (raw[2] & 0xc0) == 0) return true; // 64:ff9b::/96 NAT64
+        }
+        return false;
+    }
+
+    /**
+     * SMTP 目标校验：拒绝空主机、非法端口与指向本机/内网/特殊保留段的目标（防 SSRF）。
      *
      * @return 已通过校验的解析地址（供连接层固定 IP，消除 DNS rebinding 窗口）；
-     *         测试模式下允许回环地址时返回 null，表示不做 IP 固定。
+     *         测试模式或显式白名单主机返回 null，表示不做 IP 固定。
      */
     static InetAddress[] validateSmtpEndpoint(String host, int port) {
         if (host == null || host.isBlank() || port < 1 || port > 65535) {
@@ -266,43 +325,42 @@ public class SmtpMailService {
             return null;
         }
         String lower = host.toLowerCase(java.util.Locale.ROOT).trim();
-        if (lower.equals("localhost") || lower.endsWith(".localhost") || lower.endsWith(".local")
-            || lower.equals("[::1]") || lower.equals("::1")) {
+        boolean allowlisted = isAllowlistedSmtpHost(lower);
+        if (!allowlisted && (lower.equals("localhost") || lower.endsWith(".localhost")
+            || lower.endsWith(".local") || lower.equals("[::1]") || lower.equals("::1"))) {
             throw new IllegalArgumentException("不允许使用本机或内网 SMTP 地址");
         }
+        Future<InetAddress[]> future = CompletableFuture.supplyAsync(() -> {
+            try {
+                return java.net.InetAddress.getAllByName(host);
+            } catch (UnknownHostException e) {
+                throw new CompletionException(e);
+            }
+        }, SMTP_DNS_EXECUTOR);
         InetAddress[] addresses;
         try {
-            addresses = CompletableFuture
-                .supplyAsync(() -> {
-                    try {
-                        return java.net.InetAddress.getAllByName(host);
-                    } catch (UnknownHostException e) {
-                        throw new CompletionException(e);
-                    }
-                })
-                .orTimeout(SMTP_DNS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
-                .join();
-        } catch (CompletionException e) {
-            if (e.getCause() instanceof TimeoutException) {
-                throw new IllegalArgumentException("解析 SMTP 服务器地址超时");
-            }
+            addresses = future.get(SMTP_DNS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            throw new IllegalArgumentException("解析 SMTP 服务器地址超时");
+        } catch (InterruptedException e) {
+            future.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new IllegalArgumentException("解析 SMTP 服务器地址被中断");
+        } catch (ExecutionException e) {
             throw new IllegalArgumentException("无法解析 SMTP 服务器地址");
         }
         if (addresses == null || addresses.length == 0) {
             throw new IllegalArgumentException("无法解析 SMTP 服务器地址");
         }
         for (var address : addresses) {
-            if (address.isAnyLocalAddress() || address.isLoopbackAddress()
+            if (!allowlisted && (address.isAnyLocalAddress() || address.isLoopbackAddress()
                 || address.isLinkLocalAddress() || address.isSiteLocalAddress()
-                || address.isMulticastAddress()) {
-                throw new IllegalArgumentException("不允许使用本机或内网 SMTP 地址");
-            }
-            byte[] raw = address.getAddress();
-            if (raw.length == 16 && (raw[0] & 0xfe) == 0xfc) {
-                throw new IllegalArgumentException("不允许使用内网 SMTP 地址");
+                || address.isMulticastAddress() || isBlockedSpecialAddress(address))) {
+                throw new IllegalArgumentException("不允许使用本机、内网或特殊保留段 SMTP 地址");
             }
         }
-        return addresses;
+        return allowlisted ? null : addresses;
     }
 
     /**

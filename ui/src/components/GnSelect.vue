@@ -1,5 +1,9 @@
 <script lang="ts" setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
+
+/** 多实例唯一 ARIA id，避免同页多个 GnSelect 的 listbox id 冲突（HALO-241/047） */
+const listboxId = `gn-sel-listbox-${useId()}`;
+const controlId = `gn-sel-ctrl-${useId()}`;
 
 /** 勾选项：label 显示文本，value 实际值 */
 export interface Option {
@@ -17,6 +21,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   (e: "update:modelValue", value: string | number | undefined): void;
+  (e: "keyword-change", value: string): void;
 }>();
 
 const open = ref(false);
@@ -75,8 +80,14 @@ onBeforeUnmount(() => {
   document.removeEventListener("keydown", onEsc);
 });
 watch(open, (v) => {
-  if (!v) keyword.value = "";
+  if (!v) {
+    keyword.value = "";
+    emit("keyword-change", "");
+  } else {
+    emit("keyword-change", keyword.value);
+  }
 });
+watch(keyword, (v) => emit("keyword-change", v));
 watch(
   () => props.disabled,
   (v) => {
@@ -93,7 +104,8 @@ watch(
       :disabled="disabled"
       :aria-expanded="open"
       aria-haspopup="listbox"
-      aria-controls="gn-sel-listbox"
+      :id="controlId"
+      :aria-controls="listboxId"
       :aria-label="placeholder || '请选择'"
       @click="toggle"
     >
@@ -121,7 +133,8 @@ watch(
         placeholder="搜索…"
         @keydown.stop
       />
-      <div id="gn-sel-listbox" class="gn-sel-opts" role="listbox" :aria-label="placeholder || '选项'">
+      <div :id="listboxId" class="gn-sel-opts" role="listbox"
+        :aria-labelledby="controlId" :aria-label="placeholder || '选项'">
         <button
           v-for="(opt, i) in filtered"
           :key="i"

@@ -9,6 +9,7 @@ import type {
   UnsubscribeView,
   WaitlistView,
   SendStats,
+  StatsMembersView,
   LetterPreview,
   FailureListView,
   ResendProgress,
@@ -133,6 +134,18 @@ export async function listSignups(
     params: { page: page - 1, size }, // Halo 分页从 0 开始
   });
   return data as SignupList;
+}
+
+/** 服务端联想定向选项（邮箱/学校/校墙），失败直接抛出由 UI 提示，不吞成空数据。 */
+export async function suggestSignupValues(
+  field: "email" | "school" | "wall" | "nickname",
+  keyword = "",
+  limit = 50
+): Promise<string[]> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/signups/-/suggest`, {
+    params: { field, keyword, limit },
+  });
+  return (data?.values || []) as string[];
 }
 
 /** 按安全分页大小逐页拉取全部报名（不依赖单次 size:10000，也不会静默截断）。 */
@@ -470,6 +483,14 @@ export async function removeUnsubscribe(email: string): Promise<boolean> {
 export async function getSendStats(): Promise<SendStats> {
   const { data } = await axiosInstance.get(`${ADMIN_URL}/stats`);
   return data as SendStats;
+}
+
+/** 按学校分页懒加载统计成员明细（仅 manage 角色可读，view 会收到 403）。 */
+export async function getStatsMembers(school: string, page = 0, size = 200): Promise<StatsMembersView> {
+  const { data } = await axiosInstance.get(`${ADMIN_URL}/stats/-/members`, {
+    params: { school, page, size },
+  });
+  return data as StatsMembersView;
 }
 
 /** 清空发信统计（只删 SendRecord） */

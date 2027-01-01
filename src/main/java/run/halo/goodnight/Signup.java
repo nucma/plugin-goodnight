@@ -50,7 +50,7 @@ public class Signup extends AbstractExtension {
         @Schema(description = "IP 归属地城市（报名时自动定位，如 深圳市）")
         private String city;
 
-        @Schema(description = "是否同意寄语进入交换卡池：true=同意，false=明确拒绝，null=历史数据按已同意处理（避免卡池恒空）")
+        @Schema(description = "是否明示同意寄语进入交换卡池：true=同意，false/未采集/null=未同意，不公开")
         private Boolean exchangeSelected;
 
         @Schema(description = "设备标识（同一设备去重用）")

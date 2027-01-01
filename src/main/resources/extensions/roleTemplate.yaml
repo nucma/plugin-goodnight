@@ -122,7 +122,7 @@ rules:
     verbs: [ "update", "delete", "deletecollection" ]
   # 报名与评价含个人邮箱/明细，只读查询仅限 manage
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "signups", "signups/-/search", "evaluations" ]
+    resources: [ "signups", "signups/-/search", "signups/-/suggest", "evaluations" ]
     verbs: [ "get", "list" ]
   # 清空发信统计：DELETE /stats
   - apiGroups: [ "goodnight.plugin.halo.run" ]
@@ -134,7 +134,7 @@ rules:
     verbs: [ "create", "delete" ]
   # 完整设置读取与 PII 导出（含 SMTP 密码/退订密钥、报名邮箱）仅限 manage
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "settings", "signups/-/export.csv", "waitlist/-/export.csv", "stats/-/failures.csv", "evaluation/-/export.csv", "mailbox/messages" ]
+    resources: [ "settings", "signups/-/export.csv", "waitlist/-/export.csv", "stats/-/failures.csv", "stats/-/members", "evaluation/-/export.csv", "mailbox/messages" ]
     verbs: [ "get" ]
   # 退订名单、候补名单、失败队列、信件全文与内容预览含邮箱或正文内容，读取权限仅限 manage
   - apiGroups: [ "goodnight.plugin.halo.run" ]
