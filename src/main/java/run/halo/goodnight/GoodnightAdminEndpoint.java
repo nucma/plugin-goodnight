@@ -26,7 +26,9 @@ import reactor.core.publisher.Mono;
 import run.halo.app.core.extension.endpoint.CustomEndpoint;
 import run.halo.app.extension.ExtensionClient;
 import run.halo.app.extension.GroupVersion;
+import run.halo.app.extension.PageRequestImpl;
 import run.halo.app.extension.ReactiveExtensionClient;
+import run.halo.app.extension.index.query.Queries;
 import run.halo.app.plugin.ApiVersion;
 
 /**
@@ -56,6 +58,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     private final ReactiveExtensionClient extensionClient;
     private final ExtensionClient client;
     private final MailboxCleanupService mailboxCleanupService;
+    private final GoodnightSendLock sendLock;
 
     @Override
     public RouterFunction<ServerResponse> endpoint() {
@@ -227,12 +230,53 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 builder -> builder.operationId("SendGoodnightWaitlist")
                     .description("手动给候补名单群发报名开放通知")
                     .tag(tag))
+            .PUT("/signups/{name}/exchange-consent", this::setExchangeConsent,
+                builder -> builder.operationId("SetGoodnightExchangeConsent")
+                    .description("站长补录/撤销单条报名的卡池公开同意（存量 null 按未同意）")
+                    .tag(tag))
+            .POST("/send-lock/reset", this::resetSendLock,
+                builder -> builder.operationId("ResetGoodnightSendLock")
+                    .description("人工重置损坏或过期的发信租约（活跃批次不可重置）")
+                    .tag(tag))
             .build();
     }
 
     @Override
     public GroupVersion groupVersion() {
         return GroupVersion.parseAPIVersion("goodnight.plugin.halo.run/v1alpha1");
+    }
+
+    /** 站长补录/撤销存量的交换寄语公开同意（HALO-138/236/282）：仅改 consent，不触碰其它报名字段。 */
+    private Mono<ServerResponse> setExchangeConsent(ServerRequest request) {
+        var name = request.pathVariable("name");
+        return request.bodyToMono(ExchangeConsentRequest.class)
+            .flatMap(body -> Mono.<Signup>fromSupplier(() -> client.fetch(Signup.class, name).orElse(null))
+                .flatMap(signup -> {
+                    var spec = signup.getSpec();
+                    if (spec == null) {
+                        spec = new Signup.SignupSpec();
+                        signup.setSpec(spec);
+                    }
+                    spec.setExchangeSelected(Boolean.TRUE.equals(body.exchangeSelected()));
+                    return Mono.fromRunnable(() -> client.update(signup));
+                })
+                .then(ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new OkView(true)))
+                .switchIfEmpty(ServerResponse.status(404).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorMessage("报名记录不存在"))));
+    }
+
+    public record ExchangeConsentRequest(Boolean exchangeSelected) {}
+
+    /** 损坏租约人工重置通道（HALO-045）：仅当本 JVM 无活跃批次且远端租约已失效/损坏时生效。 */
+    private Mono<ServerResponse> resetSendLock(ServerRequest request) {
+        return Mono.fromCallable(sendLock::resetLease)
+            .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+            .flatMap(ok -> ok
+                ? ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new OkView(true))
+                : ServerResponse.status(409).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorMessage("发信锁仍在使用或不可重置，请等待当前批次结束")));
     }
 
     /** 由 GoodnightSignupService 提供全量报名（注入在下方构造）。 */
@@ -997,7 +1041,8 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 return new WaitlistView(item.getMetadata() == null ? "" : item.getMetadata().getName(),
                     spec == null ? "" : nz(spec.getEmail()),
                     spec == null ? "" : nz(spec.getCreatedAt()),
-                    spec == null ? "" : nz(spec.getSource()));
+                    spec == null ? "" : nz(spec.getSource()),
+                    spec == null || !Boolean.TRUE.equals(spec.getVerified()));
             })
             .collectList()
             .flatMap(list -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
@@ -1015,17 +1060,22 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     }
 
     private Mono<ServerResponse> exportWaitlistCsv(ServerRequest request) {
+        // 默认只导已确认邮箱（HALO-021）；传 ?all=true 可导出全量并带「已确认」列区分
+        boolean includeUnverified = Boolean.parseBoolean(request.queryParam("all").orElse("false"));
         return extensionClient.listAll(GoodnightWaitlist.class, null, Sort.unsorted()).collectList()
             .map(items -> {
                 var sb = new StringBuilder();
                 sb.append('\ufeff');
-                sb.append("邮箱,登记时间,来源\n");
+                sb.append("邮箱,登记时间,来源,已确认\n");
                 for (var item : items) {
                     var spec = item.getSpec();
                     if (spec == null) continue;
+                    boolean verified = Boolean.TRUE.equals(spec.getVerified());
+                    if (!includeUnverified && !verified) continue;
                     sb.append(csv(spec.getEmail())).append(',')
                         .append(csv(spec.getCreatedAt())).append(',')
-                        .append(csv(spec.getSource())).append('\n');
+                        .append(csv(spec.getSource())).append(',')
+                        .append(verified ? "是" : "否").append('\n');
                 }
                 return sb.toString();
             })
@@ -1088,38 +1138,31 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorMessage("分页参数无效"));
         }
-        long offset = (long) page * size;
-        // 单遍流式扫描：同时累计总数与截取当前页，避免 count/取页各扫一遍导致结果不一致（HALO-240）
-        return extensionClient.listAll(Signup.class, null, Sort.unsorted())
-            .reduce(new SearchAccumulator(keyword, status, offset, size),
-                (acc, s) -> { acc.accept(s); return acc; })
-            .map(acc -> new SignupSearchView(acc.rows, acc.total, page, size))
+        // 走 Halo 索引查询 + DB 分页：countBy/listBy，不再全表 listAll（HALO-025/291）
+        var options = searchOptions(keyword, status);
+        return Mono.zip(
+                extensionClient.countBy(Signup.class, options).defaultIfEmpty(0L),
+                extensionClient.listBy(Signup.class, options,
+                        PageRequestImpl.of(page, size, Sort.unsorted()))
+                    .map(result -> result.getItems()))
+            .map(tuple -> new SignupSearchView(tuple.getT2(), tuple.getT1(), page, size))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view));
     }
 
-    /** 单遍搜索累加器：仅保留当前页条目和总数，不缓存全量报名。 */
-    private static final class SearchAccumulator {
-        private final String keyword;
-        private final String status;
-        private final long offset;
-        private final int size;
-        private long total;
-        private final java.util.List<Signup> rows = new java.util.ArrayList<>();
-
-        SearchAccumulator(String keyword, String status, long offset, int size) {
-            this.keyword = keyword;
-            this.status = status;
-            this.offset = offset;
-            this.size = size;
+    private static run.halo.app.extension.ListOptions searchOptions(String keyword, String status) {
+        var builder = run.halo.app.extension.ListOptions.builder();
+        if (!status.isEmpty()) {
+            builder.andQuery(Queries.equal("spec.status", status));
         }
-
-        void accept(Signup s) {
-            if (!matchesSearch(s, keyword, status)) return;
-            long index = total++;
-            if (index >= offset && rows.size() < size) {
-                rows.add(s);
-            }
+        if (!keyword.isEmpty()) {
+            var lower = keyword.toLowerCase(java.util.Locale.ROOT);
+            builder.andQuery(Queries.or(
+                Queries.contains("spec.nickname", lower),
+                Queries.contains("spec.email", lower),
+                Queries.contains("spec.school", lower),
+                Queries.contains("spec.wall", lower)));
         }
+        return builder.build();
     }
 
     /**
@@ -1140,42 +1183,37 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorMessage("limit 参数无效"));
         }
-        return extensionClient.listAll(Signup.class, null, Sort.unsorted())
-            .reduce(new java.util.LinkedHashSet<String>(), (set, s) -> {
-                var spec = s.getSpec();
-                if (spec == null || set.size() >= limit) return set;
-                String value = switch (field) {
-                    case "email" -> nz(spec.getEmail());
-                    case "school" -> nz(spec.getSchool());
-                    case "wall" -> nz(spec.getWall());
-                    case "nickname" -> nz(spec.getNickname());
-                    default -> "";
-                };
-                if (!value.isEmpty() && (keyword.isEmpty()
-                    || value.toLowerCase(java.util.Locale.ROOT).contains(keyword))) {
-                    set.add(value);
+        // 走索引前缀查询 + 按字段升序 DB 排序，全局排序后再截断（HALO-025/291）
+        var indexField = "spec." + field;
+        var query = keyword.isEmpty()
+            ? Queries.all(indexField)
+            : Queries.startsWith(indexField, keyword);
+        var options = run.halo.app.extension.ListOptions.builder().andQuery(query).build();
+        int pageSize = Math.min(500, Math.max(limit * 4, 50));
+        return extensionClient.listBy(Signup.class, options,
+                PageRequestImpl.of(0, pageSize, Sort.by(Sort.Order.asc(indexField))))
+            .map(result -> {
+                var values = new java.util.TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+                for (var s : result.getItems()) {
+                    var spec = s.getSpec();
+                    if (spec == null) continue;
+                    String value = switch (field) {
+                        case "email" -> nz(spec.getEmail());
+                        case "school" -> nz(spec.getSchool());
+                        case "wall" -> nz(spec.getWall());
+                        case "nickname" -> nz(spec.getNickname());
+                        default -> "";
+                    };
+                    if (!value.isEmpty()) values.add(value);
                 }
-                return set;
+                // 全局字母序稳定排序后再截断（空关键词返回字母序前 N）
+                return new SuggestView(new java.util.ArrayList<>(values).stream()
+                    .limit(limit).toList());
             })
-            .map(values -> new SuggestView(values.stream().sorted().toList()))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view));
     }
 
     public record SuggestView(java.util.List<String> values) {}
-
-    private static boolean matchesSearch(Signup s, String keyword, String status) {
-        var spec = s.getSpec();
-        if (spec == null) return false;
-        if (!status.isEmpty() && !status.equals(nz(spec.getStatus()).toUpperCase(java.util.Locale.ROOT))) {
-            return false;
-        }
-        if (!keyword.isEmpty()) {
-            return java.util.stream.Stream.of(spec.getNickname(), spec.getEmail(),
-                    spec.getSchool(), spec.getWall())
-                .anyMatch(v -> nz(v).toLowerCase(java.util.Locale.ROOT).contains(keyword));
-        }
-        return true;
-    }
 
     private Mono<ServerResponse> exportCsv(ServerRequest request) {
         return signupService.listAllForExport()
@@ -1404,6 +1442,8 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     private Mono<ServerResponse> clearSendStats(ServerRequest request) {
         return extensionClient.listAll(SendRecord.class, null, Sort.unsorted())
             .concatMap(extensionClient::delete)
+            .then()
+            .doOnSuccess(v -> statsCache.set(null))
             .then(ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new OkView(true)));
     }
@@ -1452,7 +1492,10 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     }
 
     private Mono<ServerResponse> exportFailuresCsv(ServerRequest request) {
-        return extensionClient.listAll(SendRecord.class, null, Sort.unsorted()).collectList()
+        var options = run.halo.app.extension.ListOptions.builder()
+            .andQuery(Queries.equal("spec.success", false))
+            .build();
+        return pagedAll(SendRecord.class, options).collectList()
             .map(records -> {
                 var sb = new StringBuilder();
                 sb.append('\ufeff');
@@ -1477,14 +1520,44 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 .bodyValue(csv));
     }
 
+    /** 统计聚合短缓存：大名单下重复刷新不再反复全量聚合（HALO-025）。 */
+    private static final long STATS_CACHE_TTL_MS = 30_000L;
+    private record CachedStats(StatsView view, long expiresAt) {}
+    private final java.util.concurrent.atomic.AtomicReference<CachedStats> statsCache =
+        new java.util.concurrent.atomic.AtomicReference<>();
+
+    /** 按 Halo DB 分页逐页读取，替代 listAll 全表流式扫描（HALO-025）。 */
+    private <E extends run.halo.app.extension.Extension> Flux<E> pagedAll(Class<E> type) {
+        return pagedAll(type, null);
+    }
+
+    private <E extends run.halo.app.extension.Extension> Flux<E> pagedAll(
+        Class<E> type, run.halo.app.extension.ListOptions options) {
+        int pageSize = 500;
+        return extensionClient.countBy(type, options)
+            .flatMapMany(total -> {
+                int pages = (int) Math.min(Integer.MAX_VALUE, (total + pageSize - 1) / pageSize);
+                return Flux.range(0, pages)
+                    .concatMap(page -> extensionClient.listBy(type, options,
+                            PageRequestImpl.of(page, pageSize, Sort.unsorted()))
+                        .flatMapMany(result -> Flux.fromIterable(result.getItems())));
+            });
+    }
+
     private Mono<ServerResponse> getSendStats(ServerRequest request) {
-        // 双表流式累计，不再一次性 collectList 全部报名与发送记录，降低大表时内存峰值
+        var cached = statsCache.get();
+        if (cached != null && cached.expiresAt() > System.currentTimeMillis()) {
+            return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(cached.view());
+        }
         var acc = new SendStatsAccumulator();
-        return extensionClient.listAll(Signup.class, null, Sort.unsorted())
+        return pagedAll(Signup.class)
             .doOnNext(acc::addSignup)
-            .thenMany(extensionClient.listAll(SendRecord.class, null, Sort.unsorted()))
+            .thenMany(pagedAll(SendRecord.class))
             .doOnNext(acc::addRecord)
             .then(Mono.fromSupplier(acc::view))
+            .doOnNext(view -> statsCache.set(new CachedStats(view,
+                System.currentTimeMillis() + STATS_CACHE_TTL_MS)))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view));
     }
@@ -1575,39 +1648,37 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorMessage("分页参数无效"));
         }
-        long offset = (long) page * size;
-        var acc = new MemberPageAccumulator(school, offset, size);
-        return extensionClient.listAll(Signup.class, null, Sort.unsorted())
-            .reduce(acc, (a, s) -> { a.accept(s); return a; })
-            .map(a -> new StatsMembersView(a.rows, a.total, page, size))
+        // 学校条件走索引 + DB 分页，不再循环拉全部分页或全表 listAll（HALO-025）
+        var options = school.isEmpty()
+            ? null
+            : run.halo.app.extension.ListOptions.builder()
+                .andQuery(Queries.equal("spec.school", school)).build();
+        var count = options == null
+            ? extensionClient.countBy(Signup.class, null)
+            : extensionClient.countBy(Signup.class, options);
+        var items = extensionClient.listBy(Signup.class, options,
+            PageRequestImpl.of(page, size, Sort.unsorted()))
+            .map(result -> result.getItems());
+        return Mono.zip(count.defaultIfEmpty(0L), items)
+            .map(tuple -> new StatsMembersView(
+                tuple.getT2().stream()
+                    .map(MemberPageAccumulator::toView)
+                    .filter(java.util.Objects::nonNull)
+                    .toList(),
+                tuple.getT1(), page, size))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view));
     }
 
     private static final class MemberPageAccumulator {
-        private final String school;
-        private final long offset;
-        private final int size;
-        private long total;
-        private final java.util.List<MemberStatView> rows = new java.util.ArrayList<>();
+        private MemberPageAccumulator() {}
 
-        MemberPageAccumulator(String school, long offset, int size) {
-            this.school = school;
-            this.offset = offset;
-            this.size = size;
-        }
-
-        void accept(Signup signup) {
+        static MemberStatView toView(Signup signup) {
             var spec = signup.getSpec();
-            if (spec == null) return;
-            var s = nz(spec.getSchool());
-            if (s.isEmpty()) return;
-            if (!school.isEmpty() && !school.equals(s)) return;
+            if (spec == null) return null;
+            var school = nz(spec.getSchool());
             var email = lower(spec.getEmail());
-            if (email.isEmpty()) return;
-            long index = total++;
-            if (index >= offset && rows.size() < size) {
-                rows.add(new MemberStatView(s, nz(spec.getNickname()), email, nz(spec.getStatus())));
-            }
+            if (school.isEmpty() || email.isEmpty()) return null;
+            return new MemberStatView(school, nz(spec.getNickname()), email, nz(spec.getStatus()));
         }
     }
 
@@ -1726,7 +1797,8 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     public record ChunkFinishView(String body, int length) {}
     public record UploadTestView(boolean admin, boolean support) {}
     public record ChannelRequest(String mode) {}
-    public record WaitlistView(String name, String email, String createdAt, String source) {}
+    public record WaitlistView(String name, String email, String createdAt, String source,
+                               boolean pendingConfirmation) {}
     public record WaitlistSendRequest(String subject, String body, Boolean html) {}
     public record DayStat(String day, int sent) {}
     public record UserStat(String user, int count) {}

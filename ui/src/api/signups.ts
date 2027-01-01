@@ -218,6 +218,15 @@ export async function updateSignupWish(name: string, wish: string): Promise<void
   );
 }
 
+/** 站长补录/撤销某条报名的卡池公开同意（存量 null 按未同意，需明示补同意才入池）。 */
+export async function setExchangeConsent(name: string, exchangeSelected: boolean): Promise<void> {
+  await axiosInstance.put(
+    `${ADMIN_URL}/signups/${encodeURIComponent(name)}/exchange-consent`,
+    { exchangeSelected },
+    { headers: { "Content-Type": "application/json" } }
+  );
+}
+
 export async function testMail(email: string, school?: string): Promise<boolean> {
   const { data } = await axiosInstance.post(
     `${ADMIN_URL}/mail/test`,

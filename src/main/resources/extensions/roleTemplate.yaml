@@ -118,7 +118,7 @@ metadata:
 rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "signups", "goodnightschedules", "goodnightletters", "sendrecords", "evaluations", "evaluation",
-                 "letters/-/enabled" ]
+                 "letters/-/enabled", "signups/-/exchange-consent" ]
     verbs: [ "update", "delete", "deletecollection" ]
   # 报名与评价含个人邮箱/明细，只读查询仅限 manage
   - apiGroups: [ "goodnight.plugin.halo.run" ]
@@ -153,7 +153,7 @@ rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "letters/upload-body", "letters/upload-channel", "letters/send-now", "waitlist/-/send",
                  "letter-bodies/-/upload/init", "letter-bodies/-/upload/chunk", "letter-bodies/-/upload/finish",
-                 "mailbox/cleanup", "mailbox/delete" ]
+                 "mailbox/cleanup", "mailbox/delete", "send-lock/reset" ]
     verbs: [ "create" ]
   # 发信失败补发：POST /failures/resend、POST /failures/cancel
   - apiGroups: [ "goodnight.plugin.halo.run" ]

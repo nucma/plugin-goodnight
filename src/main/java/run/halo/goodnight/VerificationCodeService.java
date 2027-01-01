@@ -318,6 +318,7 @@ public class VerificationCodeService {
                 }
             }
         }
+        distributedNextAllowed.entrySet().removeIf(e -> e.getValue() == null || !e.getValue().isAfter(now));
     }
 
     private boolean isLocked(String normalized, String ip, Instant now) {
@@ -325,17 +326,25 @@ public class VerificationCodeService {
         return local != null && local.lockedUntil() != null && local.lockedUntil().isAfter(now);
     }
 
-    /** 分布式高频失败只渐进延迟（上限 800ms），不设置锁定，避免他人恶意续锁受害者邮箱。 */
-    private void progressiveDistributedDelay(String normalized, Instant now) {
+    /** 渐进惩罚的非阻塞截止时间：高频失败时拒绝请求，绝不 Thread.sleep 占用工作线程（HALO-290）。 */
+    private final Map<String, Instant> distributedNextAllowed = new ConcurrentHashMap<>();
+
+    /** 非阻塞渐进延迟惩罚是否生效：未到截止时间的请求立即返回失败，不占线程。 */
+    private boolean isDistributedDelayActive(String normalized, Instant now) {
+        var until = distributedNextAllowed.get(normalized);
+        return until != null && until.isAfter(now);
+    }
+
+    /** 按衰减后的失败分数设置下一次允许尝试的截止时间（上限 800ms），不 sleep。 */
+    private void scheduleProgressiveDelay(String normalized, Instant now) {
         var global = distributedFailures.get(normalized);
         if (global == null) return;
         double score = decayedScore(global, now);
         if (score < DISTRIBUTED_DELAY_THRESHOLD) return;
         long millis = Math.min(800L, (long) ((score - DISTRIBUTED_DELAY_THRESHOLD + 1) * 20));
-        try {
-            Thread.sleep(millis);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        if (millis > 0) {
+            distributedNextAllowed.merge(normalized, now.plusMillis(millis),
+                (old, next) -> next.isAfter(old) ? next : old);
         }
     }
 
@@ -364,6 +373,7 @@ public class VerificationCodeService {
     private void clearFailures(String normalized, String ip) {
         failures.remove(failureKey(normalized, ip));
         distributedFailures.remove(normalized);
+        distributedNextAllowed.remove(normalized);
     }
 
     /** 校验验证码，成功即消费（一次性）：匹配到就清空该邮箱全部码，未匹配不得消费任何码。 */
@@ -379,7 +389,7 @@ public class VerificationCodeService {
         var normalized = normalize(email);
         var trimmed = code.trim();
         var now = Instant.now();
-        if (isLocked(normalized, ip, now)) {
+        if (isLocked(normalized, ip, now) || isDistributedDelayActive(normalized, now)) {
             return false;
         }
         expireLocalLock(normalized, ip, now);
@@ -412,8 +422,8 @@ public class VerificationCodeService {
         if (matched[0]) {
             clearFailures(normalized, ip);
         } else {
-            progressiveDistributedDelay(normalized, now);
             recordFailure(normalized, ip, now);
+            scheduleProgressiveDelay(normalized, now);
         }
         return matched[0];
     }
@@ -444,7 +454,7 @@ public class VerificationCodeService {
         var normalized = normalize(email);
         var trimmed = code.trim();
         var now = Instant.now();
-        if (isLocked(normalized, ip, now)) {
+        if (isLocked(normalized, ip, now) || isDistributedDelayActive(normalized, now)) {
             return false;
         }
         expireLocalLock(normalized, ip, now);
@@ -466,8 +476,8 @@ public class VerificationCodeService {
             clearFailures(normalized, ip);
             return true;
         }
-        progressiveDistributedDelay(normalized, now);
         recordFailure(normalized, ip, now);
+        scheduleProgressiveDelay(normalized, now);
         return false;
     }
 

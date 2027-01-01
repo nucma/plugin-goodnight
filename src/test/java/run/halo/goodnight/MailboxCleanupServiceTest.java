@@ -55,6 +55,9 @@ class MailboxCleanupServiceTest {
         assertThat(MailboxCleanupService.isTrashOrJunkName("Deleted-backup")).isFalse();
         assertThat(MailboxCleanupService.isTrashOrJunkName("已删除备份")).isFalse();
         assertThat(MailboxCleanupService.isTrashOrJunkName("Not deleted")).isFalse();
+        // 无 SPECIAL-USE 时自建层级目录不得按末段名称误判自动清理（HALO-143）
+        assertThat(MailboxCleanupService.isTrashOrJunkName("projects/Trash")).isFalse();
+        assertThat(MailboxCleanupService.isTrashOrJunkName("归档/已删除")).isFalse();
         assertThat(MailboxCleanupService.isTrashOrJunkName(null)).isFalse();
     }
 
@@ -77,6 +80,8 @@ class MailboxCleanupServiceTest {
         // 自建相似名文件夹不得被识别为已发送
         assertThat(MailboxCleanupService.isSentName("Sent-newsletter")).isFalse();
         assertThat(MailboxCleanupService.isSentName("Sent backup")).isFalse();
+        assertThat(MailboxCleanupService.isSentName("projects/Sent")).isFalse();
+        assertThat(MailboxCleanupService.isSentName("归档/已发送")).isFalse();
         assertThat(MailboxCleanupService.isSentName("")).isFalse();
         assertThat(MailboxCleanupService.isSentName(null)).isFalse();
     }
@@ -245,5 +250,42 @@ class MailboxCleanupServiceTest {
         assertThat(status.message()).isNotBlank();
         assertThat(status.message()).doesNotContain("not a subtype");
         assertThat(status.message()).doesNotContain("StreamProvider");
+    }
+
+    @Test
+    void accountLockWaitTimesOutAndReportsFailure() throws Exception {
+        var service = new MailboxCleanupService(mock(GoodnightSettingStore.class),
+            mock(ReactiveExtensionClient.class));
+        var key = "test-lock-account";
+        var lock = service.lockFor(key);
+        var acquired = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var holder = new Thread(() -> {
+            lock.lock();
+            acquired.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                lock.unlock();
+            }
+        });
+        holder.start();
+        assertThat(acquired.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        try {
+            var cancelled = new java.util.concurrent.atomic.AtomicBoolean(false);
+            org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> service.lockAccount(key, cancelled, 30L))
+                .isInstanceOf(java.util.concurrent.TimeoutException.class)
+                .hasMessageContaining("等待账号锁超过");
+            assertThat(cancelled.get()).isTrue();
+        } finally {
+            release.countDown();
+            holder.join(2000);
+        }
+        // 持锁者释放后可立即重新获取，不永久锁死
+        service.lockAccount(key, null, 30L);
+        service.lockFor(key).unlock();
     }
 }
