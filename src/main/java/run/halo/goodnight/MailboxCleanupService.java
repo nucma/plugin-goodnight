@@ -400,11 +400,15 @@ public class MailboxCleanupService {
         return Flux.fromIterable(accounts)
             .concatMap(account -> Mono.defer(() -> {
                 currentAccountLabel = displayLabel(account);
-                return Mono.fromCallable(() -> checkAndClean(account, kind, 0))
+                var cancelled = new java.util.concurrent.atomic.AtomicBoolean(false);
+                return Mono.fromCallable(() -> checkAndClean(account, kind, 0, cancelled))
                     .subscribeOn(Schedulers.boundedElastic())
                     .timeout(ACCOUNT_TIMEOUT)
+                    .doOnError(java.util.concurrent.TimeoutException.class,
+                        e -> cancelled.set(true))
                     .doOnNext(status -> statuses.put(accountKey(account), status))
                     .onErrorResume(error -> {
+                        cancelled.set(true);
                         log.warn("邮箱容量检查异常（{} / {}）: {}",
                             account.getLabel(), maskEmail(account.getUsername()), error.toString());
                         var failed = failedStatus(account, error);
@@ -1207,6 +1211,11 @@ public class MailboxCleanupService {
      * @param sendBytes 发信前检查时为这封邮件预留的估算大小，其他场景传 0
      */
     private AccountStatus checkAndClean(GoodnightSetting.MailAccount account, int kind, long sendBytes) {
+        return checkAndClean(account, kind, sendBytes, null);
+    }
+
+    private AccountStatus checkAndClean(GoodnightSetting.MailAccount account, int kind, long sendBytes,
+                                        java.util.concurrent.atomic.AtomicBoolean cancelled) {
         synchronized (lockFor(accountKey(account))) {
             // jakarta.mail 的 ServiceLoader 按线程 TCCL 查找 StreamProvider / 协议 Provider。
             // 在 boundedElastic 或定时线程上默认 TCCL 指向 Halo 主程序类加载器，会加载到主程序
@@ -1216,7 +1225,7 @@ public class MailboxCleanupService {
             var holder = new java.util.concurrent.atomic.AtomicReference<AccountStatus>();
             try {
                 SmtpMailService.withPluginLoader(() ->
-                    holder.set(checkAndCleanLocked(account, kind, sendBytes)));
+                    holder.set(checkAndCleanLocked(account, kind, sendBytes, cancelled)));
             } catch (Throwable error) {
                 log.warn("邮箱容量检查执行异常（{} / {}）: {}",
                     displayLabel(account), maskEmail(account.getUsername()), error.toString());
@@ -1228,7 +1237,8 @@ public class MailboxCleanupService {
         }
     }
 
-    private AccountStatus checkAndCleanLocked(GoodnightSetting.MailAccount account, int kind, long sendBytes) {
+    private AccountStatus checkAndCleanLocked(GoodnightSetting.MailAccount account, int kind, long sendBytes,
+                                              java.util.concurrent.atomic.AtomicBoolean cancelled) {
         var checkedAt = now();
         var label = displayLabel(account);
         var host = resolveImapHost(account.getHost());
@@ -1283,17 +1293,19 @@ public class MailboxCleanupService {
                     message = "占用 " + mb(used) + " MB，低于 " + mb(THRESHOLD_BYTES) + " MB，无需清理";
                 }
             } else {
-                var ctx = new CleanContext(used, logs);
+                var ctx = new CleanContext(used, logs, cancelled);
                 for (var folder : findTargetFolders(store, true)) {
+                    if (ctx.isCancelled()) break;
                     cleanFolder(folder, true, ctx);
-                    if (ctx.remaining <= TARGET_BYTES || ctx.deleted >= MAX_DELETE_PER_RUN) {
+                    if (ctx.isCancelled() || ctx.remaining <= TARGET_BYTES || ctx.deleted >= MAX_DELETE_PER_RUN) {
                         break;
                     }
                 }
-                if (ctx.remaining > TARGET_BYTES && ctx.deleted < MAX_DELETE_PER_RUN) {
+                if (!ctx.isCancelled() && ctx.remaining > TARGET_BYTES && ctx.deleted < MAX_DELETE_PER_RUN) {
                     for (var folder : findTargetFolders(store, false)) {
+                        if (ctx.isCancelled()) break;
                         cleanFolder(folder, false, ctx);
-                        if (ctx.remaining <= TARGET_BYTES || ctx.deleted >= MAX_DELETE_PER_RUN) {
+                        if (ctx.isCancelled() || ctx.remaining <= TARGET_BYTES || ctx.deleted >= MAX_DELETE_PER_RUN) {
                             break;
                         }
                     }
@@ -1442,7 +1454,11 @@ public class MailboxCleanupService {
         return new QuotaInfo(used, limit);
     }
 
-    /** 回退方案：遍历所有含邮件的文件夹，累加每封邮件 SIZE。 */
+    /**
+     * 回退方案：遍历含邮件的文件夹，累加每封邮件 SIZE。
+     * 跳过 All Mail / 所有邮件等聚合视图，并按 Message-ID 去重，
+     * 避免 IMAP 同一封邮件在多个文件夹里被重复计数（HALO-143）。
+     */
     private long sumFolders(Store store) throws MessagingException {
         long total = 0;
         var root = store.getDefaultFolder();
@@ -1450,12 +1466,13 @@ public class MailboxCleanupService {
         if (folders == null) {
             return 0;
         }
+        var seen = new java.util.HashSet<String>();
         for (var folder : folders) {
             try {
-                if ((folder.getType() & Folder.HOLDS_MESSAGES) == 0) {
+                if ((folder.getType() & Folder.HOLDS_MESSAGES) == 0 || isAggregateFolder(folder)) {
                     continue;
                 }
-                total += folderSize(folder);
+                total += folderSize(folder, seen);
             } catch (MessagingException ignored) {
                 // 单个文件夹读不到不影响其他文件夹
             }
@@ -1463,7 +1480,19 @@ public class MailboxCleanupService {
         return total;
     }
 
-    private long folderSize(Folder folder) throws MessagingException {
+    /** Gmail「所有邮件」/ QQ「全部邮件」等聚合视图与实际文件夹内容重复，统计时跳过。 */
+    private static boolean isAggregateFolder(Folder folder) {
+        var attrs = attributes(folder);
+        if (attrs.contains("\\all")) {
+            return true;
+        }
+        return switch (leafName(folderName(folder))) {
+            case "all mail", "all messages", "all", "所有邮件", "全部邮件" -> true;
+            default -> false;
+        };
+    }
+
+    private long folderSize(Folder folder, java.util.Set<String> seen) throws MessagingException {
         folder.open(Folder.READ_ONLY);
         try {
             var messages = folder.getMessages();
@@ -1472,11 +1501,22 @@ public class MailboxCleanupService {
             }
             var profile = new FetchProfile();
             profile.add(FetchProfile.Item.SIZE);
+            profile.add(FetchProfile.Item.ENVELOPE);
             if (folder instanceof IMAPFolder imapFolder) {
                 imapFolder.fetch(messages, profile);
             }
             long sum = 0;
             for (var message : messages) {
+                String messageId = null;
+                try {
+                    messageId = message.getHeader("Message-ID") == null
+                        ? null : String.join(" ", message.getHeader("Message-ID")).trim();
+                } catch (MessagingException ignored) {
+                    // 没有 Message-ID 时按邮件本身计数
+                }
+                if (messageId != null && !messageId.isEmpty() && !seen.add(messageId)) {
+                    continue;
+                }
                 long size = message.getSize();
                 if (size > 0) {
                     sum += size;
@@ -1501,10 +1541,16 @@ public class MailboxCleanupService {
         int deletedSent;
         long freed;
         final List<String> logs;
+        final java.util.concurrent.atomic.AtomicBoolean cancelled;
 
-        CleanContext(long used, List<String> logs) {
+        CleanContext(long used, List<String> logs, java.util.concurrent.atomic.AtomicBoolean cancelled) {
             this.remaining = used;
             this.logs = logs;
+            this.cancelled = cancelled;
+        }
+
+        boolean isCancelled() {
+            return cancelled != null && cancelled.get();
         }
     }
 
@@ -1568,7 +1614,8 @@ public class MailboxCleanupService {
                 var pending = new ArrayList<Message>(DELETE_BATCH);
                 long pendingBytes = 0;
                 for (var message : ordered) {
-                    if (ctx.remaining <= TARGET_BYTES || ctx.deleted + pending.size() >= MAX_DELETE_PER_RUN) {
+                    if (ctx.isCancelled() || ctx.remaining <= TARGET_BYTES
+                        || ctx.deleted + pending.size() >= MAX_DELETE_PER_RUN) {
                         break;
                     }
                     long size = 0;
@@ -1588,8 +1635,11 @@ public class MailboxCleanupService {
                         }
                     }
                 }
-                if (!pending.isEmpty()) {
+                if (!pending.isEmpty() && !ctx.isCancelled()) {
                     flush(folder, pending, pendingBytes, trash, ctx, name);
+                }
+                if (ctx.isCancelled()) {
+                    ctx.logs.add("清理「" + friendlyFolderLabel(name) + "」已因超时中止，剩余邮件保留");
                 }
             } finally {
                 try {
@@ -1628,6 +1678,12 @@ public class MailboxCleanupService {
      */
     private boolean flush(Folder folder, List<Message> pending, long pendingBytes,
                           boolean trash, CleanContext ctx, String folderLabel) {
+        if (ctx.isCancelled()) {
+            // 超时后绝不再下发 EXPUNGE，避免界面已显示结束而后台继续删信
+            ctx.remaining += pendingBytes;
+            pending.clear();
+            return false;
+        }
         var batch = pending.toArray(new Message[0]);
         try {
             folder.setFlags(batch, new Flags(Flags.Flag.DELETED), true);
@@ -1723,9 +1779,10 @@ public class MailboxCleanupService {
         if (slash >= 0 && slash + 1 < s.length()) {
             s = s.substring(slash + 1);
         }
-        var dot = s.lastIndexOf('.');
-        if (dot >= 0 && dot + 1 < s.length()) {
-            s = s.substring(dot + 1);
+        // 仅对 INBOX.* 层级做点号拆分；my.sent / school.trash 这类自建点号文件夹
+        // 必须整体参与判定，避免被误判为「已发送 / 垃圾箱」而自动清理。
+        if (s.startsWith("inbox.")) {
+            s = s.substring(6);
         }
         return s.trim();
     }

@@ -186,6 +186,8 @@ export interface SendStats {
   byDay: { day: string; sent: number }[];
   byUser: { user: string; count: number }[];
   bySchool: { school: string; signups: number; sent: number }[];
+  /** 服务端聚合时一并下发的轻量成员投影，避免前端再拉 10000 条报名 */
+  members?: { school: string; nickname: string; email: string; status: string }[];
 }
 
 /** 待补发的失败人员（按邮箱去重） */

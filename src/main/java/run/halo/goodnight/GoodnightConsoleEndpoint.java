@@ -141,6 +141,11 @@ public class GoodnightConsoleEndpoint implements CustomEndpoint {
                 if (expected == null || expected.isBlank()) {
                     return unauthorized("尚未设置发信台授权码，请先在后台设置。");
                 }
+                // 存量弱授权码强制拒绝登录（fail-closed），避免绕过后台 ≥8 位强度策略
+                if (expected.trim().length() < 8) {
+                    return ServerResponse.status(403).contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(new ErrorResponse("当前发信台授权码强度不足（至少 8 位），请先在后台设置中更换后再登录。"));
+                }
                 // 常量时间比较，避免按字符逐位比对泄露授权码前缀（时序侧信道）。
                 if (!constantTimeEquals(expected.trim(), input)) {
                     var locked = loginGuard.recordFailure(ip);

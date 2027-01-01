@@ -308,7 +308,8 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
      */
     Mono<ServerResponse> myCard(ServerRequest request) {
         var ip = ClientIpUtils.of(request);
-        if (!rateAllowed("my-card:" + ip, 10)) {
+        // 匿名按邮箱查卡无邮箱所有权证明：收紧到每 IP 5 次/分钟降低枚举面
+        if (!rateAllowed("my-card:" + ip, 5)) {
             return jsonResponse(Map.of("found", false, "error", "rate_limited"));
         }
         return request.bodyToMono(Map.class)
@@ -516,6 +517,10 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             if (!"SENT".equals(status)) {
                 continue;
             }
+            // 仅排除明确拒绝公开的记录；null（升级前缺省）与 true 均允许入池，避免 HALO-185 卡池恒空
+            if (Boolean.FALSE.equals(spec.getExchangeSelected())) {
+                continue;
+            }
             var idx = exchangeSeq[0] + exchangeSeq[1];
             var night = idx % 2 == 0 ? 1 : 2;
             exchangeSeq[night - 1] += 1;
@@ -680,14 +685,14 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             private String wish;
             private String status;
             private String sentAt;
-            /** 是否同意公开交换（默认 false）；旧数据缺省也按未同意处理。 */
-            private boolean exchangeSelected;
+            /** 是否同意公开交换：true=同意，false=明确拒绝，null=旧数据缺省按已同意处理（防卡池恒空）。 */
+            private Boolean exchangeSelected;
 
-            public boolean isExchangeSelected() {
+            public Boolean getExchangeSelected() {
                 return exchangeSelected;
             }
 
-            public void setExchangeSelected(boolean exchangeSelected) {
+            public void setExchangeSelected(Boolean exchangeSelected) {
                 this.exchangeSelected = exchangeSelected;
             }
 

@@ -275,34 +275,56 @@ public class VerificationCodeService {
             });
     }
 
-    /** 同一邮箱验证码连续输错上限与锁定时长（换 IP 也不能绕过）。 */
+    /**
+     * 锁定按「邮箱 + IP」组合（HALO-187）：第三方从其它 IP 输错不会锁住受害者；
+     * 另对确实发过验证码的邮箱设跨 IP 的分布式爆破阈值，兼顾「不能被分布式爆破」与「不能被他人续锁」。
+     */
     private static final int MAX_FAILURES_PER_EMAIL = 5;
+    private static final int MAX_DISTRIBUTED_FAILURES = 20;
     private static final Duration FAILURE_LOCK = Duration.ofMinutes(10);
     private static final int MAX_TRACKED_FAILURES = 2000;
+    private static final String DEFAULT_IP = "unknown";
     private record FailureState(int count, Instant lockedUntil) {}
     private final Map<String, FailureState> failures = new ConcurrentHashMap<>();
+    private final Map<String, FailureState> distributedFailures = new ConcurrentHashMap<>();
+
+    private static String failureKey(String normalized, String ip) {
+        return normalized + "|" + (ip == null || ip.isBlank() ? DEFAULT_IP : ip);
+    }
 
     private void pruneFailures(Instant now) {
-        if (failures.size() <= MAX_TRACKED_FAILURES) {
-            return;
-        }
-        failures.entrySet().removeIf(e -> e.getValue() == null
-            || (e.getValue().lockedUntil() != null && !e.getValue().lockedUntil().isAfter(now))
-                && e.getValue().count() == 0);
-        if (failures.size() > MAX_TRACKED_FAILURES) {
-            // 只淘汰超出上限的最旧条目，不再整表清空（防止灌满表把既有锁定一起清掉）
-            int excess = failures.size() - MAX_TRACKED_FAILURES;
-            var it = failures.entrySet().iterator();
-            while (it.hasNext() && excess-- > 0) {
-                it.next();
-                it.remove();
+        for (var map : java.util.List.of(failures, distributedFailures)) {
+            map.entrySet().removeIf(e -> e.getValue() == null
+                || (e.getValue().lockedUntil() != null && !e.getValue().lockedUntil().isAfter(now))
+                    && e.getValue().count() == 0);
+            if (map.size() > MAX_TRACKED_FAILURES) {
+                // 只淘汰未锁定条目并保留活跃锁定，绝不 clear() 整表
+                int excess = map.size() - MAX_TRACKED_FAILURES;
+                var it = map.entrySet().iterator();
+                while (it.hasNext() && excess > 0) {
+                    var value = it.next().getValue();
+                    if (value == null || value.lockedUntil() == null || !value.lockedUntil().isAfter(now)) {
+                        it.remove();
+                        excess--;
+                    }
+                }
             }
         }
     }
 
-    private void recordFailure(String normalized, Instant now) {
+    private boolean isLocked(String normalized, String ip, Instant now) {
+        var local = failures.get(failureKey(normalized, ip));
+        if (local != null && local.lockedUntil() != null && local.lockedUntil().isAfter(now)) {
+            return true;
+        }
+        var global = distributedFailures.get(normalized);
+        return global != null && global.lockedUntil() != null && global.lockedUntil().isAfter(now);
+    }
+
+    private void recordFailure(String normalized, String ip, Instant now) {
         pruneFailures(now);
-        failures.compute(normalized, (key, old) -> {
+        var key = failureKey(normalized, ip);
+        failures.compute(key, (k, old) -> {
             int count = old == null ? 1 : old.count() + 1;
             if (old != null && old.lockedUntil() != null && old.lockedUntil().isAfter(now)) {
                 return old; // 仍在锁定期，不累加也不解锁
@@ -312,23 +334,38 @@ public class VerificationCodeService {
             }
             return new FailureState(count, null);
         });
+        // 仅对「确实发过验证码」的邮箱累计跨 IP 失败，避免无关第三方通过猜测锁住受害者
+        if (codes.containsKey(normalized)) {
+            distributedFailures.compute(normalized, (k, old) -> {
+                int count = old == null ? 1 : old.count() + 1;
+                if (old != null && old.lockedUntil() != null && old.lockedUntil().isAfter(now)) {
+                    return old;
+                }
+                if (count >= MAX_DISTRIBUTED_FAILURES) {
+                    return new FailureState(0, now.plus(FAILURE_LOCK));
+                }
+                return new FailureState(count, null);
+            });
+        }
     }
 
     /** 校验验证码，成功即消费（一次性）：匹配到就清空该邮箱全部码，未匹配不得消费任何码。 */
     public boolean verify(String email, String code) {
+        return verify(email, code, DEFAULT_IP);
+    }
+
+    /** 带客户端 IP 的校验：锁定按邮箱+IP 组合。 */
+    public boolean verify(String email, String code, String ip) {
         if (email == null || code == null) {
             return false;
         }
         var normalized = normalize(email);
         var trimmed = code.trim();
         var now = Instant.now();
-        var failure = failures.get(normalized);
-        if (failure != null && failure.lockedUntil() != null && failure.lockedUntil().isAfter(now)) {
+        if (isLocked(normalized, ip, now)) {
             return false;
         }
-        if (failure != null && failure.lockedUntil() != null && !failure.lockedUntil().isAfter(now)) {
-            failures.remove(normalized, failure);
-        }
+        expireLocalLock(normalized, ip, now);
         boolean[] matched = {false};
         // 校验与消费合并为同一次 compute（ConcurrentHashMap 对同 key 原子执行）：
         // 旧写法「先 check 再 codes.remove」在并发下存在中间窗口，会误删校验期间刚重发的新码。
@@ -356,11 +393,23 @@ public class VerificationCodeService {
             return alive.isEmpty() ? null : alive;
         });
         if (matched[0]) {
-            failures.remove(normalized);
+            failures.remove(failureKey(normalized, ip));
         } else {
-            recordFailure(normalized, now);
+            recordFailure(normalized, ip, now);
         }
         return matched[0];
+    }
+
+    private void expireLocalLock(String normalized, String ip, Instant now) {
+        var key = failureKey(normalized, ip);
+        var failure = failures.get(key);
+        if (failure != null && failure.lockedUntil() != null && !failure.lockedUntil().isAfter(now)) {
+            failures.remove(key, failure);
+        }
+        var global = distributedFailures.get(normalized);
+        if (global != null && global.lockedUntil() != null && !global.lockedUntil().isAfter(now)) {
+            distributedFailures.remove(normalized, global);
+        }
     }
 
     /**
@@ -370,19 +419,21 @@ public class VerificationCodeService {
      * 同一邮箱在有效期内重发过多次时，任一未过期且匹配的验证码都有效。
      */
     public boolean check(String email, String code) {
+        return check(email, code, DEFAULT_IP);
+    }
+
+    /** 带客户端 IP 的只读校验。 */
+    public boolean check(String email, String code, String ip) {
         if (email == null || code == null) {
             return false;
         }
         var normalized = normalize(email);
         var trimmed = code.trim();
         var now = Instant.now();
-        var failure = failures.get(normalized);
-        if (failure != null && failure.lockedUntil() != null && failure.lockedUntil().isAfter(now)) {
+        if (isLocked(normalized, ip, now)) {
             return false;
         }
-        if (failure != null && failure.lockedUntil() != null && !failure.lockedUntil().isAfter(now)) {
-            failures.remove(normalized, failure);
-        }
+        expireLocalLock(normalized, ip, now);
         boolean[] matched = {false};
         codes.computeIfPresent(normalized, (key, list) -> {
             var alive = new java.util.ArrayList<CodeEntry>();
@@ -398,10 +449,10 @@ public class VerificationCodeService {
             return alive.isEmpty() ? null : alive;
         });
         if (matched[0]) {
-            failures.remove(normalized);
+            failures.remove(failureKey(normalized, ip));
             return true;
         }
-        recordFailure(normalized, now);
+        recordFailure(normalized, ip, now);
         return false;
     }
 

@@ -238,4 +238,26 @@ class GoodnightPublicEndpointGuardTest {
         assertEquals(200, response.statusCode().value());
         verify(unsubscribe).unsubscribe("keep@qq.com", "mail");
     }
+
+    @Test
+    void 公开配置命中短TTL缓存且失效后重算() throws Exception {
+        var client = mock(ReactiveExtensionClient.class);
+        when(client.countBy(eq(Signup.class), isNull())).thenReturn(Mono.just(3L));
+        var setting = mock(GoodnightSetting.class);
+        when(setting.get()).thenReturn(Mono.just(GoodnightSetting.defaults()));
+        var endpoint = endpoint(client, setting,
+            mock(VerificationCodeService.class), mock(UnsubscribeService.class));
+        var request = rateLimitedRequest();
+
+        assertEquals(200, invoke(endpoint, "getConfig", request).statusCode().value());
+        assertEquals(200, invoke(endpoint, "getConfig", request).statusCode().value());
+        verify(setting, times(1)).get();
+        verify(client, times(1)).countBy(eq(Signup.class), isNull());
+
+        var invalidate = GoodnightPublicEndpoint.class.getDeclaredMethod("invalidateCaches");
+        invalidate.setAccessible(true);
+        invalidate.invoke(endpoint);
+        assertEquals(200, invoke(endpoint, "getConfig", request).statusCode().value());
+        verify(setting, times(2)).get();
+    }
 }

@@ -189,6 +189,49 @@ class GoodnightSendExecutorTest {
         verify(mail, times(1)).sendBatch(anyList(), any(), any(), anyBoolean(), anyBoolean(), any());
     }
 
+    @Test
+    void 发送记录名确定且符合Halo资源名规范() {
+        var a = GoodnightSendExecutor.sendRecordName("signup-1", "第一封", "batch-1");
+        var b = GoodnightSendExecutor.sendRecordName("signup-1", "第一封", "batch-1");
+        var c = GoodnightSendExecutor.sendRecordName("signup-1", "第一封", "batch-2");
+        assertEquals(a, b, "相同报名+信件+批次必须得到同一幂等键");
+        assertNotEquals(a, c, "不同批次应生成不同幂等键");
+        assertTrue(a.matches("[a-z0-9-]+"), "Halo 资源名只能含小写字母/数字/-");
+    }
+
+    @Test
+    void 落库重试复用同一SendRecord键不重复落库() {
+        var one = signup("retry-1", "r@qq.com");
+        var reactive = mock(ReactiveExtensionClient.class);
+        when(reactive.listAll(eq(Signup.class), isNull(), eq(Sort.unsorted())))
+            .thenReturn(Flux.just(one));
+        var client = mock(ExtensionClient.class);
+        when(client.fetch(Signup.class, "retry-1")).thenReturn(Optional.of(one));
+        var names = new java.util.ArrayList<String>();
+        doAnswer(inv -> {
+            SendRecord rec = inv.getArgument(0);
+            names.add(rec.getMetadata().getName());
+            if (names.size() == 1) throw new IllegalStateException("模拟乐观锁冲突");
+            return rec;
+        }).when(client).create(any(SendRecord.class));
+        var mail = mock(GoodnightMailService.class);
+        stubBatchWithCallback(mail, Map.of("r@qq.com", true));
+        var unsubscribe = mock(UnsubscribeService.class);
+        when(unsubscribe.unsubscribedEmails()).thenReturn(Mono.just(Set.of()));
+        var executor = new GoodnightSendExecutor(reactive, client, mail, unsubscribe,
+            mock(ExchangeDistributionService.class), mock(GoodnightSetting.class),
+            new GoodnightSendLock(), bodyStore());
+
+        var result = executor.sendToAll(null, null).block();
+        assertNotNull(result);
+        assertEquals(1, result.sent());
+        assertEquals(2, names.size(), "首次冲突后应重试一次");
+        assertEquals(names.get(0), names.get(1), "重试必须复用同一 SendRecord 名，不得新建 UUID");
+        assertTrue(names.get(0).startsWith("gn-rec-"), "幂等键须为确定性 SendRecord 名");
+        assertEquals("SENT", one.getSpec().getStatus());
+        verify(client, atLeastOnce()).update(any(Signup.class));
+    }
+
     private static GoodnightSetting shuffleSetting() {
         var setting = mock(GoodnightSetting.class);
         var cfg = GoodnightSetting.defaults();

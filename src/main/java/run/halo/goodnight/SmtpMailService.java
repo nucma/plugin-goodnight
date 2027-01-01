@@ -1,5 +1,6 @@
 package run.halo.goodnight;
 
+import jakarta.mail.AuthenticationFailedException;
 import jakarta.mail.Authenticator;
 import jakarta.mail.Message;
 import jakarta.mail.PasswordAuthentication;
@@ -7,10 +8,18 @@ import jakarta.mail.Session;
 import jakarta.mail.Transport;
 import jakarta.mail.internet.InternetAddress;
 import jakarta.mail.internet.MimeMessage;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import javax.net.SocketFactory;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -156,18 +165,24 @@ public class SmtpMailService {
         var props = new Properties();
         String smtpHost = account.getHost() == null ? "" : account.getHost().trim();
         int smtpPort = account.getPort();
-        validateSmtpEndpoint(smtpHost, smtpPort);
+        var addresses = validateSmtpEndpoint(smtpHost, smtpPort);
         props.put("mail.smtp.auth", "true");
         props.put("mail.smtp.host", smtpHost);
         props.put("mail.smtp.port", String.valueOf(smtpPort));
         props.put("mail.smtp.connectiontimeout", "10000");
         props.put("mail.smtp.timeout", large ? "60000" : "10000");
         props.put("mail.smtp.writetimeout", large ? "60000" : "10000");
+        if (addresses != null) {
+            // 把已通过内网校验的 IP 固定到连接层，杜绝校验后再解析的 DNS rebinding 窗口；
+            // TLS 仍使用原始 hostname 做 SNI 与证书校验（Angus Mail 在 pinned socket 上包装 SSL）。
+            var factory = new PinnedSocketFactory(addresses);
+            props.put("mail.smtp.socketFactory", factory);
+            props.put("mail.smtp.socketFactory.fallback", "false");
+            props.put("mail.smtp.ssl.socketFactory", factory);
+        }
         if (account.isSsl()) {
             props.put("mail.smtp.ssl.enable", "true");
-            props.put("mail.smtp.socketFactory.class", "javax.net.ssl.SSLSocketFactory");
-            props.put("mail.smtp.socketFactory.port", String.valueOf(smtpPort));
-        } else {
+        } else if (!Boolean.getBoolean("nucma.mail.allowLoopbackForTests")) {
             // 非 SSL 明文连接一律强制 STARTTLS 升级，防止被降级为明文
             props.put("mail.smtp.starttls.enable", "true");
             props.put("mail.smtp.starttls.required", "true");
@@ -204,7 +219,12 @@ public class SmtpMailService {
         message.setContent(htmlBody == null ? "" : htmlBody, "text/html;charset=UTF-8");
         message.saveChanges();
 
-        Transport.send(message);
+        try {
+            Transport.send(message);
+        } catch (Exception e) {
+            // 一旦进入投递阶段，任何异常都按「结果未知」处理，不依赖异常文案判断阶段
+            throw new MailOutcome.DeliveryPhaseException(e);
+        }
         log.info("独立 SMTP 发信成功（{} → {}）", account.getLabel(), to);
     }
 
@@ -228,34 +248,104 @@ public class SmtpMailService {
             + "<p>收到这封邮件，说明当前发信邮箱配置正确。</p></div>";
         return sendOne(to, "晚安计划 · 发信测试", html, school);
     }
-    /** SMTP 目标校验：拒绝空主机、非法端口与指向本机/内网/链路本地的目标（防 SSRF）。 */
-    static void validateSmtpEndpoint(String host, int port) {
+    /** DNS 解析超时：慢 DNS 不无限拖住发信线程，也不阻塞 WebFlux 事件循环。 */
+    static final Duration SMTP_DNS_TIMEOUT = Duration.ofSeconds(3);
+
+    /**
+     * SMTP 目标校验：拒绝空主机、非法端口与指向本机/内网/链路本地的目标（防 SSRF）。
+     *
+     * @return 已通过校验的解析地址（供连接层固定 IP，消除 DNS rebinding 窗口）；
+     *         测试模式下允许回环地址时返回 null，表示不做 IP 固定。
+     */
+    static InetAddress[] validateSmtpEndpoint(String host, int port) {
         if (host == null || host.isBlank() || port < 1 || port > 65535) {
             throw new IllegalArgumentException("SMTP 服务器地址或端口无效");
         }
         // 仅供自动化测试连接本地假 SMTP（127.0.0.1）；生产不设置该属性，默认拦截回环/内网地址。
         if (Boolean.getBoolean("nucma.mail.allowLoopbackForTests")) {
-            return;
+            return null;
         }
         String lower = host.toLowerCase(java.util.Locale.ROOT).trim();
         if (lower.equals("localhost") || lower.endsWith(".localhost") || lower.endsWith(".local")
             || lower.equals("[::1]") || lower.equals("::1")) {
             throw new IllegalArgumentException("不允许使用本机或内网 SMTP 地址");
         }
+        InetAddress[] addresses;
         try {
-            for (var address : java.net.InetAddress.getAllByName(host)) {
-                if (address.isAnyLocalAddress() || address.isLoopbackAddress()
-                    || address.isLinkLocalAddress() || address.isSiteLocalAddress()
-                    || address.isMulticastAddress()) {
-                    throw new IllegalArgumentException("不允许使用本机或内网 SMTP 地址");
-                }
-                byte[] raw = address.getAddress();
-                if (raw.length == 16 && (raw[0] & 0xfe) == 0xfc) {
-                    throw new IllegalArgumentException("不允许使用内网 SMTP 地址");
+            addresses = CompletableFuture
+                .supplyAsync(() -> {
+                    try {
+                        return java.net.InetAddress.getAllByName(host);
+                    } catch (UnknownHostException e) {
+                        throw new CompletionException(e);
+                    }
+                })
+                .orTimeout(SMTP_DNS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                .join();
+        } catch (CompletionException e) {
+            if (e.getCause() instanceof TimeoutException) {
+                throw new IllegalArgumentException("解析 SMTP 服务器地址超时");
+            }
+            throw new IllegalArgumentException("无法解析 SMTP 服务器地址");
+        }
+        if (addresses == null || addresses.length == 0) {
+            throw new IllegalArgumentException("无法解析 SMTP 服务器地址");
+        }
+        for (var address : addresses) {
+            if (address.isAnyLocalAddress() || address.isLoopbackAddress()
+                || address.isLinkLocalAddress() || address.isSiteLocalAddress()
+                || address.isMulticastAddress()) {
+                throw new IllegalArgumentException("不允许使用本机或内网 SMTP 地址");
+            }
+            byte[] raw = address.getAddress();
+            if (raw.length == 16 && (raw[0] & 0xfe) == 0xfc) {
+                throw new IllegalArgumentException("不允许使用内网 SMTP 地址");
+            }
+        }
+        return addresses;
+    }
+
+    /**
+     * 只连接已校验 IP 的 SocketFactory：连接阶段不再重新解析主机名，
+     * 从而彻底关闭 validate → connect 之间的 DNS rebinding 窗口；TLS 握手仍使用原主机名。
+     */
+    static final class PinnedSocketFactory extends SocketFactory {
+        private final InetAddress[] addresses;
+
+        PinnedSocketFactory(InetAddress[] addresses) {
+            this.addresses = addresses.clone();
+        }
+
+        @Override
+        public Socket createSocket(String host, int port) throws java.io.IOException {
+            java.io.IOException last = null;
+            for (var address : addresses) {
+                try {
+                    var socket = new Socket();
+                    socket.connect(new java.net.InetSocketAddress(address, port), 10_000);
+                    return socket;
+                } catch (java.io.IOException e) {
+                    last = e;
                 }
             }
-        } catch (java.net.UnknownHostException e) {
-            throw new IllegalArgumentException("无法解析 SMTP 服务器地址");
+            throw last == null ? new java.io.IOException("没有可用的 SMTP 目标地址") : last;
+        }
+
+        @Override
+        public Socket createSocket(InetAddress host, int port) throws java.io.IOException {
+            throw new java.io.IOException("SMTP 连接必须使用已校验的主机名白名单");
+        }
+
+        @Override
+        public Socket createSocket(String host, int port, InetAddress localHost, int localPort)
+            throws java.io.IOException {
+            return createSocket(host, port);
+        }
+
+        @Override
+        public Socket createSocket(InetAddress host, int port, InetAddress localAddress, int localPort)
+            throws java.io.IOException {
+            throw new java.io.IOException("SMTP 连接必须使用已校验的主机名白名单");
         }
     }
 
