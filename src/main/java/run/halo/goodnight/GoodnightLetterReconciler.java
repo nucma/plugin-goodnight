@@ -37,7 +37,7 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
     /** 锁冲突重试最长持续时间：超过则停止自动重试，避免无限推迟。 */
     static final Duration MAX_LOCK_RETRY_WINDOW = Duration.ofMinutes(30);
     /** 单次发送阻塞上限（略大于邮件服务 6 小时整批超时）。 */
-    static final Duration SEND_TIMEOUT = Duration.ofHours(6).plusMinutes(10);
+    static final Duration SEND_TIMEOUT = Duration.ofMinutes(5);
     /** sending 状态卡死阈值：大名单发送可能超过 90 分钟，阈值放宽到 8 小时避免误判。 */
     static final Duration SENDING_STALE = Duration.ofHours(8);
     static final String LOCK_RETRY_FLAG = "锁冲突推迟重试";
@@ -372,6 +372,6 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
 
     @Override
     public Controller setupWith(ControllerBuilder builder) {
-        return builder.extension(new GoodnightLetter()).workerCount(1).build();
+        return builder.extension(new GoodnightLetter()).workerCount(2).build();
     }
 }

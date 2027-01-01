@@ -150,6 +150,7 @@ public class GoodnightPlugin extends BasePlugin {
             log.warn("停止补发任务失败: {}", e.toString());
         }
         mailboxCleanupService.stop();
+        GoodnightConsoleEndpoint.revokeAllSessions();
         schemeManager.unregister(Scheme.buildFromType(Signup.class));
         schemeManager.unregister(Scheme.buildFromType(GoodnightSchedule.class));
         schemeManager.unregister(Scheme.buildFromType(GoodnightLetter.class));

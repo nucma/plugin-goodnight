@@ -117,7 +117,7 @@ public class GoodnightSendExecutor {
     private Mono<Result> doSendLetter(GoodnightLetter letter) {
         var spec = letter.getSpec();
         if (spec == null) {
-            return Mono.just(new Result(0, 0, 0));
+            return Mono.error(new IllegalStateException("晚安信任务配置为空，已停止发送"));
         }
         var dedicated = spec.isDedicatedSender();
         // 以当前启用的信件数重新决定发送方式，旧任务里残留的 distributionMode 不再生效。
@@ -144,6 +144,14 @@ public class GoodnightSendExecutor {
         }
         if (!"multi".equals(effectiveMode) && nz(body).isBlank()) {
             return Mono.error(new IllegalStateException("邮件正文为空，已停止发送"));
+        }
+        if ("multi".equals(effectiveMode)) {
+            for (var letterItem : enabledLetters) {
+                if (letterItem.getBody() == null || letterItem.getBody().isBlank()) {
+                    // 多封信任务里任一启用信件正文为空都拒绝发送，避免发出空信
+                    return Mono.error(new IllegalStateException("多封信任务中存在正文为空的信件，已停止发送"));
+                }
+            }
         }
         final String taskTitle = nz(spec.getTitle()).isBlank()
             ? (letter.getMetadata() == null ? "定时信任务" : nz(letter.getMetadata().getName()))

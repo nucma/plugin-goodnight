@@ -114,10 +114,29 @@ public class VerificationCodeService {
             || entry.getValue().stream().noneMatch(e -> !e.expiresAt().isBefore(now)));
         lastSent.entrySet().removeIf(entry -> entry.getValue() == null
             || entry.getValue().plus(SEND_INTERVAL.multipliedBy(2)).isBefore(now));
-        // 仍然超限（短时间内大量不同邮箱）：清空最旧的一批冷却记录，避免无限增长
-        if (lastSent.size() > MAX_TRACKED_EMAILS) {
-            lastSent.clear();
+        // 仍然超限（短时间内大量不同邮箱）：只淘汰最旧的一批，不再整表清空（HALO-144/188）
+        trimOldest(codes, MAX_TRACKED_EMAILS, list -> list.stream()
+            .mapToLong(e -> e.expiresAt().toEpochMilli()).max().orElse(0L));
+        trimOldest(lastSent, MAX_TRACKED_EMAILS, instant -> instant.toEpochMilli());
+    }
+
+    /** 把超过上限的 map 按「最早过期/最旧」逐个移除，避免 clear() 误伤全部状态。 */
+    private static <K, V> void trimOldest(Map<K, V> map, int max, java.util.function.ToLongFunction<V> age) {
+        if (map.size() <= max) {
+            return;
         }
+        int excess = map.size() - max;
+        map.entrySet().stream()
+            .sorted(java.util.Comparator.comparingLong(e -> age.applyAsLong(e.getValue())))
+            .limit(excess)
+            .map(Map.Entry::getKey)
+            .toList()
+            .forEach(key -> {
+                V value = map.get(key);
+                if (value != null) {
+                    map.remove(key, value);
+                }
+            });
     }
 
     CodeEntry putCode(String email, String code, Instant expiresAt) {
@@ -217,7 +236,7 @@ public class VerificationCodeService {
         // 验证码同时放进标题：收件箱列表、锁屏推送里不用点开邮件就能看到。
         // 与通知中心模板 "晚安计划 · 邮箱验证码 [(${code})]" 保持同一口径；
         // Halo 邮箱通道日志已对主题中的 6 位数字脱敏，不会把码明文写进日志。
-        return smtpMailService.sendOne(normalized, CODE_SUBJECT + code, html, school)
+        return smtpMailService.sendOne(normalized, CODE_SUBJECT, html, school)
             .flatMap(smtpOutcome -> {
                 if (smtpOutcome.delivered()) {
                     return Mono.just(SendOutcome.SENT);
@@ -229,7 +248,7 @@ public class VerificationCodeService {
                 }
                 // 后台没单独配 SMTP 或确认未投递时，复用 Halo 系统邮箱由插件原样发 HTML；
                 // 两边都不可配置/确认未投递才回退通知中心（模板会改写正文，带模板尾巴）。
-                return haloMailService.send(normalized, CODE_SUBJECT + code, html)
+                return haloMailService.send(normalized, CODE_SUBJECT, html)
                     .flatMap(haloOutcome -> {
                         if (haloOutcome.delivered()) {
                             return Mono.just(SendOutcome.SENT);
@@ -271,7 +290,13 @@ public class VerificationCodeService {
             || (e.getValue().lockedUntil() != null && !e.getValue().lockedUntil().isAfter(now))
                 && e.getValue().count() == 0);
         if (failures.size() > MAX_TRACKED_FAILURES) {
-            failures.clear();
+            // 只淘汰超出上限的最旧条目，不再整表清空（防止灌满表把既有锁定一起清掉）
+            int excess = failures.size() - MAX_TRACKED_FAILURES;
+            var it = failures.entrySet().iterator();
+            while (it.hasNext() && excess-- > 0) {
+                it.next();
+                it.remove();
+            }
         }
     }
 
@@ -351,6 +376,13 @@ public class VerificationCodeService {
         var normalized = normalize(email);
         var trimmed = code.trim();
         var now = Instant.now();
+        var failure = failures.get(normalized);
+        if (failure != null && failure.lockedUntil() != null && failure.lockedUntil().isAfter(now)) {
+            return false;
+        }
+        if (failure != null && failure.lockedUntil() != null && !failure.lockedUntil().isAfter(now)) {
+            failures.remove(normalized, failure);
+        }
         boolean[] matched = {false};
         codes.computeIfPresent(normalized, (key, list) -> {
             var alive = new java.util.ArrayList<CodeEntry>();
@@ -365,7 +397,12 @@ public class VerificationCodeService {
             }
             return alive.isEmpty() ? null : alive;
         });
-        return matched[0];
+        if (matched[0]) {
+            failures.remove(normalized);
+            return true;
+        }
+        recordFailure(normalized, now);
+        return false;
     }
 
     private static boolean constantTimeEquals(String a, String b) {

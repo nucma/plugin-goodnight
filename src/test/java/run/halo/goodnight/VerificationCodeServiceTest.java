@@ -54,9 +54,11 @@ class VerificationCodeServiceTest {
             service.sendCode("subject-code@qq.com", "某大学", "某大学校墙联盟").block());
 
         var subject = ArgumentCaptor.forClass(String.class);
-        verify(smtp).sendOne(eq("subject-code@qq.com"), subject.capture(), anyString(), any());
-        assertTrue(subject.getValue().matches(".*\\d{6}$"),
-            "独立 SMTP 的标题也要带 6 位验证码，收件通知里直接可见");
+        var body = ArgumentCaptor.forClass(String.class);
+        verify(smtp).sendOne(eq("subject-code@qq.com"), subject.capture(), body.capture(), any());
+        assertFalse(subject.getValue().matches(".*\\d{6}.*"),
+            "验证码不进标题（HALO-176）：通知栏预览不应暴露验证码");
+        assertTrue(body.getValue().matches("(?s).*\\d{6}.*"), "正文应含 6 位验证码");
     }
 
     @Test
@@ -143,9 +145,12 @@ class VerificationCodeServiceTest {
         assertEquals(VerificationCodeService.SendOutcome.SENT, service.sendCode(email).block());
 
         var subject = ArgumentCaptor.forClass(String.class);
-        verify(smtp).sendOne(eq(email), subject.capture(), anyString(), any());
-        var m = java.util.regex.Pattern.compile("(\\d{6})").matcher(subject.getValue());
-        assertTrue(m.find(), "邮件标题应含 6 位验证码");
+        var body = ArgumentCaptor.forClass(String.class);
+        verify(smtp).sendOne(eq(email), subject.capture(), body.capture(), any());
+        // 验证码不再进标题（HALO-176），改从正文取
+        assertFalse(subject.getValue().matches(".*\\d{6}.*"), "邮件标题不应包含验证码");
+        var m = java.util.regex.Pattern.compile("(\\d{6})").matcher(body.getValue());
+        assertTrue(m.find(), "邮件正文应含 6 位验证码");
         var code = m.group(1);
 
         // 查询不消费：连续两次 check 都应通过（先查后改的同码场景）
@@ -185,9 +190,10 @@ class VerificationCodeServiceTest {
         assertEquals(VerificationCodeService.SendOutcome.FAILED, service.sendCode(email).block());
 
         var subject = ArgumentCaptor.forClass(String.class);
-        verify(smtp).sendOne(eq(email), subject.capture(), anyString(), any());
-        var m = java.util.regex.Pattern.compile("(\\d{6})$").matcher(subject.getValue());
-        assertTrue(m.find(), "标题应含本次尝试发出的 6 位码");
+        var body = ArgumentCaptor.forClass(String.class);
+        verify(smtp).sendOne(eq(email), subject.capture(), body.capture(), any());
+        var m = java.util.regex.Pattern.compile("(\\d{6})").matcher(body.getValue());
+        assertTrue(m.find(), "正文应含本次尝试发出的 6 位码");
         assertFalse(service.check(email, m.group(1)), "发送失败的新码应被回滚");
         assertTrue(service.check(email, "135790"), "此前已发出的旧码不得被回滚");
     }

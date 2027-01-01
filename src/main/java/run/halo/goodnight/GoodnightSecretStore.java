@@ -26,8 +26,13 @@ import run.halo.app.extension.ReactiveExtensionClient;
 public class GoodnightSecretStore {
 
     public static final String SECRET_NAME = "plugin-goodnight-unsubscribe-secret";
-    private static final String SECRET_KEY = "secret";
+    private static final String SECRET_KEY = "goodnight.unsubscribe.v1.secret";
+    /** 历史键名：只读兼容，新写入一律用带前缀的键（HALO-141）。 */
+    private static final String LEGACY_SECRET_KEY = "secret";
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final long CACHE_TTL_MS = 300_000L;
+    private volatile String cachedValue;
+    private volatile long cachedAt;
 
     private final ReactiveExtensionClient client;
     private final GoodnightSetting setting;
@@ -35,7 +40,19 @@ public class GoodnightSecretStore {
     public Mono<String> get() {
         return setting.get()
             .map(cfg -> cfg.getUnsubscribeSecret() == null ? "" : cfg.getUnsubscribeSecret().trim())
-            .flatMap(configured -> !configured.isEmpty() ? Mono.just(configured) : ensureSecret());
+            .flatMap(configured -> {
+                if (!configured.isEmpty()) {
+                    return Mono.just(configured);
+                }
+                String hit = cachedValue;
+                if (hit != null && System.currentTimeMillis() - cachedAt < CACHE_TTL_MS) {
+                    return Mono.just(hit);
+                }
+                return ensureSecret().doOnNext(value -> {
+                    cachedValue = value;
+                    cachedAt = System.currentTimeMillis();
+                });
+            });
     }
 
     private Mono<String> ensureSecret() {
@@ -81,14 +98,25 @@ public class GoodnightSecretStore {
     }
 
     private static String rawValue(Secret secret) {
+        String value = readKey(secret, SECRET_KEY);
+        if (value != null) {
+            return value;
+        }
+        return readKey(secret, LEGACY_SECRET_KEY);
+    }
+
+    private static String readKey(Secret secret, String key) {
         if (secret.getStringData() != null) {
-            String value = secret.getStringData().get(SECRET_KEY);
+            String value = secret.getStringData().get(key);
             if (value != null && !value.isBlank()) {
                 return value;
             }
         }
-        if (secret.getData() != null && secret.getData().get(SECRET_KEY) != null) {
-            return new String(secret.getData().get(SECRET_KEY), StandardCharsets.UTF_8);
+        if (secret.getData() != null && secret.getData().get(key) != null) {
+            String value = new String(secret.getData().get(key), StandardCharsets.UTF_8);
+            if (!value.isBlank()) {
+                return value;
+            }
         }
         return null;
     }
