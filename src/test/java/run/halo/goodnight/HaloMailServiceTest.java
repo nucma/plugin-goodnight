@@ -19,12 +19,9 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Mono;
-import run.halo.app.extension.ReactiveExtensionClient;
-import run.halo.app.extension.Secret;
 
 /** HaloMailService 投递链路测试：内嵌最小 SMTP 服务，验证 prepareSend / noteSent 钩子与真实 SMTP 收发。 */
 class HaloMailServiceTest {
@@ -127,16 +124,22 @@ class HaloMailServiceTest {
         }
     }
 
-    private static ReactiveExtensionClient clientWithSecret(int port) {
-        var json = "{\"enabled\":true,\"sender\":{\"enable\":true,\"host\":\"127.0.0.1\","
-            + "\"port\":" + port + ",\"username\":\"bot@example.com\",\"password\":\"authcode\","
-            + "\"sender\":\"bot@example.com\",\"displayName\":\"晚安计划\",\"encryption\":\"\"}}";
-        var secret = new Secret();
-        secret.setStringData(Map.of(HaloMailService.CONFIG_KEY, json));
-        var client = mock(ReactiveExtensionClient.class);
-        when(client.fetch(eq(Secret.class), eq(HaloMailService.SECRET_NAME)))
-            .thenReturn(Mono.just(secret));
-        return client;
+    /** 插件自有备用发信账号（HALO-019：不再通过 Halo 系统 Secret 读取凭据）。 */
+    private static GoodnightSettingStore storeWithFallback(int port) {
+        var account = new GoodnightSetting.MailAccount();
+        account.setId("fallback-1");
+        account.setLabel("备用邮箱");
+        account.setHost("127.0.0.1");
+        account.setPort(port);
+        account.setUsername("bot@example.com");
+        account.setPassword("authcode");
+        account.setSsl(false);
+        account.setFallback(true);
+        var cfg = new GoodnightSetting.BasicConfig();
+        cfg.setMailAccounts(List.of(account));
+        var store = mock(GoodnightSettingStore.class);
+        when(store.get()).thenReturn(Mono.just(cfg));
+        return store;
     }
 
     @Test
@@ -145,7 +148,7 @@ class HaloMailServiceTest {
             var cleanup = mock(MailboxCleanupService.class);
             when(cleanup.prepareSend(any(), anyLong())).thenReturn(Mono.empty());
 
-            var service = new HaloMailService(clientWithSecret(smtp.port()), cleanup);
+            var service = new HaloMailService(storeWithFallback(smtp.port()), cleanup);
             MailOutcome ok = service.send("student@qq.com", "晚安测试 ✦ 今晚好梦", "<p>晚安</p>")
                 .block(Duration.ofSeconds(20));
 
@@ -156,7 +159,7 @@ class HaloMailServiceTest {
             assertThat(smtp.messages.get(0)).contains("<p>");
 
             long expected = SmtpMailService.estimateMessageBytes("<p>晚安</p>");
-            verify(cleanup, times(1)).prepareSend(argThat(a ->
+            verify(cleanup, times(1)).prepareSend(argThat((GoodnightSetting.MailAccount a) ->
                 HaloMailService.SYSTEM_ACCOUNT_ID.equals(a.getId())), eq(expected));
             verify(cleanup, times(1)).noteSent(any(), eq(expected));
         }
@@ -173,7 +176,7 @@ class HaloMailServiceTest {
             long expected = SmtpMailService.estimateMessageBytes(html);
             assertThat(expected).isGreaterThan(SmtpMailService.LARGE_MAIL_ESTIMATE_BYTES);
 
-            var service = new HaloMailService(clientWithSecret(smtp.port()), cleanup);
+            var service = new HaloMailService(storeWithFallback(smtp.port()), cleanup);
             MailOutcome ok = service.send("student2@qq.com", "最后一晚", html)
                 .block(Duration.ofSeconds(60));
 
@@ -186,11 +189,10 @@ class HaloMailServiceTest {
 
     @Test
     void haloSendReturnsFalseWhenConfigMissing() {
-        var client = mock(ReactiveExtensionClient.class);
-        when(client.fetch(eq(Secret.class), eq(HaloMailService.SECRET_NAME)))
-            .thenReturn(Mono.empty());
+        var store = mock(GoodnightSettingStore.class);
+        when(store.get()).thenReturn(Mono.just(new GoodnightSetting.BasicConfig()));
         var cleanup = mock(MailboxCleanupService.class);
-        var service = new HaloMailService(client, cleanup);
+        var service = new HaloMailService(store, cleanup);
 
         assertThat(service.send("a@b.com", "t", "<p>x</p>").block())
             .isEqualTo(MailOutcome.NOT_CONFIGURED);

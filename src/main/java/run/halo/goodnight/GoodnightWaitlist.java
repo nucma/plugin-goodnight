@@ -33,5 +33,14 @@ public class GoodnightWaitlist extends AbstractExtension {
 
         @Schema(description = "邮箱所有权确认：true=已点击确认链接，false=待确认，null=升级前存量按已确认处理")
         private Boolean verified;
+
+        @Schema(description = "一次性确认令牌（确认成功后清空）")
+        private String confirmToken;
+
+        @Schema(description = "确认链接过期时间（ISO-8601）")
+        private String confirmExpiresAt;
+
+        @Schema(description = "最近一次确认信发送时间（毫秒时间戳，用于重发限流）")
+        private String confirmSentAt;
     }
 }

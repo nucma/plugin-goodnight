@@ -140,6 +140,8 @@ public class GoodnightSetting {
         private List<String> schools = new ArrayList<>();
         /** 是否启用该账号。 */
         private boolean enabled = true;
+        /** 是否作为备用发信通道（独立 SMTP 未配置/确认未投递时使用插件自身凭据，禁止直读 Halo 系统 Secret）。 */
+        private boolean fallback = false;
     }
 
     private Mono<BasicConfig> config() {

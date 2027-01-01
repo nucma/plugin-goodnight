@@ -14,8 +14,10 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Component;
+import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 import run.halo.app.extension.ExtensionClient;
 import run.halo.app.extension.ReactiveExtensionClient;
 
@@ -67,14 +69,16 @@ public class GoodnightSendExecutor {
     }
 
     private <T> Mono<T> withSendLock(Mono<T> body) {
-        return Mono.defer(() -> {
+        // 分布式租约要读写 ConfigMap，放到 boundedElastic，避免阻塞 WebFlux 事件循环
+        return Mono.<String>defer(() -> {
             String lockToken = sendLock.acquire();
-            if (lockToken == null) {
-                return Mono.error(new SendLockBusyException("已有发信或补发任务正在执行中，请勿重复触发"));
-            }
+            return lockToken == null
+                ? Mono.error(new SendLockBusyException("已有发信或补发任务正在执行中，请勿重复触发"))
+                : Mono.just(lockToken);
+        })
+            .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
             // 单个 doFinally + 持有 token：终止/取消并发时也只释放一次，且不会误放别人的锁
-            return body.doFinally(signal -> sendLock.release(lockToken));
-        });
+            .flatMap(lockToken -> body.doFinally(signal -> sendLock.release(lockToken)));
     }
 
     /** 给全部报名者发同一封信。subject/body 为空时回退默认内容（普通模式，套信封外壳）。 */
@@ -360,11 +364,31 @@ public class GoodnightSendExecutor {
         var bodyText = body == null ? "" : body;
         var title = subject == null || subject.isBlank() ? GoodnightMailService.DEFAULT_SUBJECT : subject;
         var batchId = java.util.UUID.randomUUID().toString();
-        // 回调线程只收集落库任务，绝不做同步阻塞 IO；真正写库在 boundedElastic 上执行
-        var persists = new ArrayList<Mono<Void>>();
+        // 逐封发送成功后立即投递到有界并发落库队列，不攒到批末：崩溃/取消时已发记录不丢（HALO-234/040/210）
+        Sinks.Many<Mono<Void>> persistTasks = Sinks.many().unicast().onBackpressureBuffer();
+        var drained = new java.util.concurrent.CountDownLatch(1);
+        var draining = persistTasks.asFlux()
+            .flatMap(task -> task.onErrorResume(error -> {
+                log.warn("单封发信落库失败: {}", error.toString());
+                return Mono.empty();
+            }), 4)
+            .doOnError(error -> log.warn("发信落库队列异常: {}", error.toString()))
+            .doFinally(signal -> drained.countDown())
+            .then();
+        draining.subscribe();
+        Runnable enqueuePersist = () -> {
+            try {
+                persistTasks.tryEmitComplete();
+                // 等待已入队的落库任务收尾（最多 60 秒），再返回批次结果
+                drained.await(60, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
         var sendMono = mailService.sendBatch(signups, title, bodyText, rawHtml, dedicated, (email, ok) -> {
             if (persisted.add(email)) {
-                persists.add(persistOne(emailToSignup.get(email), ok, taskName, title, letterTitle, batchId));
+                persistTasks.tryEmitNext(
+                    persistOne(emailToSignup.get(email), ok, taskName, title, letterTitle, batchId));
             }
         });
         return sendMono.flatMap(sendResult -> {
@@ -372,13 +396,19 @@ public class GoodnightSendExecutor {
             for (var entry : sendResult.outcomes().entrySet()) {
                 var email = normalize(entry.getKey());
                 if (persisted.add(email)) {
-                    persists.add(persistOne(emailToSignup.get(email), Boolean.TRUE.equals(entry.getValue()),
-                        taskName, title, letterTitle, batchId));
+                    persistTasks.tryEmitNext(persistOne(emailToSignup.get(email),
+                        Boolean.TRUE.equals(entry.getValue()), taskName, title, letterTitle, batchId));
                 }
             }
             var result = new Result(sendResult.sent(), sendResult.failed(), emailToSignup.size());
-            return Mono.when(persists).thenReturn(result);
-        });
+            return Mono.fromRunnable(enqueuePersist)
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                .thenReturn(result);
+        })
+            .doOnCancel(() -> Mono.fromRunnable(enqueuePersist)
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()).subscribe())
+            .doOnError(error -> Mono.fromRunnable(enqueuePersist)
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()).subscribe());
     }
 
     /** 按分发计划发信：每封可能主题/正文不同，非阻塞串行逐封发送并统一保持 3–5 秒间隔、逐封即时落库。 */

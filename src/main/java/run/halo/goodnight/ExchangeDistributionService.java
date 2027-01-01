@@ -1,5 +1,6 @@
 package run.halo.goodnight;
 
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -25,16 +26,61 @@ import reactor.core.scheduler.Schedulers;
  *   <li>没有有效信件 → 回落任务默认正文（由执行器处理）。</li>
  * </ol>
  * 一个任务内每人只发一封；一天要发多封就建多条任务，各自写各自的信。</p>
+ *
+ * <p>内存优化（HALO-042）：分发计划只持有「邮箱 → 信件池序号」映射与每封信一份池条目，
+ * 紧凑正文与 {{WISH}} 标记按信件计算一次，不再按收件人整份拷贝正文。</p>
  */
 @Component
 public class ExchangeDistributionService {
 
-    /** 分发计划：邮箱（小写）→ 该收件人应收到的信件内容快照。 */
-    public record Plan(Map<String, LetterSnapshot> byEmail) {
+    /** 分发计划：邮箱 → 信件池索引；正文按需从池中取，不随收件人数复制。 */
+    public record Plan(Map<String, Integer> assignments, List<LetterEntry> pool) {
+
+        /** 兼容按需读取的快照视图：仅保留 subject/body/poolIndex 语义，不在 Map 中缓存正文副本。 */
         public record LetterSnapshot(String subject, String body, int poolIndex) {}
+
+        public Map<String, LetterSnapshot> byEmail() {
+            return new AbstractMap<>() {
+                @Override
+                public Set<Entry<String, LetterSnapshot>> entrySet() {
+                    Set<Entry<String, LetterSnapshot>> out = new LinkedHashSet<>();
+                    for (var e : assignments.entrySet()) {
+                        var snap = snapshotOf(e.getValue());
+                        if (snap != null) {
+                            out.add(Map.entry(e.getKey(), snap));
+                        }
+                    }
+                    return out;
+                }
+
+                @Override
+                public LetterSnapshot get(Object key) {
+                    var idx = assignments.get(key);
+                    return idx == null ? null : snapshotOf(idx);
+                }
+
+                @Override
+                public int size() {
+                    return assignments.size();
+                }
+
+                @Override
+                public boolean containsKey(Object key) {
+                    return assignments.containsKey(key);
+                }
+
+                private LetterSnapshot snapshotOf(int idx) {
+                    if (idx < 0 || idx >= pool.size()) return null;
+                    var entry = pool.get(idx);
+                    return new LetterSnapshot(entry.subject(), entry.body(), idx);
+                }
+            };
+        }
     }
 
-    private record LetterEntry(String subject, String body, String key) {}
+    /** 信件池条目：每封信只保留一份紧凑正文与哈希摘要，供稳定性/去重判定。 */
+    public record LetterEntry(String subject, String body, String compactBody,
+                              boolean hasWishToken, String key) {}
 
     /** 从任务配置生成分发计划（纯内存，无需访问存储；CPU 计算切到 boundedElastic）。 */
     public Mono<Plan> build(List<Signup> recipients, GoodnightLetter.Spec spec) {
@@ -43,10 +89,15 @@ public class ExchangeDistributionService {
     }
 
     private Plan buildSync(List<Signup> recipients, GoodnightLetter.Spec spec) {
-        var byEmail = new LinkedHashMap<String, Plan.LetterSnapshot>();
+        var assignments = new LinkedHashMap<String, Integer>();
         var letters = enabledLetters(spec);
         if (letters.isEmpty()) {
-            return new Plan(byEmail);
+            return new Plan(assignments, List.of());
+        }
+        var pool = new ArrayList<LetterEntry>(letters.size());
+        for (var letter : letters) {
+            var snap = snapshot(letter, spec.getMailSubject());
+            pool.add(toEntry(snap.subject(), snap.body()));
         }
         var emailMap = spec.getAssignByEmail() == null ? Map.<String, Integer>of() : spec.getAssignByEmail();
         var schoolMap = spec.getAssignBySchool() == null ? Map.<String, Integer>of() : spec.getAssignBySchool();
@@ -63,19 +114,19 @@ public class ExchangeDistributionService {
             if (index == null && s.getSchool() != null) {
                 index = schoolMap.get(s.getSchool().trim());
             }
-            GoodnightLetter.Letter chosen;
-            if (index != null && index >= 0 && index < letters.size()) {
-                chosen = letters.get(index);
+            int chosen;
+            if (index != null && index >= 0 && index < pool.size()) {
+                chosen = index;
             } else {
-                chosen = letters.get(cursor % letters.size());
+                chosen = cursor % pool.size();
                 auto = true;
             }
             if (auto) {
                 cursor++;
             }
-            byEmail.put(email, snapshot(chosen, spec.getMailSubject()));
+            assignments.put(email, chosen);
         }
-        return new Plan(byEmail);
+        return new Plan(assignments, pool);
     }
 
     /**
@@ -91,24 +142,15 @@ public class ExchangeDistributionService {
     private Plan buildShuffledSync(List<Signup> recipients, List<GoodnightLetter> tasks,
                                    GoodnightLetter current, String defaultSubject) {
         var entries = letterPool(tasks, defaultSubject);
-        var byEmail = new LinkedHashMap<String, Plan.LetterSnapshot>();
+        var assignments = new LinkedHashMap<String, Integer>();
         if (entries.isEmpty()) {
-            return new Plan(byEmail);
+            return new Plan(assignments, List.of());
         }
         int nightIndex = nightIndex(tasks, current);
         if (nightIndex < 0) {
-            return new Plan(byEmail);
+            return new Plan(assignments, List.of());
         }
-        // 预先把每封信的正文压成无空白串、并标记是否含 {{WISH}} 占位符：
-        // 旧实现对每个收件人 × 每封信都重新 compact 一遍 2MB 正文，人数一多保存/预览极慢。
         var size = entries.size();
-        var compactBodies = new String[size];
-        var hasWishToken = new boolean[size];
-        for (int i = 0; i < size; i++) {
-            var body = entries.get(i).body();
-            compactBodies[i] = compact(body);
-            hasWishToken[i] = body.toLowerCase(Locale.ROOT).contains("{{wish}}");
-        }
         for (var signup : recipients) {
             var s = signup.getSpec();
             if (s == null || s.getEmail() == null) {
@@ -120,8 +162,9 @@ public class ExchangeDistributionService {
             int chosenIdx = -1;
             // 按该邮箱的固定排列找第 nightIndex 个可用信件（不重复、不把本人寄语发回本人）
             for (var idx : shuffledOrder(size, email)) {
-                boolean blocked = hasWishToken[idx]
-                    || (!wishCompact.isEmpty() && compactBodies[idx].contains(wishCompact));
+                var entry = entries.get(idx);
+                boolean blocked = entry.hasWishToken()
+                    || (!wishCompact.isEmpty() && entry.compactBody().contains(wishCompact));
                 if (blocked) {
                     continue;
                 }
@@ -131,13 +174,11 @@ public class ExchangeDistributionService {
                 }
                 seen++;
             }
-            if (chosenIdx < 0) {
-                continue;
+            if (chosenIdx >= 0) {
+                assignments.put(email, chosenIdx);
             }
-            var chosen = entries.get(chosenIdx);
-            byEmail.put(email, new Plan.LetterSnapshot(chosen.subject(), chosen.body(), nightIndex));
         }
-        return new Plan(byEmail);
+        return new Plan(assignments, entries);
     }
 
     private static List<LetterEntry> letterPool(List<GoodnightLetter> tasks, String defaultSubject) {
@@ -150,14 +191,19 @@ public class ExchangeDistributionService {
             }
             for (var letter : enabledLetters(spec)) {
                 var snap = snapshot(letter, defaultSubject);
+                var entry = toEntry(snap.subject(), snap.body());
                 // 用摘要做去重键，避免把整份正文拼接成 key 产生多份大字符串拷贝
-                var key = digestKey(snap.subject(), snap.body());
-                if (seen.add(key)) {
-                    out.add(new LetterEntry(snap.subject(), snap.body(), key));
+                if (seen.add(entry.key())) {
+                    out.add(entry);
                 }
             }
         }
         return out;
+    }
+
+    private static LetterEntry toEntry(String subject, String body) {
+        return new LetterEntry(subject, body, compact(body),
+            body.toLowerCase(Locale.ROOT).contains("{{wish}}"), digestKey(subject, body));
     }
 
     private static int nightIndex(List<GoodnightLetter> tasks, GoodnightLetter current) {

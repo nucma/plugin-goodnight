@@ -323,6 +323,10 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                 // 按索引字段 spec.email 精确查（报名邮箱落库前已统一小写归一），
                 // 不做全表拉取：my-card 是匿名接口，全量加载既耗内存又给批量探测放大面。
                 var normalized = email.trim().toLowerCase(Locale.ROOT);
+                // 邮箱维度限流（每邮箱 3 次/分钟）：分布式换 IP 枚举同一邮箱也会被拦（HALO-243）
+                if (!rateAllowed("my-card-email:" + normalized, 3)) {
+                    return jsonResponse(Map.of("found", false, "error", "rate_limited"));
+                }
                 var options = ListOptions.builder()
                     .andQuery(equal("spec.email", normalized))
                     .build();
@@ -517,8 +521,8 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             if (!"SENT".equals(status)) {
                 continue;
             }
-            // 仅排除明确拒绝公开的记录；null（升级前缺省）与 true 均允许入池，避免 HALO-185 卡池恒空
-            if (Boolean.FALSE.equals(spec.getExchangeSelected())) {
+            // 只有报名时明示同意（exchangeSelected=true）才进入公开卡池；存量 null 默认未同意（HALO-236/138）
+            if (!Boolean.TRUE.equals(spec.getExchangeSelected())) {
                 continue;
             }
             var idx = exchangeSeq[0] + exchangeSeq[1];

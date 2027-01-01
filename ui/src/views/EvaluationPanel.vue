@@ -274,6 +274,7 @@ async function doExport() {
 }
 
 async function doSeal() {
+  if (sealing.value) return;
   const cur = groups.value?.current;
   const count = cur?.total || 0;
   if (!cur || count <= 0) {
@@ -303,6 +304,7 @@ async function doSeal() {
 }
 
 async function doDeleteGroup() {
+  if (deletingGroup.value) return;
   const g = activeGroupInfo.value;
   if (!g) return;
   const sealed = !!g.sealedAt;
@@ -337,6 +339,7 @@ async function doDeleteGroup() {
 }
 
 async function doRecompute() {
+  if (recomputing.value) return;
   if (
     !window.confirm(
       "按当前表单配置重新核算全部评价（含已封存组）的综合分数与分项（改了星级/上限/意愿分值后用），不会改变分组，确定继续吗？"
@@ -439,6 +442,7 @@ function buildForm(): EvaluationFormConfig {
 }
 
 async function doSaveForm() {
+  if (formSaving.value) return;
   formSaving.value = true;
   formMessage.value = "";
   try {
@@ -452,6 +456,7 @@ async function doSaveForm() {
 }
 
 async function doResetForm() {
+  if (formSaving.value) return;
   if (!window.confirm("确定恢复默认表单文案与标签吗？当前自定义内容会被覆盖。")) return;
   formSaving.value = true;
   formMessage.value = "";

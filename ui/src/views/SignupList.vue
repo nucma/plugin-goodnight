@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type Ref } from "vue";
 import {
   Dialog,
   IconRefreshLine,
@@ -14,6 +14,7 @@ import {
   deleteLetter,
   deleteSignup,
   exportCsv,
+  suggestSignupValues,
   getPublicConfig,
   getSettings,
   getTextLabels,
@@ -25,7 +26,6 @@ import {
   mailToSignup,
   saveLetter,
   toggleLetterEnabled as patchLetterEnabled,
-  listAllSignupsPaged,
   saveSettings,
   sendLetterNow,
   uploadLetterBody,
@@ -42,6 +42,7 @@ import {
   exportWaitlistCsv,
   sendWaitlist,
   getSendStats,
+  getStatsMembers,
   clearSendStats,
   exportFailuresCsv,
   getSchedule,
@@ -83,9 +84,13 @@ const evaluationTotal = ref(0);
 // ===== 统计 =====
 const config = ref<PublicConfig>();
 const total = ref(0);
+let configSeq = 0;
 async function refreshStats() {
+  const seq = ++configSeq;
   try {
-    config.value = await getPublicConfig();
+    const next = await getPublicConfig();
+    if (seq !== configSeq) return;
+    config.value = next;
   } catch { /* 名额卡片读不到不影响主流程 */ }
 }
 const quotaMode = computed<"total" | "perSchool">(() => config.value?.quotaMode || "total");
@@ -213,15 +218,42 @@ function statusState(status?: string): "success" | "warning" | "error" {
 
 const listError = ref("");
 let listSeq = 0;
-/** 定向选项（邮箱/学校/校墙）取自服务端分页全量，而非当前页 20 条（HALO-041） */
-const allSignupsForOptions = ref<Signup[]>([]);
+/** 定向选项（邮箱/学校/校墙）改为服务端联想，失败给出 UI 提示且带序号竞态保护（HALO-041/025） */
+const suggestedEmails = ref<string[]>([]);
+const suggestedSchools = ref<string[]>([]);
+const suggestedWalls = ref<string[]>([]);
+const suggestSeq = { email: 0, school: 0, wall: 0 };
+const suggestTimers: Record<string, ReturnType<typeof setTimeout> | undefined> = {};
+const suggestError = ref("");
+
+async function loadSuggestions(field: "email" | "school" | "wall", keyword = "") {
+  const seq = ++suggestSeq[field];
+  try {
+    const values = await suggestSignupValues(field, keyword, 50);
+    if (seq !== suggestSeq[field]) return;
+    suggestError.value = "";
+    if (field === "email") suggestedEmails.value = values;
+    else if (field === "school") suggestedSchools.value = values;
+    else suggestedWalls.value = values;
+  } catch (error) {
+    if (seq !== suggestSeq[field]) return;
+    console.error("加载定向联想选项失败", error);
+    suggestError.value = "加载定向选项失败，请检查网络或权限后重试";
+    Toast.error(suggestError.value);
+  }
+}
+
+function onSuggestKeyword(field: "email" | "school" | "wall", keyword: string) {
+  if (suggestTimers[field]) clearTimeout(suggestTimers[field]);
+  suggestTimers[field] = setTimeout(() => void loadSuggestions(field, keyword), 250);
+}
 
 async function refreshSignupOptions() {
-  try {
-    allSignupsForOptions.value = await listAllSignupsPaged();
-  } catch (error) {
-    console.error("加载报名定向选项失败", error);
-  }
+  await Promise.all([
+    loadSuggestions("email"),
+    loadSuggestions("school"),
+    loadSuggestions("wall"),
+  ]);
 }
 
 async function fetchList() {
@@ -470,10 +502,13 @@ async function loadLetterBodies(letter: GoodnightLetter) {
   }
 }
 
+let lettersSeq = 0;
 async function fetchLetters() {
+  const seq = ++lettersSeq;
   lettersLoading.value = true;
   try {
     const list = await listLetters();
+    if (seq !== lettersSeq) return;
     const prevByName = new Map(letters.value.filter((l) => l.name).map((l) => [l.name, l] as const));
     const next = list.map((item, i) => {
       const prev = item.name ? prevByName.get(item.name) : undefined;
@@ -523,7 +558,7 @@ async function fetchLetters() {
     console.error("加载定时发信任务失败", error);
     Toast.error("加载定时任务失败");
   } finally {
-    lettersLoading.value = false;
+    if (seq === lettersSeq) lettersLoading.value = false;
   }
 }
 
@@ -783,32 +818,15 @@ function removeSchoolAssign(letter: GoodnightLetter, school: string) {
 
 }
 
-/** 报名者的去重学校列表，供学校下拉用 */
-
-/** 自定义选择器选项 */
-
+/** 定向选项均来自服务端联想接口，不再把全量报名塞进浏览器 */
 const emailOptions = computed<Option[]>(() =>
-  (allSignupsForOptions.value || []).map((s) => ({
-    label: `${s.spec?.nickname || '未命名'} · ${s.spec?.email || ''}`,
-    value: s.spec?.email || '',
-  }))
+  suggestedEmails.value.map((email) => ({ label: email, value: email }))
 );
-/** 校墙选项（来自成员校墙，含全量报名里已填但不在名单里的值） */
-const wallSelectOptions = computed<Option[]>(() => {
-  const map = new Map<string, string>();
-  for (const m of members.value) {
-    const wall = (m.spec?.displayName || "").trim();
-    if (wall) map.set(wall, wall);
-  }
-  for (const item of allSignupsForOptions.value) {
-    const wall = (item.spec?.wall || "").trim();
-    if (wall && !map.has(wall)) map.set(wall, wall);
-  }
-  return Array.from(map.keys()).sort().map((w) => ({ label: w, value: w }));
-});
-
+const wallSelectOptions = computed<Option[]>(() =>
+  suggestedWalls.value.map((wall) => ({ label: wall, value: wall }))
+);
 const schoolSelectOptions = computed<Option[]>(() =>
-  schoolOptions.value.map((sch) => ({ label: sch, value: sch }))
+  suggestedSchools.value.map((sch) => ({ label: sch, value: sch }))
 );
 
 function letterOptions(letter: GoodnightLetter): Option[] {
@@ -823,16 +841,6 @@ function letterOptions(letter: GoodnightLetter): Option[] {
 
 }
 
-
-const schoolOptions = computed(() => {
-  const set = new Set<string>();
-  for (const item of allSignupsForOptions.value) {
-    const s = item.spec?.school;
-    if (s) set.add(s);
-  }
-  return Array.from(set).sort();
-});
-
 // ===== 发信统计（以校墙为主） =====
 const stats = ref<SendStats | null>(null);
 const statsLoading = ref(false);
@@ -846,27 +854,52 @@ function schoolRate(signups: number, sent: number): number {
   return signups > 0 ? Math.min(100, Math.round((sent / signups) * 100)) : 0;
 }
 
-/** 每个校墙展开后的成员与参与次数（按邮箱去重，统计接口里的 key 与这里保持一致）。 */
-function schoolMembers(school: string) {
-  const counts = new Map((stats.value?.byUser || []).map((u) => [u.user, u.count]));
-  const byEmail = new Map<string, { email: string; name: string; status: string; count: number }>();
-  for (const item of stats.value?.members || []) {
-    if ((item.school || "").trim() !== school) continue;
-    const email = (item.email || "").trim();
-    if (!email || byEmail.has(email.toLowerCase())) continue;
-    const nickname = item.nickname || "";
-    byEmail.set(email.toLowerCase(), {
-      email,
-      name: nickname || email,
-      status: item.status || "",
-      count: counts.get(`${nickname} <${email}>`) || 0,
-    });
+/** 按学校懒加载统计成员明细（manage 专属接口；展开时才请求，避免聚合 stats 泄露 PII）。 */
+const schoolMemberCache = reactive<Record<string, { email: string; name: string; status: string; count: number }[]>>({});
+const schoolMemberLoading = reactive<Record<string, boolean>>({});
+const schoolMemberError = reactive<Record<string, string>>({});
+
+async function loadSchoolMembers(school: string) {
+  if (!school || schoolMemberCache[school] || schoolMemberLoading[school]) return;
+  schoolMemberLoading[school] = true;
+  schoolMemberError[school] = "";
+  try {
+    const counts = new Map((stats.value?.byUser || []).map((u) => [u.user, u.count]));
+    const byEmail = new Map<string, { email: string; name: string; status: string; count: number }>();
+    let page = 0;
+    for (;;) {
+      const view = await getStatsMembers(school, page, 200);
+      for (const item of view.items || []) {
+        const email = (item.email || "").trim();
+        if (!email || byEmail.has(email.toLowerCase())) continue;
+        const nickname = item.nickname || "";
+        byEmail.set(email.toLowerCase(), {
+          email,
+          name: nickname || email,
+          status: item.status || "",
+          count: counts.get(`${nickname} <${email}>`) || 0,
+        });
+      }
+      page++;
+      if (view.items.length < 200 || byEmail.size >= view.total || page > 100) break;
+    }
+    schoolMemberCache[school] = Array.from(byEmail.values())
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  } catch (error) {
+    schoolMemberError[school] = "加载成员明细失败（需要管理权限）";
+    console.error("加载统计成员明细失败", error);
+  } finally {
+    schoolMemberLoading[school] = false;
   }
-  return Array.from(byEmail.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+}
+
+function onSchoolToggle(school: string, event: Event) {
+  if ((event.target as HTMLDetailsElement)?.open) void loadSchoolMembers(school);
 }
 
 async function fetchStats() {
   statsLoading.value = true;
+  for (const key of Object.keys(schoolMemberCache)) delete schoolMemberCache[key];
   try {
     // 统计与成员投影均由服务端聚合接口一次返回，不再在前端拉 10000 条报名
     stats.value = await getSendStats();
@@ -1557,15 +1590,19 @@ const waitlistSubject = ref("晚安计划下一轮报名开放通知");
 const waitlistBody = ref("晚安计划下一轮报名即将开放，欢迎回来写下你的晚安。");
 const waitlistHtml = ref(false);
 
+let waitlistSeq = 0;
 async function fetchWaitlist() {
+  const seq = ++waitlistSeq;
   waitlistLoading.value = true;
   try {
-    waitlist.value = await listWaitlist();
+    const next = await listWaitlist();
+    if (seq !== waitlistSeq) return;
+    waitlist.value = next;
   } catch (error) {
     console.error("加载候补名单失败", error);
     Toast.error("加载候补名单失败");
   } finally {
-    waitlistLoading.value = false;
+    if (seq === waitlistSeq) waitlistLoading.value = false;
   }
 }
 
@@ -1697,7 +1734,9 @@ function schoolPercent(school: string): number {
   return q > 0 ? Math.min(100, Math.round((schoolUsed(school) / q) * 100)) : 0;
 }
 
+let settingsSeq = 0;
 async function loadSettings() {
+  const seq = ++settingsSeq;
   settingsLoading.value = true;
   try {
     const [s, labels, defaults, ms] = await Promise.all([
@@ -1706,6 +1745,7 @@ async function loadSettings() {
       getTextDefaults(),
       listMembers(),
     ]);
+    if (seq !== settingsSeq) return;
     settings.value = s;
     await nextTick();
     fitAllTextareas();
@@ -1726,7 +1766,7 @@ async function loadSettings() {
     console.error("加载设置失败", error);
     Toast.error("加载设置失败，请检查插件是否正常启用");
   } finally {
-    settingsLoading.value = false;
+    if (seq === settingsSeq) settingsLoading.value = false;
   }
 }
 
@@ -2693,7 +2733,8 @@ async function handleSendSignupMail() {
         <h3 class="gn-card-title gn-mt">各校墙报名与发信</h3>
         <VEmpty v-if="schoolStatRows.length === 0" title="暂无校墙数据" description="报名后这里会按校墙汇总" />
         <div v-else class="gn-school-stats">
-          <details v-for="row in schoolStatRows" :key="row.school" class="gn-school-stat">
+          <details v-for="row in schoolStatRows" :key="row.school" class="gn-school-stat"
+            @toggle="onSchoolToggle(row.school, $event)">
             <summary class="gn-school-stat-summary">
               <div class="gn-school-stat-name">
                 <img v-if="schoolAvatar(row.school)" class="gn-school-stat-avatar gn-school-stat-avatar-img"
@@ -2709,11 +2750,13 @@ async function handleSendSignupMail() {
               <span class="gn-school-stat-caret">›</span>
             </summary>
             <div class="gn-school-stat-members">
-              <p v-if="schoolMembers(row.school).length === 0" class="gn-help">该校暂无报名成员。</p>
+              <p v-if="schoolMemberLoading[row.school]" class="gn-help">正在加载成员明细…</p>
+              <p v-else-if="schoolMemberError[row.school]" class="gn-help">{{ schoolMemberError[row.school] }}</p>
+              <p v-else-if="(schoolMemberCache[row.school] || []).length === 0" class="gn-help">该校暂无报名成员。</p>
               <table v-else class="gn-table">
                 <thead><tr><th>成员</th><th>邮箱</th><th>状态</th><th>参与次数</th></tr></thead>
                 <tbody>
-                  <tr v-for="m in schoolMembers(row.school)" :key="m.email">
+                  <tr v-for="m in schoolMemberCache[row.school]" :key="m.email">
                     <td><b>{{ m.name }}</b></td>
                     <td class="gn-email">{{ m.email }}</td>
                     <td>{{ statusText(m.status) }}</td>
@@ -3747,7 +3790,8 @@ async function handleSendSignupMail() {
                   <label>指定报名者收哪一封</label>
                   <div class="gn-assign-row">
                     <GnSelect v-model="assignEmailKey[taskKey(letter)]" :options="emailOptions"
-                      placeholder="选择报名者" searchable class="gn-sel-wrap" />
+                      placeholder="选择报名者" searchable class="gn-sel-wrap"
+                      @keyword-change="onSuggestKeyword('email', $event)" />
                     <GnSelect v-model="assignEmailIdx[taskKey(letter)]" :options="letterOptions(letter)"
                       placeholder="第几封" class="gn-sel-wrap-short" />
                     <VButton size="sm" type="primary" class="gn-add-btn" @click="addEmailAssign(letter)">＋ 添加</VButton>
@@ -3764,7 +3808,8 @@ async function handleSendSignupMail() {
                   <label>指定学校收哪一封</label>
                   <div class="gn-assign-row">
                     <GnSelect v-model="assignSchoolKey[taskKey(letter)]" :options="schoolSelectOptions"
-                      placeholder="选择学校" searchable class="gn-sel-wrap" />
+                      placeholder="选择学校" searchable class="gn-sel-wrap"
+                      @keyword-change="onSuggestKeyword('school', $event)" />
                     <GnSelect v-model="assignSchoolIdx[taskKey(letter)]" :options="letterOptions(letter)"
                       placeholder="第几封" class="gn-sel-wrap-short" />
                     <VButton size="sm" type="primary" class="gn-add-btn" @click="addSchoolAssign(letter)">＋ 添加</VButton>
@@ -3906,7 +3951,8 @@ async function handleSendSignupMail() {
 
             <label>校墙</label>
 
-            <GnSelect v-model="signupForm.wall" :options="wallSelectOptions" placeholder="选择校墙" searchable />
+            <GnSelect v-model="signupForm.wall" :options="wallSelectOptions" placeholder="选择校墙" searchable
+              @keyword-change="onSuggestKeyword('wall', $event)" />
 
           </div>
 

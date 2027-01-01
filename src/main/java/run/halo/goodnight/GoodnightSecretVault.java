@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -90,14 +91,32 @@ public class GoodnightSecretVault {
                 : Mono.error(error));
     }
 
+    /** 按异常类型/HTTP 状态码判别冲突，不靠异常文案子串（HALO-141）。 */
     private static boolean isConflict(Throwable error) {
         Throwable cursor = error;
         while (cursor != null) {
-            var text = String.valueOf(cursor.getMessage()).toLowerCase(java.util.Locale.ROOT);
-            if (text.contains("409") || text.contains("optimisticlock") || text.contains("conflict")
-                || text.contains("alreadyexists") || text.contains("already exists")
-                || text.contains("versionmismatch")) {
+            String type = cursor.getClass().getSimpleName().toLowerCase(java.util.Locale.ROOT);
+            if (type.contains("optimisticlock") || type.contains("conflict")
+                || type.contains("alreadyexists") || type.contains("versionmismatch")) {
                 return true;
+            }
+            try {
+                var method = cursor.getClass().getMethod("getStatusCode");
+                Object status = method.invoke(cursor);
+                if (status != null && "409".equals(String.valueOf(status))) {
+                    return true;
+                }
+            } catch (ReflectiveOperationException ignored) {
+                // 没有 getStatusCode 的异常继续看类型
+            }
+            try {
+                var method = cursor.getClass().getMethod("getStatus");
+                Object status = method.invoke(cursor);
+                if (status != null && "409".equals(String.valueOf(status))) {
+                    return true;
+                }
+            } catch (ReflectiveOperationException ignored) {
+                // 没有 getStatus 的异常继续向上找 cause
             }
             cursor = cursor.getCause();
         }
@@ -125,23 +144,44 @@ public class GoodnightSecretVault {
 
     /**
      * 发信账号密码在 Secret 中的唯一键：有 id 时沿用 {@code mailAccount.<id>.password}；
-     * 无 id 时带序号与用户名，避免同 username 账号共用同一密码键（HALO-141）。
+     * 无 id 时基于账号内容（用户名+主机+备注）派生稳定 UUID，账号重排后仍指向同一凭据且不串号；
+     * 末尾附原始身份的摘要，杜绝长键截断碰撞（HALO-141）。
      */
     static String mailPasswordKey(GoodnightSetting.MailAccount account, int index) {
         String id = account == null ? "" : (account.getId() == null ? "" : account.getId().trim());
+        String username = account == null || account.getUsername() == null
+            ? "" : account.getUsername().trim();
+        String host = account == null || account.getHost() == null
+            ? "" : account.getHost().trim();
+        String label = account == null || account.getLabel() == null
+            ? "" : account.getLabel().trim();
         String identity;
         if (!id.isEmpty()) {
             identity = id;
         } else {
-            String username = account == null || account.getUsername() == null
-                ? "" : account.getUsername().trim();
-            identity = index + "." + (username.isEmpty() ? "account" : username);
+            String seed = username + "|" + host + "|" + label;
+            identity = UUID.nameUUIDFromBytes(seed.getBytes(StandardCharsets.UTF_8)).toString().replace("-", "");
         }
-        identity = identity.replaceAll("[^A-Za-z0-9._-]", "_");
-        if (identity.length() > 48) {
-            identity = identity.substring(0, 48);
+        String safe = identity.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (safe.equals(identity) && identity.length() <= 48) {
+            // 短且合规的历史键保持不变，兼容存量 Secret 与设置页
+            return KEY_MAIL_PASSWORD_PREFIX + identity + KEY_MAIL_PASSWORD_SUFFIX;
         }
-        return KEY_MAIL_PASSWORD_PREFIX + identity + KEY_MAIL_PASSWORD_SUFFIX;
+        if (safe.length() > 48) {
+            safe = safe.substring(0, 48);
+        }
+        String digest = shortDigest(identity);
+        return KEY_MAIL_PASSWORD_PREFIX + safe + "-" + digest + KEY_MAIL_PASSWORD_SUFFIX;
+    }
+
+    private static String shortDigest(String raw) {
+        try {
+            var bytes = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(raw.getBytes(StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(bytes, 0, 4);
+        } catch (Exception e) {
+            return Integer.toHexString(raw.hashCode());
+        }
     }
 
     /** 历史键名（升级前按 id/username 或序号命名），只读兼容以保留存量密码。 */

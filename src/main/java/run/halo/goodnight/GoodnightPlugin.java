@@ -24,6 +24,7 @@ public class GoodnightPlugin extends BasePlugin {
     private final MailboxCleanupService mailboxCleanupService;
     private final run.halo.cardflip.CardFlipSettingsMigration cardFlipSettingsMigration;
     private final GoodnightResendService resendService;
+    private final GoodnightCronGuard cronGuard;
     /** 启动时异步任务的句柄，stop 时必须取消，避免停用后仍写库/发信。 */
     private volatile reactor.core.Disposable migrationTask;
     private volatile reactor.core.Disposable bodyMigrationTask;
@@ -33,7 +34,8 @@ public class GoodnightPlugin extends BasePlugin {
                            GoodnightLetterBodyStore bodyStore,
                            MailboxCleanupService mailboxCleanupService,
                            run.halo.cardflip.CardFlipSettingsMigration cardFlipSettingsMigration,
-                           GoodnightResendService resendService) {
+                           GoodnightResendService resendService,
+                           GoodnightCronGuard cronGuard) {
         super(pluginContext);
         this.schemeManager = schemeManager;
         this.extensionClient = extensionClient;
@@ -41,6 +43,7 @@ public class GoodnightPlugin extends BasePlugin {
         this.mailboxCleanupService = mailboxCleanupService;
         this.cardFlipSettingsMigration = cardFlipSettingsMigration;
         this.resendService = resendService;
+        this.cronGuard = cronGuard;
     }
 
     @Override
@@ -88,6 +91,12 @@ public class GoodnightPlugin extends BasePlugin {
             indexSpecs.add(IndexSpecs.<Evaluation, String>single("spec.createdAt", String.class)
                 .indexFunc(e -> e.getSpec() == null ? null : trimToNull(e.getSpec().getCreatedAt())));
         });
+        // HALO-045：升级后若 cron 被重新应用扩展 YAML 覆盖回默认值，从备份恢复用户自定义 cron
+        try {
+            cronGuard.restoreOnStart();
+        } catch (Exception e) {
+            log.warn("启动时恢复用户自定义 cron 失败（不影响插件启动）: {}", e.toString());
+        }
         log.info("晚安计划插件已启动");
         // 抽卡设置迁移：旧 plugin-cardflip-configmap → 本插件 ConfigMap 的 cardflip_* 分组。
         // 独立订阅、失败只记日志，绝不影响晚安计划启动与发信。
