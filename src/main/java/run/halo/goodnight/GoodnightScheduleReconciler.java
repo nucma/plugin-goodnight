@@ -33,7 +33,7 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
     static final ZoneId ZONE_ID = ZoneId.of("Asia/Shanghai");
     /** 错过计划时间超过该时长不再自动补跑（插件停用数日后重启用不补发过期 cron）。 */
     static final Duration MAX_LATE_AUTO = Duration.ofMinutes(10);
-    static final Duration SEND_TIMEOUT = Duration.ofHours(6).plusMinutes(10);
+    static final Duration SEND_TIMEOUT = Duration.ofMinutes(5);
 
     private final ExtensionClient client;
     private final GoodnightSendExecutor executor;
@@ -216,6 +216,14 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
             return requeueAt(now, due);
         }
 
+        if (Duration.between(due, now).compareTo(MAX_LATE_AUTO) > 0) {
+            status.setLastRunAt(now.toString());
+            status.setNextRunAt(null);
+            status.setMessage("已超过预定发送时间 10 分钟，已跳过过期的一次性任务（不自动补发）");
+            client.update(task);
+            return Result.doNotRetry();
+        }
+
         // 到点：批量发信 → 写回状态 → 自动停用
         GoodnightSendExecutor.Result result;
         try {
@@ -302,6 +310,6 @@ public class GoodnightScheduleReconciler implements Reconciler<Reconciler.Reques
 
     @Override
     public Controller setupWith(ControllerBuilder builder) {
-        return builder.extension(new GoodnightSchedule()).workerCount(1).build();
+        return builder.extension(new GoodnightSchedule()).workerCount(2).build();
     }
 }

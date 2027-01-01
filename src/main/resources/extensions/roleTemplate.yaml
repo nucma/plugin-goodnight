@@ -93,10 +93,10 @@ metadata:
       ["plugin:goodnight:view"]
 rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "signups", "goodnightschedules", "goodnightletters", "sendrecords", "evaluations" ]
+    resources: [ "goodnightschedules", "goodnightletters", "sendrecords" ]
     verbs: [ "get", "list" ]
-  # 只读角色只能看公开文案/状态与非敏感统计；退订名单、候补名单、失败队列、
-  # 信件正文与全文预览含个人邮箱或正文内容，统一归 manage
+  # 只读角色只能看公开文案/状态与非敏感统计；报名 PII（signups）、评价明细（evaluations）、
+  # 退订名单、候补名单、失败队列、信件全文与预览均归 manage
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "settings/text-labels", "mailbox/status", "stats",
                  "evaluation/analytics", "evaluation/list", "evaluation/form", "evaluation/groups" ]
@@ -119,6 +119,10 @@ rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "signups", "goodnightschedules", "goodnightletters", "sendrecords", "evaluations", "evaluation" ]
     verbs: [ "update", "delete", "deletecollection" ]
+  # 报名与评价含个人邮箱/明细，只读查询仅限 manage
+  - apiGroups: [ "goodnight.plugin.halo.run" ]
+    resources: [ "signups", "evaluations" ]
+    verbs: [ "get", "list" ]
   # 清空发信统计：DELETE /stats
   - apiGroups: [ "goodnight.plugin.halo.run" ]
     resources: [ "stats" ]

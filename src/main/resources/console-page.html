@@ -280,7 +280,7 @@ td .mini{font-size:11px;color:#a79bb9}
     if(!allRows.length){toast('暂无内容');return}
     var rows=[['称呼','邮箱','学校','校墙','晚安内容','状态','提交时间']];
     allRows.forEach(function(r){rows.push([r.nickname,r.email,r.school,r.wall,r.wish,r.status,r.createdAt])});
-    var csv='\ufeff'+rows.map(function(row){return row.map(function(v){return '"'+String(v==null?'':v).replace(/"/g,'""')+'"'}).join(',')}).join('\n');
+    var csv='\ufeff'+rows.map(function(row){return row.map(function(v){var t=String(v==null?'':v);if(/^[=+\-@\t\r]/.test(t)){t="'"+t}return '"'+t.replace(/"/g,'""')+'"'}).join(',')}).join('\n');
     var blob=new Blob([csv],{type:'text/csv;charset=utf-8'});var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='晚安报名内容.csv';a.click();URL.revokeObjectURL(a.href);
   });
 

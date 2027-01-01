@@ -60,7 +60,7 @@ public class CardFlipSettingsMigration {
                         if (!changed) {
                             return Mono.empty();
                         }
-                        boolean isNew = target.getMetadata() == null || target.getMetadata().getName() == null;
+                        boolean isNew = target.getMetadata() == null || target.getMetadata().getVersion() == null;
                         if (isNew) {
                             Metadata metadata = new Metadata();
                             metadata.setName(SETTINGS_CM);

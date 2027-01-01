@@ -230,9 +230,10 @@ class VerificationCodeConcurrencyTest {
             "两参 remove(key, now) 不得误删后来者写入的新占位");
 
         var subject = ArgumentCaptor.forClass(String.class);
-        verify(smtp).sendOne(eq(email), subject.capture(), anyString(), any());
-        var matcher = Pattern.compile("(\\d{6})$").matcher(subject.getValue());
-        assertTrue(matcher.find(), "标题应含本次生成的 6 位码");
+        var body = ArgumentCaptor.forClass(String.class);
+        verify(smtp).sendOne(eq(email), subject.capture(), body.capture(), any());
+        var matcher = Pattern.compile("(\\d{6})").matcher(body.getValue());
+        assertTrue(matcher.find(), "正文应含本次生成的 6 位码");
         var failedCode = matcher.group(1);
 
         var remaining = entries(service, email);

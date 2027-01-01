@@ -308,6 +308,14 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     requireAllowedUploadName(body.fileName());
                 }
                 Path root = bodyUploadRoot();
+                Files.createDirectories(root);
+                cleanupOldBodyUploads(root, root.resolve(id));
+                try (var existingDirs = Files.list(root)) {
+                    long sessions = existingDirs.filter(Files::isDirectory).count();
+                    if (sessions >= 20) {
+                        throw new IllegalArgumentException("同时进行的上传会话过多，请稍后重试");
+                    }
+                }
                 Path dir = root.resolve(id);
                 Files.createDirectories(dir);
                 try {
@@ -319,7 +327,6 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     // 非 POSIX 文件系统忽略
                 }
                 Files.writeString(dir.resolve("meta.txt"), String.valueOf(total), StandardCharsets.UTF_8);
-                cleanupOldBodyUploads(root, dir);
                 return new ChunkInitView(id);
             }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view))
@@ -1197,11 +1204,14 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 .flatMap(pair -> {
                     var next = (GoodnightSetting.BasicConfig) pair[0];
                     var old = (GoodnightSetting.BasicConfig) pair[1];
-                    if (next.getConsoleCode() != null && old.getConsoleCode() != null
-                        && !next.getConsoleCode().equals(old.getConsoleCode())) {
-                        GoodnightConsoleEndpoint.revokeAllSessions();
-                    }
-                    return settingStore.save(next);
+                    var codeChanged = next.getConsoleCode() != null && old.getConsoleCode() != null
+                        && !next.getConsoleCode().equals(old.getConsoleCode());
+                    return settingStore.save(next)
+                        .doOnSuccess(saved -> {
+                            if (codeChanged) {
+                                GoodnightConsoleEndpoint.revokeAllSessions();
+                            }
+                        });
                 }))
             .flatMap(cfg -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new OkView(true)))

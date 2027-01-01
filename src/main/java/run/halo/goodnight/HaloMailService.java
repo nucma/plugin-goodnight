@@ -194,6 +194,7 @@ public class HaloMailService {
                                String to, String subject, String htmlBody, boolean large) throws Exception {
         var props = new Properties();
         props.put("mail.smtp.auth", "true");
+        SmtpMailService.validateSmtpEndpoint(host, port);
         props.put("mail.smtp.host", host);
         props.put("mail.smtp.port", String.valueOf(port));
         props.put("mail.smtp.connectiontimeout", large ? "15000" : "10000");
@@ -205,6 +206,7 @@ public class HaloMailService {
             props.put("mail.smtp.socketFactory.port", String.valueOf(port));
         } else if ("TLS".equalsIgnoreCase(encryption)) {
             props.put("mail.smtp.starttls.enable", "true");
+            props.put("mail.smtp.starttls.required", "true");
         }
 
         var session = Session.getInstance(props, new Authenticator() {

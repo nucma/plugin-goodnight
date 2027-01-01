@@ -154,19 +154,22 @@ public class SmtpMailService {
     private void doSendWithPluginLoader(GoodnightSetting.MailAccount account, String to,
                                         String subject, String htmlBody, boolean large) throws Exception {
         var props = new Properties();
+        String smtpHost = account.getHost() == null ? "" : account.getHost().trim();
+        int smtpPort = account.getPort();
+        validateSmtpEndpoint(smtpHost, smtpPort);
         props.put("mail.smtp.auth", "true");
-        props.put("mail.smtp.host", account.getHost().trim());
-        props.put("mail.smtp.port", String.valueOf(account.getPort()));
+        props.put("mail.smtp.host", smtpHost);
+        props.put("mail.smtp.port", String.valueOf(smtpPort));
         props.put("mail.smtp.connectiontimeout", "10000");
         props.put("mail.smtp.timeout", large ? "60000" : "10000");
         props.put("mail.smtp.writetimeout", large ? "60000" : "10000");
         if (account.isSsl()) {
             props.put("mail.smtp.ssl.enable", "true");
             props.put("mail.smtp.socketFactory.class", "javax.net.ssl.SSLSocketFactory");
-            props.put("mail.smtp.socketFactory.port", String.valueOf(account.getPort()));
-        } else if (account.getPort() == 587) {
+            props.put("mail.smtp.socketFactory.port", String.valueOf(smtpPort));
+        } else {
+            // 非 SSL 明文连接一律强制 STARTTLS 升级，防止被降级为明文
             props.put("mail.smtp.starttls.enable", "true");
-            // 强制 STARTTLS 升级成功后再发信，防止明文降级（服务器不支持 STARTTLS 时直接失败）
             props.put("mail.smtp.starttls.required", "true");
         }
         // QQ 邮箱要求 HELO 与账号域名一致时可开启；一般无需，留默认。
@@ -225,4 +228,35 @@ public class SmtpMailService {
             + "<p>收到这封邮件，说明当前发信邮箱配置正确。</p></div>";
         return sendOne(to, "晚安计划 · 发信测试", html, school);
     }
+    /** SMTP 目标校验：拒绝空主机、非法端口与指向本机/内网/链路本地的目标（防 SSRF）。 */
+    static void validateSmtpEndpoint(String host, int port) {
+        if (host == null || host.isBlank() || port < 1 || port > 65535) {
+            throw new IllegalArgumentException("SMTP 服务器地址或端口无效");
+        }
+        // 仅供自动化测试连接本地假 SMTP（127.0.0.1）；生产不设置该属性，默认拦截回环/内网地址。
+        if (Boolean.getBoolean("nucma.mail.allowLoopbackForTests")) {
+            return;
+        }
+        String lower = host.toLowerCase(java.util.Locale.ROOT).trim();
+        if (lower.equals("localhost") || lower.endsWith(".localhost") || lower.endsWith(".local")
+            || lower.equals("[::1]") || lower.equals("::1")) {
+            throw new IllegalArgumentException("不允许使用本机或内网 SMTP 地址");
+        }
+        try {
+            for (var address : java.net.InetAddress.getAllByName(host)) {
+                if (address.isAnyLocalAddress() || address.isLoopbackAddress()
+                    || address.isLinkLocalAddress() || address.isSiteLocalAddress()
+                    || address.isMulticastAddress()) {
+                    throw new IllegalArgumentException("不允许使用本机或内网 SMTP 地址");
+                }
+                byte[] raw = address.getAddress();
+                if (raw.length == 16 && (raw[0] & 0xfe) == 0xfc) {
+                    throw new IllegalArgumentException("不允许使用内网 SMTP 地址");
+                }
+            }
+        } catch (java.net.UnknownHostException e) {
+            throw new IllegalArgumentException("无法解析 SMTP 服务器地址");
+        }
+    }
+
 }
