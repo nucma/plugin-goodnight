@@ -2396,6 +2396,7 @@ function buildSelfDrawSlot() {
 /* ---------- 想抽自己的？：邮箱匹配报名信息 → 跳拆包台拆自己的卡（不占每日额度） ---------- */
 let selfMailModal = null;
 let selfMailInput = null;
+let selfMailCodeInput = null;
 let selfMailMsg = null;
 let selfMailSubmitBtn = null;
 let selfMailQuerying = false;
@@ -2414,6 +2415,11 @@ function ensureSelfMailModal() {
       '<form class="self-mail-form" novalidate>' +
         '<label class="self-mail-label" for="selfMailEmailInput">报名邮箱</label>' +
         '<input class="self-mail-input" id="selfMailEmailInput" type="email" inputmode="email" autocomplete="email" placeholder="请输入报名时填写的邮箱">' +
+        '<label class="self-mail-label" for="selfMailCodeInput">邮箱验证码（证明邮箱所有权）</label>' +
+        '<div class="self-mail-code-row">' +
+          '<input class="self-mail-input" id="selfMailCodeInput" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="6 位验证码">' +
+          '<button type="button" class="self-mail-btn secondary" id="selfMailSendCodeBtn">获取验证码</button>' +
+        '</div>' +
         '<p class="self-mail-msg" aria-live="polite"></p>' +
         '<div class="self-mail-actions">' +
           '<button type="button" class="self-mail-btn secondary">取消</button>' +
@@ -2424,8 +2430,10 @@ function ensureSelfMailModal() {
   document.body.append(wrap);
   selfMailModal = wrap;
   selfMailInput = wrap.querySelector('#selfMailEmailInput');
+  selfMailCodeInput = wrap.querySelector('#selfMailCodeInput');
   selfMailMsg = wrap.querySelector('.self-mail-msg');
   selfMailSubmitBtn = wrap.querySelector('button[type="submit"]');
+  wrap.querySelector('#selfMailSendCodeBtn').addEventListener('click', sendSelfMailCode);
 
   wrap.addEventListener('click', (e) => {
     if (e.target === wrap || e.target.closest('.self-mail-close') || e.target.closest('.self-mail-btn.secondary')) {
@@ -2458,6 +2466,39 @@ function closeSelfMailModal() {
   if (selfMailModal) selfMailModal.hidden = true;
 }
 
+async function sendSelfMailCode() {
+  const email = (selfMailInput.value || '').trim();
+  if (!email || !email.includes('@')) {
+    selfMailMsg.textContent = '请先输入有效的报名邮箱';
+    selfMailMsg.className = 'self-mail-msg is-error';
+    selfMailInput.focus();
+    return;
+  }
+  selfMailMsg.textContent = '正在发送验证码…';
+  selfMailMsg.className = 'self-mail-msg is-loading';
+  try {
+    const url = new URL('/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/signups/mine/send-code', location.origin);
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      body: JSON.stringify({ email }),
+      cache: 'no-store',
+    });
+    const data = res.ok ? await res.json() : null;
+    if (data && data.ok === false && data.reason) {
+      selfMailMsg.textContent = data.message || '验证码发送失败';
+      selfMailMsg.className = 'self-mail-msg is-error';
+      return;
+    }
+    selfMailMsg.textContent = res.ok ? '验证码已发送到报名邮箱，请在 10 分钟内填写' : '验证码发送失败，请稍后再试';
+    selfMailMsg.className = res.ok ? 'self-mail-msg' : 'self-mail-msg is-error';
+    if (res.ok && selfMailCodeInput) selfMailCodeInput.focus();
+  } catch (err) {
+    selfMailMsg.textContent = '验证码发送失败，请稍后再试';
+    selfMailMsg.className = 'self-mail-msg is-error';
+  }
+}
+
 async function submitSelfMail() {
   if (selfMailQuerying) return;
   const email = (selfMailInput.value || '').trim();
@@ -2467,16 +2508,23 @@ async function submitSelfMail() {
     selfMailInput.focus();
     return;
   }
+  const code = (selfMailCodeInput && selfMailCodeInput.value || '').trim();
+  if (!/^\d{6}$/.test(code)) {
+    selfMailMsg.textContent = '请先获取并填写 6 位邮箱验证码';
+    selfMailMsg.className = 'self-mail-msg is-error';
+    if (selfMailCodeInput) selfMailCodeInput.focus();
+    return;
+  }
   selfMailQuerying = true;
   selfMailSubmitBtn.disabled = true;
-  selfMailMsg.textContent = '正在查询报名信息…';
+  selfMailMsg.textContent = '正在验证邮箱并查询报名信息…';
   selfMailMsg.className = 'self-mail-msg is-loading';
   try {
     const url = new URL('/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/my-card', location.origin);
     const res = await fetch(url, {
       method: 'POST',
       headers: { accept: 'application/json', 'content-type': 'application/json' },
-      body: JSON.stringify({ email }),
+      body: JSON.stringify({ email, code }),
       cache: 'no-store',
     });
     const data = res.ok ? await res.json() : null;
@@ -2488,7 +2536,9 @@ async function submitSelfMail() {
       startOwnCardDraw(def);
       return;
     }
-    selfMailMsg.textContent = res.ok ? SELF_DRAW_NOT_FOUND : '查询失败，请稍后再试';
+    selfMailMsg.textContent = data && data.error === 'invalid_code'
+      ? '验证码错误或已过期，请重新获取'
+      : (res.ok ? SELF_DRAW_NOT_FOUND : '查询失败，请稍后再试');
     selfMailMsg.className = 'self-mail-msg is-error';
   } catch (err) {
     selfMailMsg.textContent = '查询失败，请稍后再试';

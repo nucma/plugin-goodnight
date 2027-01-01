@@ -70,6 +70,8 @@ public class GoodnightSetting {
         /* ---------- 独立 SMTP 发信（不依赖 Halo 邮件插件） ---------- */
         /** 是否使用独立 SMTP 账号发信；false 时回退 Halo 通知中心。 */
         private boolean smtpEnabled = false;
+        /** 显式授权的内网 SMTP 主机白名单（逗号分隔，精确主机名或 *.suffix）；命中时仍固定已校验 IP。 */
+        private String allowedSmtpHosts = "";
         /** 发信邮箱账号列表（多个校墙各自 QQ 邮箱）。 */
         private List<MailAccount> mailAccounts = new ArrayList<>();
         /** 未指定账号校墙时使用的默认发信账号 id；留空用第一个启用账号。 */
@@ -191,6 +193,9 @@ public class GoodnightSetting {
         }
         if (cfg.getSiteBaseUrl() == null) {
             cfg.setSiteBaseUrl("");
+        }
+        if (cfg.getAllowedSmtpHosts() == null) {
+            cfg.setAllowedSmtpHosts("");
         }
         return cfg;
     }

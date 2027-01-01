@@ -25,9 +25,11 @@ public class GoodnightPlugin extends BasePlugin {
     private final run.halo.cardflip.CardFlipSettingsMigration cardFlipSettingsMigration;
     private final GoodnightResendService resendService;
     private final GoodnightCronGuard cronGuard;
+    private final run.halo.cardflip.CardFlipDrawStore cardFlipDrawStore;
     /** 启动时异步任务的句柄，stop 时必须取消，避免停用后仍写库/发信。 */
     private volatile reactor.core.Disposable migrationTask;
     private volatile reactor.core.Disposable bodyMigrationTask;
+    private volatile reactor.core.Disposable pruneDrawShardsTask;
 
     public GoodnightPlugin(PluginContext pluginContext, SchemeManager schemeManager,
                            run.halo.app.extension.ReactiveExtensionClient extensionClient,
@@ -35,7 +37,8 @@ public class GoodnightPlugin extends BasePlugin {
                            MailboxCleanupService mailboxCleanupService,
                            run.halo.cardflip.CardFlipSettingsMigration cardFlipSettingsMigration,
                            GoodnightResendService resendService,
-                           GoodnightCronGuard cronGuard) {
+                           GoodnightCronGuard cronGuard,
+                           run.halo.cardflip.CardFlipDrawStore cardFlipDrawStore) {
         super(pluginContext);
         this.schemeManager = schemeManager;
         this.extensionClient = extensionClient;
@@ -44,6 +47,7 @@ public class GoodnightPlugin extends BasePlugin {
         this.cardFlipSettingsMigration = cardFlipSettingsMigration;
         this.resendService = resendService;
         this.cronGuard = cronGuard;
+        this.cardFlipDrawStore = cardFlipDrawStore;
     }
 
     @Override
@@ -58,6 +62,11 @@ public class GoodnightPlugin extends BasePlugin {
                 .indexFunc(signup -> signup.getSpec() == null ? null : trimToNull(signup.getSpec().getSchool())));
             indexSpecs.add(IndexSpecs.<Signup, String>single("spec.deviceId", String.class)
                 .indexFunc(signup -> signup.getSpec() == null ? null : trimToNull(signup.getSpec().getDeviceId())));
+            // 定向联想与服务端搜索按校墙/昵称索引前缀查，避免全表扫描（HALO-025/291）
+            indexSpecs.add(IndexSpecs.<Signup, String>single("spec.wall", String.class)
+                .indexFunc(signup -> signup.getSpec() == null ? null : trimToNull(signup.getSpec().getWall())));
+            indexSpecs.add(IndexSpecs.<Signup, String>single("spec.nickname", String.class)
+                .indexFunc(signup -> signup.getSpec() == null ? null : trimToNull(signup.getSpec().getNickname())));
         });
         // 旧定时任务配置模型（单例资源，独立发信台兼容用）。
         schemeManager.register(GoodnightSchedule.class);
@@ -79,6 +88,8 @@ public class GoodnightPlugin extends BasePlugin {
                 .indexFunc(r -> r.getSpec() == null ? null : trimToNull(r.getSpec().getEmail())));
             indexSpecs.add(IndexSpecs.<SendRecord, String>single("spec.sentAt", String.class)
                 .indexFunc(r -> r.getSpec() == null ? null : trimToNull(r.getSpec().getSentAt())));
+            indexSpecs.add(IndexSpecs.<SendRecord, Boolean>single("spec.success", Boolean.class)
+                .indexFunc(r -> r.getSpec() == null ? null : r.getSpec().isSuccess()));
         });
         // 活动评价：独立评价子系统，按星级/最喜爱夜晚/意愿/提交日期建索引供分析筛选。
         schemeManager.register(Evaluation.class, indexSpecs -> {
@@ -110,6 +121,19 @@ public class GoodnightPlugin extends BasePlugin {
         migrateOversizedLetterBodies();
         // 发信邮箱容量自动清理：每 6 小时检查一次，超 900MB 时彻底删除已删除/垃圾箱与已发送直到 200MB 以下。
         mailboxCleanupService.start();
+        // 抽卡按日配额分片过期清理（HALO-147/285）：启动 2 分钟后首次执行，之后每天一次。
+        var previousPruneTask = pruneDrawShardsTask;
+        if (previousPruneTask != null && !previousPruneTask.isDisposed()) {
+            previousPruneTask.dispose();
+        }
+        pruneDrawShardsTask = reactor.core.publisher.Flux
+            .interval(java.time.Duration.ofMinutes(2), java.time.Duration.ofDays(1))
+            .concatMap(ignored -> cardFlipDrawStore.pruneExpiredShards()
+                .onErrorResume(err -> {
+                    log.warn("抽卡过期配额分片清理失败（不影响抽卡）: {}", err.toString());
+                    return reactor.core.publisher.Mono.empty();
+                }))
+            .subscribe();
     }
 
     /**
@@ -153,6 +177,9 @@ public class GoodnightPlugin extends BasePlugin {
         var b = bodyMigrationTask;
         bodyMigrationTask = null;
         if (b != null && !b.isDisposed()) b.dispose();
+        var p = pruneDrawShardsTask;
+        pruneDrawShardsTask = null;
+        if (p != null && !p.isDisposed()) p.dispose();
         try {
             resendService.shutdown();
         } catch (Exception e) {

@@ -90,6 +90,8 @@ public class MailboxCleanupService {
     static final Duration CHECK_INTERVAL = Duration.ofHours(6);
     /** 单个账号一次检查超时（连接 + 删除都在内）。 */
     static final Duration ACCOUNT_TIMEOUT = Duration.ofMinutes(5);
+    /** 账号锁等待上限：僵尸 IMAP 任务持锁时后续请求明确报错，不无限排队（HALO-142）。 */
+    static final long ACCOUNT_LOCK_WAIT_MS = 20_000L;
     /** 每批删除多少封后执行一次 EXPUNGE。 */
     static final int DELETE_BATCH = 50;
     /** 单次检查单个账号最多彻底删除多少封，防止异常情况下无限删。 */
@@ -116,8 +118,8 @@ public class MailboxCleanupService {
     }
 
     private final Map<String, SendTracker> trackers = new ConcurrentHashMap<>();
-    /** 每个账号一把锁：定时检查、手动清理、发信期清理可能同时触发，串行访问同一账号。 */
-    private final Map<String, Object> accountLocks = new ConcurrentHashMap<>();
+    /** 每个账号一把可中断/可超时的锁：定时检查、手动清理、发信期清理串行访问同一账号（HALO-142）。 */
+    private final Map<String, java.util.concurrent.locks.ReentrantLock> accountLocks = new ConcurrentHashMap<>();
 
     /** 单个邮箱的容量与清理状态（返回给后台展示）。 */
     public record AccountStatus(
@@ -701,12 +703,15 @@ public class MailboxCleanupService {
                     return callWithPluginLoader(() -> {
                         var key = accountKey(acc);
                         activeKey.set(key);
-                        synchronized (lockFor(key)) {
+                        lockAccount(key, cancelled);
+                        try {
                             if (cancelled != null && cancelled.get()) {
                                 return errorDeleteResult(acc.getId(), keys == null ? 0 : keys.size(),
                                     new java.util.concurrent.TimeoutException("自选删除已超时取消"));
                             }
                             return deleteSelectedInner(acc, keys, -1, null, cancelled);
+                        } finally {
+                            lockFor(key).unlock();
                         }
                     });
                 } catch (Throwable error) {
@@ -730,8 +735,12 @@ public class MailboxCleanupService {
                                            int portOverride, Boolean sslOverride) {
         try {
             return callWithPluginLoader(() -> {
-                synchronized (lockFor(accountKey(acc))) {
+                var key = accountKey(acc);
+                lockAccount(key, null);
+                try {
                     return deleteSelectedInner(acc, keys, portOverride, sslOverride, null);
+                } finally {
+                    lockFor(key).unlock();
                 }
             });
         } catch (Throwable error) {
@@ -1208,7 +1217,18 @@ public class MailboxCleanupService {
         var key = accountKey(account);
         var tracker = trackers.computeIfAbsent(key, k -> new SendTracker());
         long nowMs = System.currentTimeMillis();
-        synchronized (lockFor(key)) {
+        try {
+            lockAccount(key, cancelled);
+        } catch (java.util.concurrent.TimeoutException e) {
+            // 账号锁被僵尸 IMAP 任务长期占用：本次跳过清理并退避，绝不阻塞发信线程
+            log.warn("发信前邮箱容量检查未获取到账号锁（{} / {}）: {}",
+                displayLabel(account), maskEmail(account.getUsername()), e.getMessage());
+            tracker.known = false;
+            tracker.lastSendAt = nowMs;
+            tracker.failBackoffUntil = nowMs + SEND_FAIL_BACKOFF_MS;
+            return;
+        }
+        try {
             if (nowMs < tracker.failBackoffUntil) {
                 return;
             }
@@ -1234,6 +1254,8 @@ public class MailboxCleanupService {
                 tracker.lastSendAt = nowMs;
                 tracker.failBackoffUntil = nowMs + SEND_FAIL_BACKOFF_MS;
             }
+        } finally {
+            lockFor(key).unlock();
         }
     }
 
@@ -1242,9 +1264,14 @@ public class MailboxCleanupService {
         if (account == null || estimatedBytes < MAIL_TRACK_MIN_BYTES) {
             return;
         }
-        var tracker = trackers.computeIfAbsent(accountKey(account), k -> new SendTracker());
+        var key = accountKey(account);
+        var tracker = trackers.computeIfAbsent(key, k -> new SendTracker());
         long nowMs = System.currentTimeMillis();
-        synchronized (lockFor(accountKey(account))) {
+        // noteSent 在发信热路径调用：拿不到锁直接跳过估算，绝不让发信线程排队等待 IMAP 锁
+        if (!lockFor(key).tryLock()) {
+            return;
+        }
+        try {
             if (!tracker.known || nowMs - tracker.lastSendAt > SEND_TRACK_TTL_MS) {
                 // 期间没有读过配额，不凭旧值估算；下次发信前会重新读取
                 tracker.known = false;
@@ -1253,11 +1280,37 @@ public class MailboxCleanupService {
             }
             tracker.estimatedUsed += estimatedBytes;
             tracker.lastSendAt = nowMs;
+        } finally {
+            lockFor(key).unlock();
         }
     }
 
-    private Object lockFor(String key) {
-        return accountLocks.computeIfAbsent(key, k -> new Object());
+    java.util.concurrent.locks.ReentrantLock lockFor(String key) {
+        return accountLocks.computeIfAbsent(key, k -> new java.util.concurrent.locks.ReentrantLock());
+    }
+
+    /** 带超时的账号锁获取：拿不到锁明确报 TimeoutException，不产生长期排队与僵尸线程（HALO-142）。 */
+    void lockAccount(String key, java.util.concurrent.atomic.AtomicBoolean cancelled)
+        throws java.util.concurrent.TimeoutException {
+        lockAccount(key, cancelled, ACCOUNT_LOCK_WAIT_MS);
+    }
+
+    void lockAccount(String key, java.util.concurrent.atomic.AtomicBoolean cancelled, long waitMs)
+        throws java.util.concurrent.TimeoutException {
+        if (cancelled != null && cancelled.get()) {
+            throw new java.util.concurrent.TimeoutException("账号任务已超时取消，放弃等待锁");
+        }
+        var lock = lockFor(key);
+        try {
+            if (!lock.tryLock(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                if (cancelled != null) cancelled.set(true);
+                throw new java.util.concurrent.TimeoutException(
+                    "等待账号锁超过 " + (waitMs / 1000) + " 秒，前一个 IMAP 任务可能仍在阻塞");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new java.util.concurrent.TimeoutException("等待账号锁被中断");
+        }
     }
 
     // ===== 连接与检查 =====
@@ -1274,7 +1327,15 @@ public class MailboxCleanupService {
 
     private AccountStatus checkAndClean(GoodnightSetting.MailAccount account, int kind, long sendBytes,
                                         java.util.concurrent.atomic.AtomicBoolean cancelled) {
-        synchronized (lockFor(accountKey(account))) {
+        var key = accountKey(account);
+        try {
+            lockAccount(key, cancelled);
+        } catch (java.util.concurrent.TimeoutException e) {
+            log.warn("邮箱容量检查未获取到账号锁（{} / {}）: {}",
+                displayLabel(account), maskEmail(account.getUsername()), e.getMessage());
+            return failedStatus(account, e);
+        }
+        try {
             // jakarta.mail 的 ServiceLoader 按线程 TCCL 查找 StreamProvider / 协议 Provider。
             // 在 boundedElastic 或定时线程上默认 TCCL 指向 Halo 主程序类加载器，会加载到主程序
             // （或其他插件）里的 angus-mail 实现，与插件自己的 Session/Store 类型不一致，导致
@@ -1292,6 +1353,8 @@ public class MailboxCleanupService {
             var status = holder.get();
             return status != null ? status : failedStatus(account,
                 new IllegalStateException("邮箱容量检查未返回状态"));
+        } finally {
+            lockFor(key).unlock();
         }
     }
 
@@ -1858,6 +1921,9 @@ public class MailboxCleanupService {
      * 只匹配标准名（含末段，如 INBOX/Deleted Messages），避免误删用户自建的相似名称文件夹。
      */
     static boolean isTrashOrJunkName(String rawName) {
+        if (!allowedNameFallbackRoot(rawName)) {
+            return false;
+        }
         return switch (leafName(rawName)) {
             case "trash", "trash messages", "deleted", "deleted messages", "deleted items",
                  "junk", "junk mail", "junk e-mail", "spam",
@@ -1868,10 +1934,27 @@ public class MailboxCleanupService {
 
     /** 按文件夹名识别「已发送」（只匹配标准已发送名，绝不匹配收件箱、草稿箱或自建 sent 前缀文件夹）。 */
     static boolean isSentName(String rawName) {
+        if (!allowedNameFallbackRoot(rawName)) {
+            return false;
+        }
         return switch (leafName(rawName)) {
             case "sent", "sent messages", "sent items", "sent mail", "已发送", "已发送邮件" -> true;
             default -> false;
         };
+    }
+
+    /**
+     * 无 SPECIAL-USE 时的名称兜底只允许标准根路径（顶层、INBOX、[Gmail]），
+     * 防止用户自建的「项目/Trash」「归档/Sent」被误判为可自动清理文件夹（HALO-143）。
+     */
+    private static boolean allowedNameFallbackRoot(String rawName) {
+        if (rawName == null) {
+            return false;
+        }
+        var s = rawName.trim().toLowerCase(Locale.ROOT);
+        var slash = s.indexOf('/');
+        var parent = slash < 0 ? "" : s.substring(0, slash).trim();
+        return parent.isEmpty() || parent.equals("inbox") || parent.equals("[gmail]");
     }
 
     /** 取层级路径的最后一段小写名：处理 INBOX/已发送、[Gmail]/Trash、INBOX.Sent Messages。 */

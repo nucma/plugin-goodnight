@@ -1,6 +1,5 @@
 package run.halo.goodnight;
 
-import java.util.Locale;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.support.CronExpression;
@@ -29,20 +28,26 @@ public class GoodnightCronGuard {
         this.client = client;
     }
 
-    /** 后台保存 cron 时记录备份（sendAt 模式清空 cron 时不备份，避免恢复已废弃的 cron）。 */
+    /** 后台保存 cron 时记录备份；改回默认 cron 或 sendAt 模式时清除备份，避免旧备份重启复活（HALO-288）。 */
     public void backup(String cron) {
-        if (cron == null || cron.isBlank() || !CronExpression.isValidExpression(cron)) {
+        var trimmed = safeTrim(cron);
+        boolean isDefault = DEFAULT_CRON.equals(trimmed);
+        if (!isDefault && (trimmed.isEmpty() || !CronExpression.isValidExpression(trimmed))) {
             return;
         }
         try {
             var cm = fetchOrCreate();
             var data = cm.getData() == null
                 ? new java.util.HashMap<String, String>() : new java.util.HashMap<>(cm.getData());
-            data.put(CRON_KEY, cron.trim());
+            if (isDefault) {
+                data.remove(CRON_KEY);
+            } else {
+                data.put(CRON_KEY, trimmed);
+            }
             cm.setData(data);
             client.update(cm);
         } catch (Exception e) {
-            log.warn("备份用户自定义 cron 失败（不影响保存）: {}", e.toString());
+            log.warn("更新用户自定义 cron 备份失败（不影响保存）: {}", e.toString());
         }
     }
 
@@ -104,7 +109,8 @@ public class GoodnightCronGuard {
         }
     }
 
-    private static String safeTrim(String value) {
-        return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
+    /** 只规范化首尾与连续空白，保留 MON/JAN 等月份/星期名称的大小写（HALO-288）。 */
+    static String safeTrim(String value) {
+        return value == null ? "" : value.trim().replaceAll("\\s+", " ");
     }
 }

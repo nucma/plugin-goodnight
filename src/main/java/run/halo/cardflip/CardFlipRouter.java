@@ -23,6 +23,7 @@ import run.halo.app.extension.AbstractExtension;
 import run.halo.app.extension.GVK;
 import run.halo.app.extension.ListOptions;
 import run.halo.app.extension.ReactiveExtensionClient;
+import run.halo.goodnight.VerificationCodeService;
 import static run.halo.app.extension.index.query.Queries.equal;
 
 /**
@@ -86,21 +87,33 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             count++;
             return true;
         }
+
+        long activeUntil() {
+            return start + 60_000L;
+        }
     }
 
     private final ReactiveExtensionClient client;
     private final CardFlipSetting setting;
     private final CardFlipDrawStore drawStore;
     private final CardFlipStatsStore statsStore;
+    private final VerificationCodeService codeService;
 
     private final RouterFunction<ServerResponse> delegate;
 
+    /** 测试用构造（不启用邮箱验证码 Proof）。 */
     public CardFlipRouter(ReactiveExtensionClient client, CardFlipSetting setting, CardFlipDrawStore drawStore,
                           CardFlipStatsStore statsStore) {
+        this(client, setting, drawStore, statsStore, null);
+    }
+
+    public CardFlipRouter(ReactiveExtensionClient client, CardFlipSetting setting, CardFlipDrawStore drawStore,
+                          CardFlipStatsStore statsStore, VerificationCodeService codeService) {
         this.client = client;
         this.setting = setting;
         this.drawStore = drawStore;
         this.statsStore = statsStore;
+        this.codeService = codeService;
         this.delegate = RouterFunctions.route()
             .GET(PREFIX + "/api/cards", this::cards)
             .GET(PREFIX + "/api/state", this::state)
@@ -182,20 +195,23 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
     /** 返回抽卡规则 + 当天已用次数 + 已抽卡片 id（供前端按钮置灰与去重）+ 前台文案。 */
     private Mono<ServerResponse> state(ServerRequest request) {
         var identity = identityOf(request);
-        return Mono.zip(setting.get(), setting.copy(), drawStore.drawnToday(identity))
+        return Mono.zip(setting.get(), setting.copy(), drawStore.drawnToday(identity),
+                drawStore.usedToday(identity))
             .flatMap(tuple -> {
                 var cfg = tuple.getT1();
                 var copy = tuple.getT2();
                 var drawn = tuple.getT3();
+                // 剩余次数按独立 q| 计数，明细截断/身份淘汰不再让剩余回满（HALO-284）
+                int usedToday = tuple.getT4();
                 var body = new LinkedHashMap<String, Object>();
                 body.put("dailyDrawLimit", cfg.getDailyDrawLimit());
                 body.put("allowDuplicates", cfg.isAllowDuplicates());
                 body.put("allowResetArchive", cfg.isAllowResetArchive());
                 body.put("quotaExhaustedMessage", cfg.getQuotaExhaustedMessage());
-                body.put("usedToday", drawn.size());
+                body.put("usedToday", usedToday);
                 body.put("drawnIds", drawn);
                 body.put("remaining", cfg.getDailyDrawLimit() <= 0 ? -1
-                    : Math.max(0, cfg.getDailyDrawLimit() - drawn.size()));
+                    : Math.max(0, cfg.getDailyDrawLimit() - usedToday));
                 var copyBody = new LinkedHashMap<String, Object>();
                 copyBody.put("tearHint", copy.getTearHint());
                 copyBody.put("hintEnter", copy.getHintEnter());
@@ -256,9 +272,9 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                                 cfg.getDailyDrawLimit(), cfg.isAllowDuplicates())
                             .flatMap(result -> {
                                 var resp = new LinkedHashMap<String, Object>();
-                                resp.put("usedToday", result.drawn().size());
+                                resp.put("usedToday", result.usedToday());
                                 resp.put("remaining", cfg.getDailyDrawLimit() <= 0 ? -1
-                                    : Math.max(0, cfg.getDailyDrawLimit() - result.drawn().size()));
+                                    : Math.max(0, cfg.getDailyDrawLimit() - result.usedToday()));
                                 resp.put("allowDuplicates", cfg.isAllowDuplicates());
                                 if (result.quotaExhausted()) {
                                     resp.put("ok", false);
@@ -327,6 +343,17 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                 if (!rateAllowed("my-card-email:" + normalized, 3)) {
                     return jsonResponse(Map.of("found", false, "error", "rate_limited"));
                 }
+                // 邮箱所有权证明：必须持报名邮箱收到的一次性验证码，杜绝匿名枚举查他人卡（HALO-243）
+                var rawCode = body.get("code");
+                var code = rawCode == null ? "" : rawCode.toString().trim();
+                if (codeService != null) {
+                    if (code.isEmpty()) {
+                        return jsonResponse(Map.of("found", false, "error", "code_required"));
+                    }
+                    if (!codeService.verify(normalized, code, ip)) {
+                        return jsonResponse(Map.of("found", false, "error", "invalid_code"));
+                    }
+                }
                 var options = ListOptions.builder()
                     .andQuery(equal("spec.email", normalized))
                     .build();
@@ -334,7 +361,8 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                     .collectList()
                     .defaultIfEmpty(List.of())
                     .flatMap(signups -> {
-                        var rows = buildExchangeCards(signups, true);
+                        // 本人查卡仅按「已发送」匹配本人卡，不经公开卡的同意过滤（HALO-293）
+                        var rows = buildExchangeCards(signups, true, false);
                         Map<String, Object> matched = null;
                         for (var signup : signups) {
                             var spec = signup.getSpec();
@@ -397,20 +425,15 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
     }
 
     private boolean rateAllowed(String key, int limit) {
+        long now = System.currentTimeMillis();
         if (rateWindows.size() > 2000) {
-            long now = System.currentTimeMillis();
+            // 只淘汰窗口已过期的条目：绝不清空或淘汰仍在活跃窗口内的邮箱/ IP 限流计数（HALO-243）
             rateWindows.entrySet().removeIf(e -> e.getValue() == null
-                || now - e.getValue().lastUsed > 60_000L);
-            // 表满只淘汰最旧条目，不清空整表（清表会顺带把仍在窗口内的限流计数一起放掉）
-            int excess = rateWindows.size() - 1500;
-            if (excess > 0) {
-                var evict = rateWindows.entrySet().stream()
-                    .sorted(java.util.Comparator.comparingLong(e -> e.getValue().lastUsed))
-                    .limit(excess)
-                    .map(Map.Entry::getKey)
-                    .toList();
-                evict.forEach(rateWindows::remove);
-            }
+                || now >= e.getValue().activeUntil());
+        }
+        if (!rateWindows.containsKey(key) && rateWindows.size() >= 4000) {
+            // 全为活跃窗口且容量已满：fail-closed 拒绝新 key，避免淘汰活跃邮箱限流后重置额度
+            return false;
         }
         return rateWindows.computeIfAbsent(key, ignored -> new RateWindow()).tryAcquire(limit);
     }
@@ -428,7 +451,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             .defaultIfEmpty(List.of())
             .map(signups -> {
                 var ids = new ArrayList<String>();
-                for (var row : buildExchangeCards(signups, false)) {
+                for (var row : buildExchangeCards(signups, false, true)) {
                     ids.add(String.valueOf(row.get("id")));
                 }
                 return ids;
@@ -455,7 +478,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
     }
 
     private Map<String, Object> assemble(long letterCount, List<SignupView> signups) {
-        var cards = buildExchangeCards(signups, false);
+        var cards = buildExchangeCards(signups, false, true);
         var body = new LinkedHashMap<String, Object>();
         body.put("source", "PluginGoodnight (read-only)");
         body.put("letterTasks", letterCount);
@@ -509,7 +532,9 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         return list;
     }
 
-    private List<Map<String, Object>> buildExchangeCards(List<SignupView> signups, boolean includeInternalCode) {
+    private List<Map<String, Object>> buildExchangeCards(List<SignupView> signups,
+                                                         boolean includeInternalCode,
+                                                         boolean requireConsent) {
         var cards = new ArrayList<Map<String, Object>>();
         var exchangeSeq = new int[] {0, 0};
         for (var signup : sortedSignups(signups)) {
@@ -521,8 +546,9 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             if (!"SENT".equals(status)) {
                 continue;
             }
-            // 只有报名时明示同意（exchangeSelected=true）才进入公开卡池；存量 null 默认未同意（HALO-236/138）
-            if (!Boolean.TRUE.equals(spec.getExchangeSelected())) {
+            // 公开卡池只有明示同意（exchangeSelected=true）才收录；存量 null 默认未同意（HALO-236/138）。
+            // 本人查卡（requireConsent=false）不受此过滤影响（HALO-293）。
+            if (requireConsent && !Boolean.TRUE.equals(spec.getExchangeSelected())) {
                 continue;
             }
             var idx = exchangeSeq[0] + exchangeSeq[1];

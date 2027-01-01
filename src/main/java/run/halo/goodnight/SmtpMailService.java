@@ -59,7 +59,10 @@ public class SmtpMailService {
 
     /** 当前是否配置了可用的独立 SMTP 账号。 */
     public Mono<Boolean> isAvailable() {
-        return setting.get().map(cfg -> cfg.isSmtpEnabled() && !usableAccounts(cfg.getMailAccounts()).isEmpty());
+        return setting.get().map(cfg -> {
+            configureAllowedSmtpHosts(cfg.getAllowedSmtpHosts());
+            return cfg.isSmtpEnabled() && !usableAccounts(cfg.getMailAccounts()).isEmpty();
+        });
     }
 
     /**
@@ -73,6 +76,7 @@ public class SmtpMailService {
      */
     public Mono<MailOutcome> sendOne(String to, String subject, String htmlBody, String school) {
         return setting.get().flatMap(cfg -> {
+            configureAllowedSmtpHosts(cfg.getAllowedSmtpHosts());
             var accounts = usableAccounts(cfg.getMailAccounts());
             if (!cfg.isSmtpEnabled() || accounts.isEmpty()) {
                 return Mono.just(MailOutcome.NOT_CONFIGURED);
@@ -266,27 +270,86 @@ public class SmtpMailService {
         return thread;
     });
 
+    /** 设置页维护的白名单（与系统属性合并生效，纯内存镜像，随每次读取配置刷新）。 */
+    private static volatile String configuredAllowedSmtpHosts = "";
+
+    /** 由设置读取路径调用，把设置页 white list 同步到端点校验。 */
+    static void configureAllowedSmtpHosts(String hosts) {
+        configuredAllowedSmtpHosts = hosts == null ? "" : hosts;
+    }
+
     /**
      * 合法内网 SMTP 白名单（逗号分隔主机名，精确匹配或 *.suffix）：
-     * 通过系统属性 {@code nucma.mail.allowedSmtpHosts} 显式授权，未配置时一律拦截内网（HALO-034）。
+     * 通过系统属性 {@code nucma.mail.allowedSmtpHosts} 或设置页 allowedSmtpHosts 显式授权，
+     * 未配置时一律拦截内网（HALO-034）。
      */
     static boolean isAllowlistedSmtpHost(String host) {
-        var raw = System.getProperty("nucma.mail.allowedSmtpHosts", "");
-        if (raw.isBlank() || host == null || host.isBlank()) {
+        if (host == null || host.isBlank()) {
             return false;
         }
         String lower = host.toLowerCase(java.util.Locale.ROOT).trim();
-        for (var part : raw.split(",")) {
-            var entry = part.trim().toLowerCase(java.util.Locale.ROOT);
-            if (entry.isEmpty()) {
+        for (var raw : java.util.List.of(
+            System.getProperty("nucma.mail.allowedSmtpHosts", ""), configuredAllowedSmtpHosts)) {
+            if (raw == null || raw.isBlank()) {
                 continue;
             }
-            if (entry.equals(lower)
-                || (entry.startsWith("*.") && lower.endsWith(entry.substring(1)))) {
-                return true;
+            for (var part : raw.split(",")) {
+                var entry = part.trim().toLowerCase(java.util.Locale.ROOT);
+                if (entry.isEmpty()) {
+                    continue;
+                }
+                if (entry.equals(lower)
+                    || (entry.startsWith("*.") && lower.endsWith(entry.substring(1)) && lower.length() > entry.length())) {
+                    return true;
+                }
             }
         }
         return false;
+    }
+
+    /** DNS 结果短时缓存：慢 DNS 只影响单个主机的首次解析，不放大成所有发信线程长期占满（HALO-212）。 */
+    private static final java.util.Map<String, CachedDns> DNS_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long DNS_SUCCESS_TTL_MS = 30_000L;
+    private static final long DNS_FAILURE_TTL_MS = 5_000L;
+
+    private record CachedDns(InetAddress[] addresses, long expiresAt, String error) {}
+
+    private static InetAddress[] resolveWithCache(String host) {
+        long now = System.currentTimeMillis();
+        var cached = DNS_CACHE.get(host);
+        if (cached != null && cached.expiresAt() > now) {
+            if (cached.error() != null) {
+                throw new IllegalArgumentException(cached.error());
+            }
+            return cached.addresses();
+        }
+        Future<InetAddress[]> future = CompletableFuture.supplyAsync(() -> {
+            try {
+                return java.net.InetAddress.getAllByName(host);
+            } catch (UnknownHostException e) {
+                throw new CompletionException(e);
+            }
+        }, SMTP_DNS_EXECUTOR);
+        try {
+            var addresses = future.get(SMTP_DNS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            if (addresses == null || addresses.length == 0) {
+                DNS_CACHE.put(host, new CachedDns(null, now + DNS_FAILURE_TTL_MS, "无法解析 SMTP 服务器地址"));
+                throw new IllegalArgumentException("无法解析 SMTP 服务器地址");
+            }
+            DNS_CACHE.put(host, new CachedDns(addresses, now + DNS_SUCCESS_TTL_MS, null));
+            return addresses;
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            DNS_CACHE.put(host, new CachedDns(null, now + DNS_FAILURE_TTL_MS, "解析 SMTP 服务器地址超时"));
+            throw new IllegalArgumentException("解析 SMTP 服务器地址超时");
+        } catch (InterruptedException e) {
+            future.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new IllegalArgumentException("解析 SMTP 服务器地址被中断");
+        } catch (ExecutionException e) {
+            DNS_CACHE.put(host, new CachedDns(null, now + DNS_FAILURE_TTL_MS, "无法解析 SMTP 服务器地址"));
+            throw new IllegalArgumentException("无法解析 SMTP 服务器地址");
+        }
     }
 
     /** 拦截 CGNAT（100.64/10）、运营商级与保留特殊段，避免 SSRF 绕过私网判断。 */
@@ -313,8 +376,8 @@ public class SmtpMailService {
     /**
      * SMTP 目标校验：拒绝空主机、非法端口与指向本机/内网/特殊保留段的目标（防 SSRF）。
      *
-     * @return 已通过校验的解析地址（供连接层固定 IP，消除 DNS rebinding 窗口）；
-     *         测试模式或显式白名单主机返回 null，表示不做 IP 固定。
+     * @return 已通过校验的解析地址（供连接层固定 IP，消除 DNS rebinding 窗口，含白名单主机）；
+     *         仅测试模式返回 null。
      */
     static InetAddress[] validateSmtpEndpoint(String host, int port) {
         if (host == null || host.isBlank() || port < 1 || port > 65535) {
@@ -330,29 +393,7 @@ public class SmtpMailService {
             || lower.endsWith(".local") || lower.equals("[::1]") || lower.equals("::1"))) {
             throw new IllegalArgumentException("不允许使用本机或内网 SMTP 地址");
         }
-        Future<InetAddress[]> future = CompletableFuture.supplyAsync(() -> {
-            try {
-                return java.net.InetAddress.getAllByName(host);
-            } catch (UnknownHostException e) {
-                throw new CompletionException(e);
-            }
-        }, SMTP_DNS_EXECUTOR);
-        InetAddress[] addresses;
-        try {
-            addresses = future.get(SMTP_DNS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        } catch (TimeoutException e) {
-            future.cancel(true);
-            throw new IllegalArgumentException("解析 SMTP 服务器地址超时");
-        } catch (InterruptedException e) {
-            future.cancel(true);
-            Thread.currentThread().interrupt();
-            throw new IllegalArgumentException("解析 SMTP 服务器地址被中断");
-        } catch (ExecutionException e) {
-            throw new IllegalArgumentException("无法解析 SMTP 服务器地址");
-        }
-        if (addresses == null || addresses.length == 0) {
-            throw new IllegalArgumentException("无法解析 SMTP 服务器地址");
-        }
+        var addresses = resolveWithCache(lower);
         for (var address : addresses) {
             if (!allowlisted && (address.isAnyLocalAddress() || address.isLoopbackAddress()
                 || address.isLinkLocalAddress() || address.isSiteLocalAddress()
@@ -360,7 +401,8 @@ public class SmtpMailService {
                 throw new IllegalArgumentException("不允许使用本机、内网或特殊保留段 SMTP 地址");
             }
         }
-        return allowlisted ? null : addresses;
+        // 白名单主机同样固定本次已校验 IP，DNS 重绑定无法在校验与连接之间生效
+        return addresses;
     }
 
     /**

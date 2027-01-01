@@ -8,6 +8,7 @@ export interface SignupSpec {
   ip?: string;
   province?: string;
   city?: string;
+  /** 是否明示同意公开交换寄语进入卡池；存量 null 视为未同意，可由站长补录 */
   exchangeSelected?: boolean;
   sentAt?: string;
   failReason?: string;
@@ -109,6 +110,8 @@ export interface WaitlistView {
   email: string;
   createdAt: string;
   source: string;
+  /** 待确认（未点击确认链接），群发通知与默认 CSV 导出均排除 */
+  pendingConfirmation: boolean;
 }
 
 /** 退订记录 */
@@ -130,6 +133,8 @@ export interface MailAccount {
   fromName: string;
   schools: string[];
   enabled: boolean;
+  /** 是否作为插件自有备用发信通道（未配置时发信返回 NOT_CONFIGURED，不借用 Halo 系统凭据） */
+  fallback?: boolean;
 }
 
 /** 插件全部设置 */
@@ -159,6 +164,8 @@ export interface GoodnightSettings {
   smtpEnabled: boolean;
   mailAccounts: MailAccount[];
   defaultMailAccountId: string;
+  /** 显式授权的 SMTP 主机白名单（逗号分隔主机名或 *.suffix；命中时仍固定已校验 IP） */
+  allowedSmtpHosts: string;
   /** 五晚信件随机打乱：同一人五晚不重复，且不发送本人报名寄语 */
   shuffleLetters: boolean;
   mailSubject: string;

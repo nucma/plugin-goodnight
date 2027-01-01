@@ -35,6 +35,7 @@ import {
   testLetter,
   testMail,
   updateSignup,
+  setExchangeConsent,
   listUnsubscribes,
   removeUnsubscribe,
   listWaitlist,
@@ -312,6 +313,18 @@ onBeforeUnmount(() => {
   stopMailboxPoll();
   document.removeEventListener("click", closeSchoolDropOnOutside);
 });
+
+async function toggleExchangeConsent(signup: Signup) {
+  const next = !signup.spec.exchangeSelected;
+  try {
+    await setExchangeConsent(signup.metadata.name, next);
+    signup.spec.exchangeSelected = next;
+    Toast.success(next ? "已补录卡池公开同意，可进入交换卡池" : "已撤销卡池公开同意");
+  } catch (error) {
+    console.error("更新公开同意失败", error);
+    Toast.error("更新公开同意失败，请稍后重试");
+  }
+}
 
 function removeSignup(signup: Signup) {
   Dialog.warning({
@@ -854,37 +867,40 @@ function schoolRate(signups: number, sent: number): number {
   return signups > 0 ? Math.min(100, Math.round((sent / signups) * 100)) : 0;
 }
 
-/** 按学校懒加载统计成员明细（manage 专属接口；展开时才请求，避免聚合 stats 泄露 PII）。 */
-const schoolMemberCache = reactive<Record<string, { email: string; name: string; status: string; count: number }[]>>({});
+/** 按学校懒加载统计成员明细（manage 专属接口；服务端索引分页，展开只拉一页，不循环拉全部分页）。 */
+type SchoolMember = { email: string; name: string; status: string; count: number };
+const schoolMemberCache = reactive<Record<string, SchoolMember[]>>({});
 const schoolMemberLoading = reactive<Record<string, boolean>>({});
 const schoolMemberError = reactive<Record<string, string>>({});
+const schoolMemberTotal = reactive<Record<string, number>>({});
+const schoolMemberPage = reactive<Record<string, number>>({});
 
-async function loadSchoolMembers(school: string) {
-  if (!school || schoolMemberCache[school] || schoolMemberLoading[school]) return;
+async function loadSchoolMembers(school: string, append = false) {
+  if (!school || schoolMemberLoading[school]) return;
+  if (!append && schoolMemberCache[school]) return;
+  const page = append ? (schoolMemberPage[school] ?? 0) + 1 : 0;
   schoolMemberLoading[school] = true;
   schoolMemberError[school] = "";
   try {
     const counts = new Map((stats.value?.byUser || []).map((u) => [u.user, u.count]));
-    const byEmail = new Map<string, { email: string; name: string; status: string; count: number }>();
-    let page = 0;
-    for (;;) {
-      const view = await getStatsMembers(school, page, 200);
-      for (const item of view.items || []) {
-        const email = (item.email || "").trim();
-        if (!email || byEmail.has(email.toLowerCase())) continue;
-        const nickname = item.nickname || "";
-        byEmail.set(email.toLowerCase(), {
-          email,
-          name: nickname || email,
-          status: item.status || "",
-          count: counts.get(`${nickname} <${email}>`) || 0,
-        });
-      }
-      page++;
-      if (view.items.length < 200 || byEmail.size >= view.total || page > 100) break;
+    const byEmail = new Map<string, SchoolMember>((append ? schoolMemberCache[school] || [] : [])
+      .map((m) => [m.email.toLowerCase(), m]));
+    const view = await getStatsMembers(school, page, 200);
+    for (const item of view.items || []) {
+      const email = (item.email || "").trim();
+      if (!email || byEmail.has(email.toLowerCase())) continue;
+      const nickname = item.nickname || "";
+      byEmail.set(email.toLowerCase(), {
+        email,
+        name: nickname || email,
+        status: item.status || "",
+        count: counts.get(`${nickname} <${email}>`) || 0,
+      });
     }
     schoolMemberCache[school] = Array.from(byEmail.values())
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+    schoolMemberTotal[school] = view.total || 0;
+    schoolMemberPage[school] = page;
   } catch (error) {
     schoolMemberError[school] = "加载成员明细失败（需要管理权限）";
     console.error("加载统计成员明细失败", error);
@@ -900,6 +916,8 @@ function onSchoolToggle(school: string, event: Event) {
 async function fetchStats() {
   statsLoading.value = true;
   for (const key of Object.keys(schoolMemberCache)) delete schoolMemberCache[key];
+  for (const key of Object.keys(schoolMemberTotal)) delete schoolMemberTotal[key];
+  for (const key of Object.keys(schoolMemberPage)) delete schoolMemberPage[key];
   try {
     // 统计与成员投影均由服务端聚合接口一次返回，不再在前端拉 10000 条报名
     stats.value = await getSendStats();
@@ -1561,10 +1579,14 @@ async function loadLetterPreview(letter: GoodnightLetter) {
 
 async function sendOneNow(letter: GoodnightLetter) {
   if (!letter.name || letter.sent) return;
+  // dirty 时禁止按已保存的旧版直接发送（HALO-041）
+  if (isLetterDirty(letter)) {
+    Toast.warning("当前任务有未保存修改，请先保存任务再立即发送，避免按旧版本发信");
+    return;
+  }
   Dialog.warning({
     title: "立即发送这条晚安信？",
-    description: `「${letter.title || "未命名"}」将立刻按主题与正文发给全部报名者；发送后定时取消、状态改为已发送，不能重复发。` +
-      (isLetterDirty(letter) ? " 注意：当前任务有未保存编辑，本次将使用已保存版本发送，请先保存以应用最新修改。" : ""),
+    description: `「${letter.title || "未命名"}」将立刻按主题与正文发给全部报名者；发送后定时取消、状态改为已发送，不能重复发。`,
     confirmType: "primary",
     onConfirm: async () => {
       markBusy(letterSendingNow, letter.name, true);
@@ -1761,6 +1783,12 @@ async function loadSettings() {
     if (s.shuffleLetters === undefined) {
       s.shuffleLetters = false;
     }
+    if (s.allowedSmtpHosts === undefined || s.allowedSmtpHosts === null) {
+      s.allowedSmtpHosts = "";
+    }
+    for (const acc of s.mailAccounts || []) {
+      if (acc.fallback === undefined || acc.fallback === null) acc.fallback = false;
+    }
     settingsBaseline.value = JSON.stringify(s);
   } catch (error) {
     console.error("加载设置失败", error);
@@ -1815,6 +1843,7 @@ function newAccount(): MailAccount {
     fromName: "全国高校自媒体联盟",
     schools: [],
     enabled: true,
+    fallback: false,
   };
 }
 function addAccount() {
@@ -2486,6 +2515,12 @@ async function handleSendSignupMail() {
                   <button type="button" class="gn-icon-btn" title="单独发邮件" aria-label="单独发邮件" @click="openMailDialog(signup)">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>
                   </button>
+                  <button type="button" class="gn-icon-btn" :title="signup.spec.exchangeSelected ? '撤销卡池公开同意' : '补录卡池公开同意'"
+                    :aria-label="signup.spec.exchangeSelected ? '撤销卡池公开同意' : '补录卡池公开同意'"
+                    :style="signup.spec.exchangeSelected ? 'color:#16803c' : ''"
+                    @click="toggleExchangeConsent(signup)">
+                    {{ signup.spec.exchangeSelected ? "✓同意" : "未同意" }}
+                  </button>
                   <button type="button" class="gn-icon-btn gn-icon-btn--danger" title="删除报名" aria-label="删除报名" @click="removeSignup(signup)">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 10v6M14 10v6"/></svg>
                   </button>
@@ -2555,12 +2590,13 @@ async function handleSendSignupMail() {
       <VEmpty v-else-if="waitlist.length === 0" title="暂无候补" description="名额满时登记的邮箱会出现在这里" />
       <div v-else class="gn-table-wrap">
         <table class="gn-table">
-          <thead><tr><th>邮箱</th><th>登记时间</th><th>来源</th><th>操作</th></tr></thead>
+          <thead><tr><th>邮箱</th><th>登记时间</th><th>来源</th><th>已确认</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="item in waitlist" :key="item.name">
               <td class="gn-email">{{ item.email }}</td>
               <td class="gn-time">{{ item.createdAt }}</td>
               <td>{{ item.source === 'quota-full' ? '名额已满' : item.source }}</td>
+              <td>{{ item.pendingConfirmation ? '待确认（不群发/不导出）' : '已确认' }}</td>
               <td>
                 <button type="button" class="gn-icon-btn gn-icon-btn--danger" title="删除候补登记" aria-label="删除候补登记" @click="removeWaitlist(item)">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 10v6M14 10v6"/></svg>
@@ -2764,6 +2800,11 @@ async function handleSendSignupMail() {
                   </tr>
                 </tbody>
               </table>
+              <p v-if="schoolMemberTotal[row.school] > (schoolMemberCache[row.school] || []).length" class="gn-help">
+                已显示 {{ (schoolMemberCache[row.school] || []).length }} / {{ schoolMemberTotal[row.school] }} 人
+                <button type="button" class="gn-link-btn" :disabled="schoolMemberLoading[row.school]"
+                  @click="loadSchoolMembers(row.school, true)">加载下一页</button>
+              </p>
             </div>
           </details>
         </div>
@@ -3384,7 +3425,21 @@ async function handleSendSignupMail() {
 
             </label>
 
-            <span class="gn-help">开启后使用下方配置的 QQ 等邮箱发信，可配置多个账号按校墙分配。</span>
+            <span class="gn-help">开启后使用下方配置的 QQ 等邮箱发信，可配置多个账号按校墙分配。独立 SMTP 未投递且存在已勾选「备用通道」的启用账号时，才使用插件自有备用凭据；未配置备用通道时明确返回 NOT_CONFIGURED，不会读取 Halo 系统邮件凭据。</span>
+
+          </div>
+
+          <p class="gn-help" style="margin: 8px 0; padding: 8px 10px; background: #f8f3ff; border-radius: 6px;">
+            升级提示：卡池仅收录报名时明示同意交换寄语的报名（exchangeSelected=true）；升级前存量报名的同意字段为空，按「未同意」处理，公开卡池可能暂为空，需由站长在报名列表中为存量成员补充同意后方可进入卡池。
+          </p>
+
+          <div class="gn-field-row">
+
+            <label>授权的内网 SMTP 主机白名单（可选，逗号分隔；精确主机名或 *.suffix）</label>
+
+            <input v-model="settings.allowedSmtpHosts" class="gn-input" placeholder="如：mail.campus.edu.cn,*.internal.edu.cn" />
+
+            <span class="gn-help">默认拒绝所有本机/内网/特殊保留段 SMTP 目标。仅在此显式授权内网发信服务器；命中白名单时仍会固定已校验 IP 并强制 TLS，防止 DNS 重绑定与明文降级。亦可另用系统属性 nucma.mail.allowedSmtpHosts 配置。</span>
 
           </div>
 
@@ -3405,6 +3460,14 @@ async function handleSendSignupMail() {
                   <input v-model="acc.enabled" type="checkbox" />
 
                   <span>启用</span>
+
+                </label>
+
+                <label class="gn-switch-line" title="勾选后作为插件自有备用发信通道；未勾选任何备用账号时明确返回 NOT_CONFIGURED，不会借用 Halo 系统凭据">
+
+                  <input v-model="acc.fallback" type="checkbox" />
+
+                  <span>备用通道</span>
 
                 </label>
 
@@ -3863,6 +3926,8 @@ async function handleSendSignupMail() {
               </div>
               <div class="gn-letter-buttons">
                 <VButton v-if="letter.name && !letter.sent" :loading="letterSendingNow.has(letter.name)"
+                  :disabled="isLetterDirty(letter)"
+                  :title="isLetterDirty(letter) ? '有未保存修改，请先保存任务再发送' : ''"
                   @click="sendOneNow(letter)">立即发送</VButton>
                 <VButton type="primary" :loading="letterSaving.has(letter.name || 'new')" @click="saveOneLetter(letter)">{{ letterSaveStage[letter.name || 'new'] || "保存任务" }}</VButton>
                 <VButton @click="removeLetter(letter)">删除</VButton>
@@ -4827,6 +4892,8 @@ code { padding: 1px 5px; border-radius: 4px; background: #f2ebfa; color: #6d4f96
 .gn-resend-table-wrap { max-height: 360px; overflow-y: auto; border: 1px solid #f1edf6; border-radius: 8px; }
 .gn-resend-table-wrap thead th { position: sticky; top: 0; background: #fbf9fd; z-index: 1; }
 .gn-resend-reason { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gn-link-btn { margin-left: 6px; padding: 0; border: 0; background: none; color: #6d4f96; font-size: 12px; font-weight: 600; cursor: pointer; text-decoration: underline; }
+.gn-link-btn:disabled { opacity: .5; cursor: not-allowed; }
 
 </style>
 
