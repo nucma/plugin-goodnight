@@ -45,7 +45,7 @@ rules:
     verbs: [ "get", "create" ]
   # 候补通知：GET 取图形验证码，POST 登记邮箱（不占报名名额）
   - apiGroups: [ "api.plugin.halo.run" ]
-    resources: [ "plugins/waitlist/captcha", "plugins/waitlist" ]
+    resources: [ "plugins/waitlist/captcha", "plugins/waitlist", "plugins/waitlist/confirm" ]
     resourceNames: [ "PluginGoodnight" ]
     verbs: [ "get", "create" ]
   # 发信台：网页 + 登录 + 业务接口（业务接口内部用授权码会话 token 二次校验）
@@ -98,7 +98,7 @@ rules:
   # 只读角色只能看公开文案/状态与非敏感统计；报名 PII（signups）、评价明细（evaluations）、
   # 退订名单、候补名单、失败队列、信件全文与预览均归 manage
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "settings/text-labels", "mailbox/status", "stats",
+    resources: [ "settings/text-labels", "settings/text-defaults", "mailbox/status", "stats",
                  "evaluation/analytics", "evaluation/list", "evaluation/form", "evaluation/groups" ]
     verbs: [ "get" ]
 ---
@@ -117,11 +117,12 @@ metadata:
       ["role-template-goodnight-view"]
 rules:
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "signups", "goodnightschedules", "goodnightletters", "sendrecords", "evaluations", "evaluation" ]
+    resources: [ "signups", "goodnightschedules", "goodnightletters", "sendrecords", "evaluations", "evaluation",
+                 "letters/-/enabled" ]
     verbs: [ "update", "delete", "deletecollection" ]
   # 报名与评价含个人邮箱/明细，只读查询仅限 manage
   - apiGroups: [ "goodnight.plugin.halo.run" ]
-    resources: [ "signups", "evaluations" ]
+    resources: [ "signups", "signups/-/search", "evaluations" ]
     verbs: [ "get", "list" ]
   # 清空发信统计：DELETE /stats
   - apiGroups: [ "goodnight.plugin.halo.run" ]

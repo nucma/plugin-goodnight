@@ -35,6 +35,9 @@ public class CardFlipDrawStore {
     private static final String IDEM_PREFIX = "idem|";
     private static final int MAX_IDEM_IDS = 50;
     private static final int MAX_RETRY = 5;
+    /** 单 ConfigMap 容量护栏：每日身份键上限与单身份记录上限，防止读改写放大与 OOM（HALO-147）。 */
+    static final int MAX_IDENTITIES_PER_DAY = 3000;
+    static final int MAX_RECORDS_PER_IDENTITY = 100;
 
     private static final Logger log = LoggerFactory.getLogger(CardFlipDrawStore.class);
 
@@ -147,6 +150,9 @@ public class CardFlipDrawStore {
 
                 List<String> updated = new ArrayList<>(existing);
                 updated.add(cardId);
+                while (updated.size() > MAX_RECORDS_PER_IDENTITY) {
+                    updated.remove(0);
+                }
                 try {
                     data.put(key, MAPPER.writeValueAsString(updated));
                     if (!reqId.isEmpty()) {
@@ -160,8 +166,8 @@ public class CardFlipDrawStore {
                 } catch (Exception e) {
                     return Mono.error(e);
                 }
-                // 只保留今天（含幂等键）；历史日期一律丢弃
-                data.keySet().removeIf(k -> !isCurrentKey(k));
+                // 只保留今天（含幂等键）；历史日期一律丢弃，并限制今日身份键总量
+                pruneData(data, key);
                 cm.setData(data);
                 return client.update(cm).thenReturn(new DrawResult(updated, false, false));
             })
@@ -190,6 +196,24 @@ public class CardFlipDrawStore {
                 ? Mono.delay(Duration.ofMillis(60L * (attempt + 1)))
                     .then(recordWithRetry(identity, cardId, reqId, dailyDrawLimit, allowDuplicates, attempt + 1))
                 : Mono.error(e));
+    }
+
+    /** 只保留当日键，并在身份键超上限时淘汰字典序靠前的旧身份（当前身份永不淘汰）。 */
+    private static void pruneData(Map<String, String> data, String currentKey) {
+        data.keySet().removeIf(k -> !isCurrentKey(k));
+        String prefix = "v2|" + today() + "|";
+        var identityKeys = data.keySet().stream()
+            .filter(k -> k != null && k.startsWith(prefix) && !k.equals(currentKey))
+            .sorted()
+            .toList();
+        int excess = identityKeys.size() + 1 - MAX_IDENTITIES_PER_DAY;
+        if (excess > 0) {
+            for (int i = 0; i < Math.min(excess, identityKeys.size()); i++) {
+                String victim = identityKeys.get(i);
+                data.remove(victim);
+                data.remove(IDEM_PREFIX + today() + "|" + victim.substring(prefix.length()));
+            }
+        }
     }
 
     /** 仅解析失败抛错（绝不按空列表覆盖原记录）。null/空白视为尚无记录。 */

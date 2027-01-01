@@ -45,7 +45,10 @@ public class GoodnightSendExecutor {
     /** 预览用信件池短缓存：发信始终实时读库，只有后台「预览/刷新方案」复用 30 秒内的结果。 */
     private static final long PREVIEW_POOL_TTL_MS = 30_000;
     private record CachedPool(List<GoodnightLetter> letters, long expiresAt) {}
+    private record CachedRecipients(List<Signup> signups, long expiresAt) {}
     private final java.util.concurrent.atomic.AtomicReference<CachedPool> previewPool =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    private final java.util.concurrent.atomic.AtomicReference<CachedRecipients> previewRecipients =
         new java.util.concurrent.atomic.AtomicReference<>();
     private final java.util.concurrent.atomic.AtomicLong previewVersion =
         new java.util.concurrent.atomic.AtomicLong();
@@ -54,6 +57,7 @@ public class GoodnightSendExecutor {
     public void invalidatePreviewCache() {
         previewVersion.incrementAndGet();
         previewPool.set(null);
+        previewRecipients.set(null);
     }
 
     public record Result(int sent, int failed, int total) {}
@@ -200,7 +204,7 @@ public class GoodnightSendExecutor {
         var enabled = spec.getLetters() == null ? List.<GoodnightLetter.Letter>of()
             : spec.getLetters().stream().filter(l -> l != null && l.isEnabled()).toList();
         var mode = enabled.size() > 1 ? "multi" : "all";
-        return Mono.zip(recipients(), setting.get()).flatMap(tuple -> {
+        return Mono.zip(recipientsForPreview(), setting.get()).flatMap(tuple -> {
             var signups = tuple.getT1();
             var cfg = tuple.getT2();
             boolean shuffled = cfg != null && cfg.isShuffleLetters();
@@ -309,6 +313,16 @@ public class GoodnightSendExecutor {
             });
     }
 
+    /** 预览用收件人快照短缓存；实际发送永远走 recipients() 实时读库并逐封复检退订。 */
+    private Mono<List<Signup>> recipientsForPreview() {
+        var cached = previewRecipients.get();
+        if (cached != null && cached.expiresAt() > System.currentTimeMillis()) {
+            return Mono.just(cached.signups());
+        }
+        return recipients().doOnNext(list ->
+            previewRecipients.set(new CachedRecipients(list, System.currentTimeMillis() + PREVIEW_POOL_TTL_MS)));
+    }
+
     /** 拉取有效报名并排除全部退订邮箱。 */
     private Mono<List<Signup>> recipients() {
         return Mono.zip(
@@ -345,22 +359,26 @@ public class GoodnightSendExecutor {
         Set<String> persisted = ConcurrentHashMap.newKeySet();
         var bodyText = body == null ? "" : body;
         var title = subject == null || subject.isBlank() ? GoodnightMailService.DEFAULT_SUBJECT : subject;
+        var batchId = java.util.UUID.randomUUID().toString();
+        // 回调线程只收集落库任务，绝不做同步阻塞 IO；真正写库在 boundedElastic 上执行
+        var persists = new ArrayList<Mono<Void>>();
         var sendMono = mailService.sendBatch(signups, title, bodyText, rawHtml, dedicated, (email, ok) -> {
             if (persisted.add(email)) {
-                persistOne(emailToSignup.get(email), ok, taskName, title, letterTitle);
+                persists.add(persistOne(emailToSignup.get(email), ok, taskName, title, letterTitle, batchId));
             }
         });
-        return sendMono.flatMap(sendResult -> Mono.fromCallable(() -> {
+        return sendMono.flatMap(sendResult -> {
             // 兜底补齐未触发回调的邮箱（例如整批超时走 onErrorReturn），已落库的绝不重写
             for (var entry : sendResult.outcomes().entrySet()) {
                 var email = normalize(entry.getKey());
                 if (persisted.add(email)) {
-                    persistOne(emailToSignup.get(email), Boolean.TRUE.equals(entry.getValue()),
-                        taskName, title, letterTitle);
+                    persists.add(persistOne(emailToSignup.get(email), Boolean.TRUE.equals(entry.getValue()),
+                        taskName, title, letterTitle, batchId));
                 }
             }
-            return new Result(sendResult.sent(), sendResult.failed(), emailToSignup.size());
-        }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()));
+            var result = new Result(sendResult.sent(), sendResult.failed(), emailToSignup.size());
+            return Mono.when(persists).thenReturn(result);
+        });
     }
 
     /** 按分发计划发信：每封可能主题/正文不同，非阻塞串行逐封发送并统一保持 3–5 秒间隔、逐封即时落库。 */
@@ -372,6 +390,7 @@ public class GoodnightSendExecutor {
         var emailToSignup = indexByEmail(signups);
         var entries = new ArrayList<>(plan.byEmail().entrySet());
         int size = entries.size();
+        var batchId = java.util.UUID.randomUUID().toString();
         return Flux.fromIterable(entries)
             .index()
             .concatMap(indexed -> {
@@ -394,10 +413,8 @@ public class GoodnightSendExecutor {
                                 rawHtml, dedicated, null)
                             .map(r -> Boolean.TRUE.equals(r.outcomes().getOrDefault(email, r.sent() > 0)))
                             .onErrorReturn(false)
-                            .flatMap(ok -> Mono.fromCallable(() -> {
-                                persistOne(target, ok, taskName, subject, subject);
-                                return ok;
-                            }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()));
+                            .flatMap(ok -> persistOne(target, ok, taskName, subject, subject, batchId)
+                                .thenReturn(ok));
                     });
                 if (index >= size - 1) return itemMono;
                 long gap = ThreadLocalRandom.current()
@@ -412,55 +429,81 @@ public class GoodnightSendExecutor {
             });
     }
 
-    /** 单人即时落库：更新该报名者状态并写一条 SendRecord（带重试，失败仅告警不影响后续发送）。 */
-    private void persistOne(Signup snapshot, boolean ok, String taskName, String subject, String letterTitle) {
-        if (snapshot == null || snapshot.getMetadata() == null) return;
+    /**
+     * 单人即时落库：返回冷 Mono，由调用方在 boundedElastic 上订阅执行，回调线程不阻塞。
+     * SendRecord 使用「报名者 + 信件 + 批次」的确定性幂等 name，重试绝不新建 UUID 造成重复记录。
+     */
+    private Mono<Void> persistOne(Signup snapshot, boolean ok, String taskName,
+                                  String subject, String letterTitle, String batchId) {
+        if (snapshot == null || snapshot.getMetadata() == null) {
+            return Mono.empty();
+        }
         var name = snapshot.getMetadata().getName();
         var sentAt = Instant.now().toString();
-        // 发送记录 name 在重试前固定：上一次 create 实际已成功但响应报错时，
-        // 重试不会换新 UUID 再落一条重复记录。
-        var recordName = java.util.UUID.randomUUID().toString();
-        for (int attempt = 0; attempt < 3; attempt++) {
-            try {
-                var freshOpt = client.fetch(Signup.class, name);
-                if (freshOpt.isEmpty()) return;
-                var fresh = freshOpt.get();
-                var spec = fresh.getSpec();
-                if (spec == null) return;
-                if (ok) {
-                    spec.setStatus("SENT");
-                    spec.setSentAt(sentAt);
-                    spec.setFailReason(null);
-                } else {
-                    spec.setStatus("FAILED");
-                    spec.setFailReason("邮件投递失败，请检查发信配置、邮箱容量或稍后使用失败补发");
-                }
-                client.update(fresh);
+        var recordName = sendRecordName(name, letterTitle, batchId);
+        return Mono.<Void>fromCallable(() -> {
+            for (int attempt = 0; attempt < 3; attempt++) {
+                try {
+                    var freshOpt = client.fetch(Signup.class, name);
+                    if (freshOpt.isEmpty()) return null;
+                    var fresh = freshOpt.get();
+                    var spec = fresh.getSpec();
+                    if (spec == null) return null;
+                    if (ok) {
+                        spec.setStatus("SENT");
+                        spec.setSentAt(sentAt);
+                        spec.setFailReason(null);
+                    } else {
+                        spec.setStatus("FAILED");
+                        spec.setFailReason("邮件投递失败，请检查发信配置、邮箱容量或稍后使用失败补发");
+                    }
+                    client.update(fresh);
 
-                var record = new SendRecord();
-                var md = new run.halo.app.extension.Metadata();
-                md.setName(recordName);
-                md.setCreationTimestamp(Instant.now());
-                record.setMetadata(md);
-                var rs = new SendRecord.Spec();
-                rs.setEmail(normalize(spec.getEmail()));
-                rs.setNickname(nz(spec.getNickname()));
-                rs.setSchool(nz(spec.getSchool()));
-                rs.setTaskName(nz(taskName));
-                rs.setSubject(nz(subject));
-                rs.setLetterTitle(nz(letterTitle));
-                rs.setSentAt(sentAt);
-                rs.setSuccess(ok);
-                record.setSpec(rs);
-                if (client.fetch(SendRecord.class, recordName).isEmpty()) {
-                    client.create(record);
-                }
-                return;
-            } catch (RuntimeException e) {
-                if (attempt == 2) {
-                    log.warn("发信状态/记录落库失败（{}）: {}", name, e.toString());
+                    var record = new SendRecord();
+                    var md = new run.halo.app.extension.Metadata();
+                    md.setName(recordName);
+                    md.setCreationTimestamp(Instant.now());
+                    record.setMetadata(md);
+                    var rs = new SendRecord.Spec();
+                    rs.setEmail(normalize(spec.getEmail()));
+                    rs.setNickname(nz(spec.getNickname()));
+                    rs.setSchool(nz(spec.getSchool()));
+                    rs.setTaskName(nz(taskName));
+                    rs.setSubject(nz(subject));
+                    rs.setLetterTitle(nz(letterTitle));
+                    rs.setSentAt(sentAt);
+                    rs.setSuccess(ok);
+                    record.setSpec(rs);
+                    if (client.fetch(SendRecord.class, recordName).isEmpty()) {
+                        client.create(record);
+                    }
+                    return null;
+                } catch (RuntimeException e) {
+                    if (attempt == 2) {
+                        log.warn("发信状态/记录落库失败（{}）: {}", name, e.toString());
+                    }
                 }
             }
+            return null;
+        }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+            .onErrorResume(error -> {
+                log.warn("发信落库 Mono 异常（{}）: {}", name, error.toString());
+                return Mono.empty();
+            });
+    }
+
+    /** Halo 资源名要求小写字母/数字/-：用 SHA-256 摘要保证确定性且长度合规。 */
+    static String sendRecordName(String signupName, String letterTitle, String batchId) {
+        try {
+            var md = java.security.MessageDigest.getInstance("SHA-256");
+            for (var part : new String[]{nz(signupName), nz(letterTitle), nz(batchId)}) {
+                md.update(part.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                md.update((byte) 0);
+            }
+            return "gn-rec-" + java.util.HexFormat.of().formatHex(md.digest());
+        } catch (Exception e) {
+            return "gn-rec-" + Integer.toHexString(
+                java.util.Objects.hash(signupName, letterTitle, batchId));
         }
     }
 

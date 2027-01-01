@@ -30,5 +30,8 @@ public class GoodnightWaitlist extends AbstractExtension {
 
         @Schema(description = "来源：quota-full=报名名额已满")
         private String source = "quota-full";
+
+        @Schema(description = "邮箱所有权确认：true=已点击确认链接，false=待确认，null=升级前存量按已确认处理")
+        private Boolean verified;
     }
 }

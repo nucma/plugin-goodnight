@@ -17,12 +17,15 @@ import {
   getPublicConfig,
   getSettings,
   getTextLabels,
+  getTextDefaults,
   listMembers,
   listLetters,
   getLetterDetail,
   listSignups,
   mailToSignup,
   saveLetter,
+  toggleLetterEnabled as patchLetterEnabled,
+  listAllSignupsPaged,
   saveSettings,
   sendLetterNow,
   uploadLetterBody,
@@ -197,6 +200,7 @@ const statusOptions = [
 function formatDatetime(date?: string): string {
   if (!date) return "";
   const d = new Date(date);
+  if (Number.isNaN(d.getTime())) return date;
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
@@ -207,39 +211,50 @@ function statusState(status?: string): "success" | "warning" | "error" {
   return status === "SENT" ? "success" : status === "FAILED" ? "error" : "warning";
 }
 
-async function fetchList() {
-  loading.value = true;
+const listError = ref("");
+let listSeq = 0;
+/** 定向选项（邮箱/学校/校墙）取自服务端分页全量，而非当前页 20 条（HALO-041） */
+const allSignupsForOptions = ref<Signup[]>([]);
+
+async function refreshSignupOptions() {
   try {
-    const data = await listSignups(page.value, size.value);
-    items.value = data.items || [];
-    total.value = data.total || 0;
+    allSignupsForOptions.value = await listAllSignupsPaged();
   } catch (error) {
-    console.error("加载报名列表失败", error);
-    Toast.error("加载报名列表失败，请稍后重试");
-  } finally {
-    loading.value = false;
+    console.error("加载报名定向选项失败", error);
   }
 }
 
-const filteredItems = computed(() => {
-  let result = items.value;
-  if (statusFilter.value) {
-    result = result.filter((s) => s.spec.status === statusFilter.value);
+async function fetchList() {
+  const seq = ++listSeq;
+  loading.value = true;
+  listError.value = "";
+  try {
+    const data = await listSignups(page.value, size.value, keyword.value, statusFilter.value);
+    if (seq !== listSeq) return; // 丢弃过期响应，避免旧结果覆盖新搜索
+    items.value = data.items || [];
+    total.value = data.total || 0;
+  } catch (error) {
+    if (seq !== listSeq) return;
+    console.error("加载报名列表失败", error);
+    listError.value = "加载报名列表失败，请检查网络或权限后重试";
+    Toast.error(listError.value);
+    // 失败时保留已有数据并显式显示错误，不吞成空列表
+  } finally {
+    if (seq === listSeq) loading.value = false;
   }
-  const kw = keyword.value.trim().toLowerCase();
-  if (kw) {
-    result = result.filter((s) =>
-      [s.spec.nickname, s.spec.email, s.spec.school, s.spec.wall]
-        .some((v) => (v || "").toLowerCase().includes(kw))
-    );
-  }
-  return result;
-});
+}
 
-watch([page, size], fetchList);
-watch([statusFilter, keyword], () => { page.value = 1; });
+watch([page, size, statusFilter], fetchList);
+watch(statusFilter, () => { page.value = 1; });
+let keywordTimer: ReturnType<typeof setTimeout> | undefined;
+watch(keyword, () => {
+  page.value = 1;
+  if (keywordTimer) clearTimeout(keywordTimer);
+  keywordTimer = setTimeout(() => void fetchList(), 250);
+});
 onMounted(() => {
   fetchList();
+  void refreshSignupOptions();
   fetchLetters();
   loadExtras();
   fetchWaitlist();
@@ -277,6 +292,7 @@ function removeSignup(signup: Signup) {
         items.value = items.value.filter((x) => x.metadata.name !== signup.metadata.name);
         total.value = Math.max(0, total.value - 1);
         Toast.success("删除成功");
+        void refreshSignupOptions();
         void refreshStats();
       } catch (error) {
         console.error("删除报名失败", error);
@@ -334,6 +350,7 @@ async function saveSignupEditor() {
     });
     Toast.success("报名信息已保存");
     closeSignupEditor();
+    void refreshSignupOptions();
     await fetchList();
   } catch (error) {
     console.error("保存报名信息失败", error);
@@ -353,6 +370,7 @@ async function copyWish(text: string) {
 
 // ===== 定时发信：多条独立任务 =====
 const letters = ref<GoodnightLetter[]>([]);
+const letterBaselines = ref<Record<string, string>>({});
 const lettersLoading = ref(false);
 const letterSaving = ref<Set<string>>(new Set());
 const letterToggling = ref<Set<string>>(new Set());
@@ -371,6 +389,34 @@ const uploadCheck = ref<{
 } | null>(null);
 const testEmails = ref<Record<string, string>>({});
 const testNames = ref<Record<string, string>>({});
+
+/** 任务内容指纹（只比较可编辑的业务字段，忽略 uiId 等本地态） */
+function letterSnapshot(letter: GoodnightLetter): string {
+  const spec = (letter as any).spec || {};
+  return JSON.stringify({
+    title: letter.title,
+    date: letter.date,
+    time: letter.time,
+    enabled: letter.enabled,
+    sent: letter.sent,
+    subject: letter.subject,
+    mailSubject: spec.mailSubject,
+    html: letter.html,
+    dedicatedSender: letter.dedicatedSender,
+    distributionMode: letter.distributionMode,
+    shuffle: (letter as any).shuffle,
+    letters: letter.letters,
+    assignByEmail: spec.assignByEmail,
+    assignBySchool: spec.assignBySchool,
+    body: letter.body,
+  });
+}
+function isLetterDirty(letter: GoodnightLetter): boolean {
+  if (!letter?.name) return false;
+  const base = letterBaselines.value[letter.name];
+  return base !== undefined && base !== letterSnapshot(letter);
+}
+const isAnyLetterDirty = computed(() => letters.value.some((l) => isLetterDirty(l)));
 
 function splitSendAt(sendAt?: string): { date: string; time: string } {
   if (!sendAt) return { date: "", time: "21:00" };
@@ -402,6 +448,7 @@ async function loadLetterBodies(letter: GoodnightLetter) {
     const detailLetters: any[] = (detail.letters && detail.letters.length)
       ? detail.letters
       : [{ title: detail.subject || "", body: detail.body || "", enabled: true, uploadedFileName: detail.uploadedFileName || "" }];
+    const wasDirty = isLetterDirty(current);
     const localLetters: any[] = current.letters || [];
     for (let j = 0; j < localLetters.length; j++) {
       if (isBodyRef(localLetters[j]?.body) && detailLetters[j] && !isBodyRef(detailLetters[j].body)) {
@@ -412,6 +459,10 @@ async function loadLetterBodies(letter: GoodnightLetter) {
       }
     }
     if (isBodyRef(current.body) && detail.body) current.body = detail.body;
+    // 仅补齐服务端正文引用，不算用户编辑；同步基线避免被误判为未保存
+    if (!wasDirty) {
+      letterBaselines.value = { ...letterBaselines.value, [name]: letterSnapshot(current) };
+    }
   } catch (error) {
     console.error("加载任务正文失败", error);
   } finally {
@@ -448,6 +499,19 @@ async function fetchLetters() {
       }
       return mapped;
     });
+    const nextBase: Record<string, string> = {};
+    for (const item of next) {
+      if (!item.name) continue;
+      const prev = prevByName.get(item.name);
+      // 已在编辑且未保存的任务：保留旧基线，确保仍被识别为 dirty
+      if (prev && letterBaselines.value[item.name] !== undefined
+          && letterBaselines.value[item.name] !== letterSnapshot(prev)) {
+        nextBase[item.name] = letterBaselines.value[item.name];
+      } else {
+        nextBase[item.name] = letterSnapshot(item);
+      }
+    }
+    letterBaselines.value = nextBase;
     letters.value = next;
     // 已展开的任务后台补齐正文（懒加载，不阻塞按钮转圈）
     for (const mapped of next) {
@@ -724,19 +788,19 @@ function removeSchoolAssign(letter: GoodnightLetter, school: string) {
 /** 自定义选择器选项 */
 
 const emailOptions = computed<Option[]>(() =>
-  (items.value || []).map((s) => ({
+  (allSignupsForOptions.value || []).map((s) => ({
     label: `${s.spec?.nickname || '未命名'} · ${s.spec?.email || ''}`,
     value: s.spec?.email || '',
   }))
 );
-/** 校墙选项（来自成员校墙，含当前报名里已填但不在名单里的值） */
+/** 校墙选项（来自成员校墙，含全量报名里已填但不在名单里的值） */
 const wallSelectOptions = computed<Option[]>(() => {
   const map = new Map<string, string>();
   for (const m of members.value) {
     const wall = (m.spec?.displayName || "").trim();
     if (wall) map.set(wall, wall);
   }
-  for (const item of items.value) {
+  for (const item of allSignupsForOptions.value) {
     const wall = (item.spec?.wall || "").trim();
     if (wall && !map.has(wall)) map.set(wall, wall);
   }
@@ -762,7 +826,7 @@ function letterOptions(letter: GoodnightLetter): Option[] {
 
 const schoolOptions = computed(() => {
   const set = new Set<string>();
-  for (const item of items.value) {
+  for (const item of allSignupsForOptions.value) {
     const s = item.spec?.school;
     if (s) set.add(s);
   }
@@ -771,7 +835,6 @@ const schoolOptions = computed(() => {
 
 // ===== 发信统计（以校墙为主） =====
 const stats = ref<SendStats | null>(null);
-const statsSignups = ref<Signup[]>([]);
 const statsLoading = ref(false);
 const schoolStatRows = computed(() => stats.value?.bySchool || []);
 const schoolStatTotalSignups = computed(() =>
@@ -787,16 +850,15 @@ function schoolRate(signups: number, sent: number): number {
 function schoolMembers(school: string) {
   const counts = new Map((stats.value?.byUser || []).map((u) => [u.user, u.count]));
   const byEmail = new Map<string, { email: string; name: string; status: string; count: number }>();
-  for (const item of statsSignups.value) {
-    const spec = item.spec;
-    if (!spec || (spec.school || "").trim() !== school) continue;
-    const email = (spec.email || "").trim();
+  for (const item of stats.value?.members || []) {
+    if ((item.school || "").trim() !== school) continue;
+    const email = (item.email || "").trim();
     if (!email || byEmail.has(email.toLowerCase())) continue;
-    const nickname = spec.nickname || "";
+    const nickname = item.nickname || "";
     byEmail.set(email.toLowerCase(), {
       email,
       name: nickname || email,
-      status: spec.status || "",
+      status: item.status || "",
       count: counts.get(`${nickname} <${email}>`) || 0,
     });
   }
@@ -806,21 +868,35 @@ function schoolMembers(school: string) {
 async function fetchStats() {
   statsLoading.value = true;
   try {
-    const [result, list] = await Promise.all([
-      getSendStats(),
-      listSignups(1, 10000),
-    ]);
-    stats.value = result;
-    statsSignups.value = list.items || [];
+    // 统计与成员投影均由服务端聚合接口一次返回，不再在前端拉 10000 条报名
+    stats.value = await getSendStats();
   } catch (error) {
     console.error("加载发信统计失败", error);
+    Toast.error("加载发信统计失败，请稍后重试");
   } finally {
     statsLoading.value = false;
   }
 }
 
+async function doRefreshAll() {
+  await Promise.all([
+    fetchList(), refreshSignupOptions(), fetchLetters(), fetchWaitlist(),
+    refreshStats(), fetchStats(), loadSettings(),
+  ]);
+}
+
+/** 刷新前保护未保存编辑：设置或定时任务有未保存修改时先确认（HALO-041） */
 async function refreshAllForOverview() {
-  await Promise.all([fetchList(), fetchLetters(), fetchWaitlist(), refreshStats(), loadSettings()]);
+  if (isSettingsDirty.value || isAnyLetterDirty.value) {
+    Dialog.warning({
+      title: "有未保存的编辑",
+      description: "当前设置或定时任务存在未保存的修改，刷新将丢弃这些修改。是否仍要刷新？",
+      confirmText: "放弃修改并刷新",
+      onConfirm: () => void doRefreshAll(),
+    });
+    return;
+  }
+  await doRefreshAll();
 }
 
 function clearStats() {
@@ -1133,10 +1209,14 @@ async function toggleLetterEnabled(letter: GoodnightLetter, event?: Event) {
   }
   markBusy(letterSaving, key, true);
   try {
-    await saveLetter({
-      name: letter.name,
-      ...(await prepareTaskSavePayload(letter, enabled)),
-    });
+    // 只写后端 enabled 字段，绝不把当前未保存的正文/配置整包保存（HALO-041）
+    await patchLetterEnabled(letter.name, enabled);
+    const base = letterBaselines.value[letter.name];
+    if (base !== undefined) {
+      const parsed = JSON.parse(base);
+      parsed.enabled = enabled;
+      letterBaselines.value = { ...letterBaselines.value, [letter.name]: JSON.stringify(parsed) };
+    }
     Toast.success(enabled ? "任务已启用" : "任务已停用");
     // 后台轻量刷新状态标签（只回元数据，体积小），不再阻塞按钮 loading
     void fetchLetters();
@@ -1182,6 +1262,9 @@ async function saveOneLetter(letter: GoodnightLetter) {
     if (savedName || letter.name) {
       expandedTasks.value[oldKey] = true;
       expandedTasks.value[letter.name] = true;
+    }
+    if (letter.name) {
+      letterBaselines.value = { ...letterBaselines.value, [letter.name]: letterSnapshot(letter) };
     }
     Toast.success("任务已保存");
     void fetchLetters();
@@ -1231,6 +1314,10 @@ async function removeLetter(letter: GoodnightLetter) {
 async function testOneLetter(letter: GoodnightLetter) {
   if (!letter.name) {
     Toast.warning("请先保存任务再测试");
+    return;
+  }
+  if (isLetterDirty(letter)) {
+    Toast.warning("当前任务有未保存的编辑，测试邮件将使用已保存版本；请先保存任务再测试");
     return;
   }
   const email = (testEmails.value[letter.name] || "").trim();
@@ -1424,6 +1511,10 @@ async function loadLetterPreview(letter: GoodnightLetter) {
     Toast.warning("请先保存任务，再看发信方案");
     return;
   }
+  if (isLetterDirty(letter)) {
+    Toast.warning("当前任务有未保存的编辑，发信方案将使用已保存版本；请先保存任务再预览");
+    return;
+  }
   markBusy(previewLoading, letter.name, true);
   try {
     letterPreviews.value[letter.name] = await previewLetter(letter.name);
@@ -1439,7 +1530,8 @@ async function sendOneNow(letter: GoodnightLetter) {
   if (!letter.name || letter.sent) return;
   Dialog.warning({
     title: "立即发送这条晚安信？",
-    description: `「${letter.title || "未命名"}」将立刻按当前主题与正文发给全部报名者；发送后定时取消、状态改为已发送，不能重复发。`,
+    description: `「${letter.title || "未命名"}」将立刻按主题与正文发给全部报名者；发送后定时取消、状态改为已发送，不能重复发。` +
+      (isLetterDirty(letter) ? " 注意：当前任务有未保存编辑，本次将使用已保存版本发送，请先保存以应用最新修改。" : ""),
     confirmType: "primary",
     onConfirm: async () => {
       markBusy(letterSendingNow, letter.name, true);
@@ -1529,7 +1621,13 @@ watch(settingsTab, async (value) => {
 const settingsLoading = ref(false);
 const settingsSaving = ref(false);
 const settings = ref<GoodnightSettings | null>(null);
+const settingsBaseline = ref<string>("");
+const isSettingsDirty = computed(() =>
+  !!settings.value && !!settingsBaseline.value
+  && JSON.stringify(settings.value) !== settingsBaseline.value
+);
 const textLabels = ref<Record<string, string>>({});
+const textDefaults = ref<Record<string, string>>({});
 const members = ref<MemberItem[]>([]);
 const memberSearch = ref("");
 
@@ -1602,15 +1700,17 @@ function schoolPercent(school: string): number {
 async function loadSettings() {
   settingsLoading.value = true;
   try {
-    const [s, labels, ms] = await Promise.all([
+    const [s, labels, defaults, ms] = await Promise.all([
       getSettings(),
       getTextLabels(),
+      getTextDefaults(),
       listMembers(),
     ]);
     settings.value = s;
     await nextTick();
     fitAllTextareas();
     textLabels.value = labels;
+    textDefaults.value = defaults;
     members.value = ms;
     if (!s.mailAccounts || s.mailAccounts.length === 0) {
       s.mailAccounts = [newAccount()];
@@ -1621,6 +1721,7 @@ async function loadSettings() {
     if (s.shuffleLetters === undefined) {
       s.shuffleLetters = false;
     }
+    settingsBaseline.value = JSON.stringify(s);
   } catch (error) {
     console.error("加载设置失败", error);
     Toast.error("加载设置失败，请检查插件是否正常启用");
@@ -1633,7 +1734,25 @@ async function handleSaveSettings() {
   if (!settings.value) return;
   settingsSaving.value = true;
   try {
-    await saveSettings(settings.value);
+    // 数字输入框清空后 v-model.number 会给出 ""，直接提交会导致后端 Integer 解析失败；
+    // 统一规范化为 0（不限），保证「清空名额 -> 保存」可正常工作（HALO-041）
+    const payload: any = JSON.parse(JSON.stringify(settings.value));
+    const toCount = (v: unknown, fallback: number): number => {
+      if (v === "" || v === null || v === undefined) return fallback;
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+    };
+    payload.totalQuota = toCount(payload.totalQuota, 0);
+    payload.perSchoolQuota = toCount(payload.perSchoolQuota, 0);
+    payload.marqueeDuration = Math.max(8, Math.min(120, toCount(payload.marqueeDuration, 24)));
+    if (payload.schoolQuotas && typeof payload.schoolQuotas === "object") {
+      for (const [school, v] of Object.entries(payload.schoolQuotas)) {
+        payload.schoolQuotas[school] = toCount(v, 0);
+      }
+    }
+    await saveSettings(payload);
+    settings.value = payload;
+    settingsBaseline.value = JSON.stringify(payload);
     Toast.success("设置已保存");
     await refreshStats();
   } catch (error) {
@@ -2088,9 +2207,14 @@ const textGroups = computed(() => {
   return groups;
 });
 function resetText(key: string) {
-  // 从公开配置里拿默认值做兜底重置（后台未存时为默认）
-  const def = config.value?.texts?.[key];
-  if (settings.value && def !== undefined) settings.value.texts[key] = def;
+  // 用系统默认值真正还原；公开 config.texts 是「已合并当前配置」的结果，不能当默认值
+  const def = textDefaults.value[key];
+  if (settings.value && def !== undefined) {
+    settings.value.texts[key] = def;
+    Toast.success("已还原为系统默认文案，记得点击保存设置");
+  } else {
+    Toast.warning("该文案暂无系统默认值");
+  }
 }
 
 const testEmail = ref("");
@@ -2284,8 +2408,11 @@ async function handleSendSignupMail() {
 
       <p class="gn-help">发信请到「定时发信」里操作，方便先预览会发给谁。</p>
 
+      <p v-if="listError" class="gn-alert gn-alert--error" role="alert">{{ listError }}</p>
       <VLoading v-if="loading" />
-      <VEmpty v-else-if="filteredItems.length === 0" title="暂无报名" description="报名后会显示在这里" />
+      <VEmpty v-else-if="items.length === 0"
+        :title="keyword || statusFilter ? '没有符合条件的报名' : '暂无报名'"
+        :description="keyword || statusFilter ? '请调整搜索关键词或状态筛选' : '报名后会显示在这里'" />
       <div v-else class="gn-table-wrap">
         <table class="gn-table">
           <thead>
@@ -2301,7 +2428,7 @@ async function handleSendSignupMail() {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="signup in filteredItems" :key="signup.metadata.name">
+            <tr v-for="signup in items" :key="signup.metadata.name">
               <td class="gn-nick">{{ signup.spec.nickname }}</td>
               <td class="gn-email"><button type="button" class="gn-cell-link" @click="openSignupEditor(signup)" :title="signup.spec.email">{{ signup.spec.email }}</button></td>
               <td>
@@ -2547,7 +2674,7 @@ async function handleSendSignupMail() {
               </tr>
             </tbody>
           </table>
-          <VEmpty :title="resendAllPool ? '暂无可勾选的报名者' : '当前没有待补发的失败人员'"
+          <VEmpty v-else :title="resendAllPool ? '暂无可勾选的报名者' : '当前没有待补发的失败人员'"
             :description="resendAllPool ? '所有报名者均已退订或邮箱无效' : '发信失败且之后未成功投递的人会显示在这里；也可点击上方「从全部报名者中手动勾选」'" />
         </div>
         <p v-if="failures?.unsubscribedExcluded" class="gn-help" style="margin-top:8px">
@@ -4116,6 +4243,8 @@ async function handleSendSignupMail() {
 .gn-quota-total--ghost { color: #8a7fa8; background: #f7f3fb; }
 
 .gn-warn { color: #c24747; }
+.gn-alert--error { margin: 10px 0; padding: 10px 12px; border: 1px solid #f3c6c6;
+  border-radius: 8px; background: #fff5f5; color: #b42318; font-size: 13px; }
 
 
 

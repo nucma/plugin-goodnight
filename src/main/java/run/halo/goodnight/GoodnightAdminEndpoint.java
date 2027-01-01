@@ -65,6 +65,10 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 builder -> builder.operationId("ExportGoodnightSignups")
                     .description("导出晚安计划报名内容为 CSV")
                     .tag(tag))
+            .GET("/signups/-/search", this::searchSignups,
+                builder -> builder.operationId("SearchGoodnightSignups")
+                    .description("按关键词/状态对全部报名做服务端筛选并分页返回")
+                    .tag(tag))
             .POST("/mail/test", this::testMail,
                 builder -> builder.operationId("TestGoodnightMail")
                     .description("发送测试邮件验证通知链路")
@@ -84,6 +88,10 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             .GET("/settings/text-labels", this::getTextLabels,
                 builder -> builder.operationId("GetGoodnightTextLabels")
                     .description("前台文案项的中文说明")
+                    .tag(tag))
+            .GET("/settings/text-defaults", this::getTextDefaults,
+                builder -> builder.operationId("GetGoodnightTextDefaults")
+                    .description("前台文案的系统默认值，供后台「还原默认」使用")
                     .tag(tag))
             // 发信邮箱容量自动清理：查看上次检查结果 / 手动触发一次检查清理
             .GET("/mailbox/status", this::getMailboxStatus,
@@ -126,6 +134,10 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             .POST("/letters", this::createLetter,
                 builder -> builder.operationId("CreateGoodnightLetter")
                     .description("新增一条定时晚安信任务")
+                    .tag(tag))
+            .PATCH("/letters/{name}/enabled", this::toggleLetterEnabled,
+                builder -> builder.operationId("ToggleGoodnightLetterEnabled")
+                    .description("仅切换任务启停状态，不覆盖未保存的任务正文与配置")
                     .tag(tag))
             .DELETE("/letters/{name}", this::deleteLetter,
                 builder -> builder.operationId("DeleteGoodnightLetter")
@@ -277,19 +289,29 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
         }
     }
 
-    /** 只清理 24 小时前的残留分片目录，避免中断的上传长期占盘。 */
+    /** 上传会话计数与建目录的互斥锁：保证并发 init 不突破 20 个上限（HALO-214）。 */
+    private static final java.util.concurrent.locks.ReentrantLock UPLOAD_INIT_LOCK =
+        new java.util.concurrent.locks.ReentrantLock();
+
+    /** 会话“最后活动时间”：以 meta.txt 为准（分片上传时刷新），不因建目录/清理时序误判进行中会话。 */
+    private static long uploadSessionLastActive(Path dir) {
+        try {
+            var meta = dir.resolve("meta.txt");
+            return Files.isRegularFile(meta)
+                ? Files.getLastModifiedTime(meta).toMillis()
+                : Files.getLastModifiedTime(dir).toMillis();
+        } catch (IOException e) {
+            return Long.MAX_VALUE; // 读不到就绝不删，避免误删
+        }
+    }
+
+    /** 只清理 24 小时未活动的残留分片目录，避免中断的上传长期占盘或误删进行中会话。 */
     private static void cleanupOldBodyUploads(Path root, Path keep) {
         long cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000;
         try (var stream = Files.list(root)) {
             stream.filter(Files::isDirectory)
                 .filter(p -> !p.equals(keep))
-                .filter(p -> {
-                    try {
-                        return Files.getLastModifiedTime(p).toMillis() < cutoff;
-                    } catch (IOException e) {
-                        return false;
-                    }
-                })
+                .filter(p -> uploadSessionLastActive(p) < cutoff)
                 .forEach(GoodnightAdminEndpoint::deleteDirQuietly);
         } catch (Exception ignored) {
             // 目录不存在或读取失败时忽略
@@ -309,24 +331,30 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 }
                 Path root = bodyUploadRoot();
                 Files.createDirectories(root);
-                cleanupOldBodyUploads(root, root.resolve(id));
-                try (var existingDirs = Files.list(root)) {
-                    long sessions = existingDirs.filter(Files::isDirectory).count();
-                    if (sessions >= 20) {
-                        throw new IllegalArgumentException("同时进行的上传会话过多，请稍后重试");
-                    }
-                }
                 Path dir = root.resolve(id);
-                Files.createDirectories(dir);
+                // 计数、过期清理与建目录在同一把锁内原子完成
+                UPLOAD_INIT_LOCK.lock();
                 try {
-                    if (Files.getFileStore(dir).supportsFileAttributeView("posix")) {
-                        Files.setPosixFilePermissions(dir,
-                            java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+                    cleanupOldBodyUploads(root, dir);
+                    try (var existingDirs = Files.list(root)) {
+                        long sessions = existingDirs.filter(Files::isDirectory).count();
+                        if (sessions >= 20) {
+                            throw new IllegalArgumentException("同时进行的上传会话过多，请稍后重试");
+                        }
                     }
-                } catch (Exception ignored) {
-                    // 非 POSIX 文件系统忽略
+                    Files.createDirectories(dir);
+                    try {
+                        if (Files.getFileStore(dir).supportsFileAttributeView("posix")) {
+                            Files.setPosixFilePermissions(dir,
+                                java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+                        }
+                    } catch (Exception ignored) {
+                        // 非 POSIX 文件系统忽略
+                    }
+                    Files.writeString(dir.resolve("meta.txt"), String.valueOf(total), StandardCharsets.UTF_8);
+                } finally {
+                    UPLOAD_INIT_LOCK.unlock();
                 }
-                Files.writeString(dir.resolve("meta.txt"), String.valueOf(total), StandardCharsets.UTF_8);
                 return new ChunkInitView(id);
             }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view))
@@ -393,6 +421,8 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 } finally {
                     Files.deleteIfExists(tmp);
                 }
+                // 刷新会话活动时间，避免长批次上传进行中被 24h 清理误判为过期
+                Files.setLastModifiedTime(dir.resolve("meta.txt"), java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis()));
                 return new ChunkAckView(true, index);
             }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view))
@@ -620,6 +650,27 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                         .bodyValue(new LetterCreatedView(finalName));
                 });
             });
+    }
+
+    /** 仅切换启用状态：重取最新对象只改 spec.enabled，绝不覆盖管理员正在编辑的其它字段（HALO-041）。 */
+    private Mono<ServerResponse> toggleLetterEnabled(ServerRequest request) {
+        var name = request.pathVariable("name");
+        return request.bodyToMono(LetterEnabledRequest.class)
+            .flatMap(body -> extensionClient.fetch(GoodnightLetter.class, name)
+                .flatMap(fresh -> {
+                    var spec = fresh.getSpec();
+                    if (spec == null) {
+                        return Mono.error(new IllegalArgumentException("任务配置为空"));
+                    }
+                    spec.setEnabled(Boolean.TRUE.equals(body.enabled()));
+                    return extensionClient.update(fresh);
+                })
+                .doOnNext(updated -> executor.invalidatePreviewCache())
+                .thenReturn(new OkView(true))
+                .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(view))
+                .switchIfEmpty(ServerResponse.status(404).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorMessage("任务不存在"))));
     }
 
     /** 取第一封启用信；没有启用信返回 null（不回退到禁用信）。 */
@@ -986,6 +1037,8 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     for (var item : items) {
                         var spec = item.getSpec();
                         if (spec == null || spec.getEmail() == null || spec.getEmail().isBlank()) continue;
+                        // 未点击确认链接的新登记邮箱不进入可群发名单；null=升级前存量按已确认处理
+                        if (Boolean.FALSE.equals(spec.getVerified())) continue;
                         emails.add(spec.getEmail().trim().toLowerCase(java.util.Locale.ROOT));
                     }
                     if (emails.isEmpty()) {
@@ -1010,6 +1063,51 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 .bodyValue(view));
     }
 
+    /**
+     * 服务端全量搜索与分页：关键词覆盖称呼/邮箱/学校/校墙，状态精确匹配。
+     * Halo 通用 CRD 列表只能按页返回且无子串搜索，分页筛选由服务端基于全量快照完成，
+     * 避免前端「搜索只覆盖当前页」的误导（HALO-041）。
+     */
+    private Mono<ServerResponse> searchSignups(ServerRequest request) {
+        var keyword = nz(request.queryParam("keyword").orElse("")).trim().toLowerCase(java.util.Locale.ROOT);
+        var status = nz(request.queryParam("status").orElse("")).trim().toUpperCase(java.util.Locale.ROOT);
+        int page;
+        int size;
+        try {
+            page = Math.max(0, Integer.parseInt(request.queryParam("page").orElse("0")));
+            size = Math.min(200, Math.max(1, Integer.parseInt(request.queryParam("size").orElse("20"))));
+        } catch (NumberFormatException e) {
+            return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage("分页参数无效"));
+        }
+        long offset = (long) page * size;
+        // 流式过滤 + skip/take：不把全量报名 collectList 到内存，仅保留当前页
+        return extensionClient.listAll(Signup.class, null, Sort.unsorted())
+            .filter(s -> matchesSearch(s, keyword, status))
+            .count()
+            .flatMap(total -> extensionClient.listAll(Signup.class, null, Sort.unsorted())
+                .filter(s -> matchesSearch(s, keyword, status))
+                .skip(offset)
+                .take(size)
+                .collectList()
+                .map(rows -> new SignupSearchView(rows, total, page, size)))
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view));
+    }
+
+    private static boolean matchesSearch(Signup s, String keyword, String status) {
+        var spec = s.getSpec();
+        if (spec == null) return false;
+        if (!status.isEmpty() && !status.equals(nz(spec.getStatus()).toUpperCase(java.util.Locale.ROOT))) {
+            return false;
+        }
+        if (!keyword.isEmpty()) {
+            return java.util.stream.Stream.of(spec.getNickname(), spec.getEmail(),
+                    spec.getSchool(), spec.getWall())
+                .anyMatch(v -> nz(v).toLowerCase(java.util.Locale.ROOT).contains(keyword));
+        }
+        return true;
+    }
+
     private Mono<ServerResponse> exportCsv(ServerRequest request) {
         return signupService.listAllForExport()
             .map(signups -> {
@@ -1032,7 +1130,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                         .append(csv(spec.getIp())).append(',')
                         .append(csv(spec.getProvince())).append(',')
                         .append(csv(spec.getCity())).append(',')
-                        .append(spec.isExchangeSelected() ? "是" : "否").append(',')
+                        .append(!Boolean.FALSE.equals(spec.getExchangeSelected()) ? "是" : "否").append(',')
                         .append(csv(spec.getDeviceId())).append('\n');
                 }
                 return sb.toString();
@@ -1225,6 +1323,11 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             .bodyValue(GoodnightTexts.labels());
     }
 
+    private Mono<ServerResponse> getTextDefaults(ServerRequest request) {
+        return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+            .bodyValue(GoodnightTexts.defaults());
+    }
+
 
     /* ---------- 发信统计 ---------- */
 
@@ -1323,6 +1426,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
         private final java.util.Map<String, Integer> byUser = new java.util.LinkedHashMap<>();
         private final java.util.Map<String, String> emailSchool = new java.util.LinkedHashMap<>();
         private final java.util.Map<String, Integer> signupCount = new java.util.LinkedHashMap<>();
+        private final java.util.List<MemberStatView> members = new java.util.ArrayList<>();
         private final java.util.Map<String, java.util.Set<String>> successEmailsBySchool =
             new java.util.LinkedHashMap<>();
         private final java.util.Set<String> allSuccessEmails = new java.util.HashSet<>();
@@ -1337,6 +1441,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             signupCount.merge(school, 1, Integer::sum);
             var email = lower(spec.getEmail());
             if (!email.isEmpty()) emailSchool.putIfAbsent(email, school);
+            members.add(new MemberStatView(school, nz(spec.getNickname()), email, nz(spec.getStatus())));
         }
 
         void addRecord(SendRecord record) {
@@ -1384,7 +1489,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     successBySchool.getOrDefault(school, 0)))
                 .sorted(java.util.Comparator.<SchoolStatView, String>comparing(SchoolStatView::school))
                 .toList();
-            return new StatsView(totalSent, totalFailed, totalRecords, days, users, bySchool);
+            return new StatsView(totalSent, totalFailed, totalRecords, days, users, bySchool, members);
         }
     }
 
@@ -1509,10 +1614,14 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     public record UserStat(String user, int count) {}
     public record StatsView(int totalSent, int totalFailed, int totalRecords,
                             java.util.List<DayStat> byDay, java.util.List<UserStat> byUser,
-                            java.util.List<SchoolStatView> bySchool) {}
+                            java.util.List<SchoolStatView> bySchool,
+                            java.util.List<MemberStatView> members) {}
     public record SchoolStatView(String school, int signups, int sent) {}
     public record UnsubscribeView(String email, String unsubscribedAt, String source) {}
     public record UnsubscribeRemoveRequest(String email) {}
+    public record SignupSearchView(java.util.List<Signup> items, long total, int page, int size) {}
+    public record LetterEnabledRequest(Boolean enabled) {}
+    public record MemberStatView(String school, String nickname, String email, String status) {}
     public record ErrorMessage(String message) {}
     public record OkView(boolean ok) {}
     public record MailboxTriggerView(boolean started, String message) {}

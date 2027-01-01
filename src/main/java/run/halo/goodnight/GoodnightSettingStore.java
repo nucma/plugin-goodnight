@@ -228,6 +228,14 @@ public class GoodnightSettingStore {
                 var account = cfg.getMailAccounts().get(i);
                 if (account != null && isBlank(account.getPassword())) {
                     var password = secrets.get(GoodnightSecretVault.mailPasswordKey(account, i));
+                    if (password == null) {
+                        for (var legacy : GoodnightSecretVault.legacyMailPasswordKeys(account, i)) {
+                            password = secrets.get(legacy);
+                            if (password != null) {
+                                break;
+                            }
+                        }
+                    }
                     if (password != null) {
                         account.setPassword(password);
                     }
