@@ -69,6 +69,10 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 builder -> builder.operationId("SearchGoodnightSignups")
                     .description("按关键词/状态对全部报名做服务端筛选并分页返回")
                     .tag(tag))
+            .GET("/signups/-/suggest", this::suggestSignupValues,
+                builder -> builder.operationId("SuggestGoodnightSignupValues")
+                    .description("服务端联想定向选项（邮箱/学校/校墙），单次流式扫描并限条返回")
+                    .tag(tag))
             .POST("/mail/test", this::testMail,
                 builder -> builder.operationId("TestGoodnightMail")
                     .description("发送测试邮件验证通知链路")
@@ -177,7 +181,11 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     .tag(tag))
             .GET("/stats", this::getSendStats,
                 builder -> builder.operationId("GetGoodnightSendStats")
-                    .description("发信统计：每日发信数与每人参与次数")
+                    .description("发信统计：仅聚合计数，不含报名者 PII 明细")
+                    .tag(tag))
+            .GET("/stats/-/members", this::getStatsMembers,
+                builder -> builder.operationId("GetGoodnightStatsMembers")
+                    .description("按学校分页读取统计成员明细（仅 manage 角色可读）")
                     .tag(tag))
             .DELETE("/stats", this::clearSendStats,
                 builder -> builder.operationId("ClearGoodnightSendStats")
@@ -1081,18 +1089,79 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 .bodyValue(new ErrorMessage("分页参数无效"));
         }
         long offset = (long) page * size;
-        // 流式过滤 + skip/take：不把全量报名 collectList 到内存，仅保留当前页
+        // 单遍流式扫描：同时累计总数与截取当前页，避免 count/取页各扫一遍导致结果不一致（HALO-240）
         return extensionClient.listAll(Signup.class, null, Sort.unsorted())
-            .filter(s -> matchesSearch(s, keyword, status))
-            .count()
-            .flatMap(total -> extensionClient.listAll(Signup.class, null, Sort.unsorted())
-                .filter(s -> matchesSearch(s, keyword, status))
-                .skip(offset)
-                .take(size)
-                .collectList()
-                .map(rows -> new SignupSearchView(rows, total, page, size)))
+            .reduce(new SearchAccumulator(keyword, status, offset, size),
+                (acc, s) -> { acc.accept(s); return acc; })
+            .map(acc -> new SignupSearchView(acc.rows, acc.total, page, size))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view));
     }
+
+    /** 单遍搜索累加器：仅保留当前页条目和总数，不缓存全量报名。 */
+    private static final class SearchAccumulator {
+        private final String keyword;
+        private final String status;
+        private final long offset;
+        private final int size;
+        private long total;
+        private final java.util.List<Signup> rows = new java.util.ArrayList<>();
+
+        SearchAccumulator(String keyword, String status, long offset, int size) {
+            this.keyword = keyword;
+            this.status = status;
+            this.offset = offset;
+            this.size = size;
+        }
+
+        void accept(Signup s) {
+            if (!matchesSearch(s, keyword, status)) return;
+            long index = total++;
+            if (index >= offset && rows.size() < size) {
+                rows.add(s);
+            }
+        }
+    }
+
+    /**
+     * 定向选项服务端联想（HALO-041/025）：单次流式扫描、按关键词匹配并去重限条，
+     * 不再把全量报名列表一次性塞进浏览器。
+     */
+    private Mono<ServerResponse> suggestSignupValues(ServerRequest request) {
+        var field = nz(request.queryParam("field").orElse("email")).trim().toLowerCase(java.util.Locale.ROOT);
+        if (!java.util.Set.of("email", "school", "wall", "nickname").contains(field)) {
+            return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage("field 参数无效"));
+        }
+        var keyword = nz(request.queryParam("keyword").orElse("")).trim().toLowerCase(java.util.Locale.ROOT);
+        int limit;
+        try {
+            limit = Math.min(100, Math.max(1, Integer.parseInt(request.queryParam("limit").orElse("50"))));
+        } catch (NumberFormatException e) {
+            return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage("limit 参数无效"));
+        }
+        return extensionClient.listAll(Signup.class, null, Sort.unsorted())
+            .reduce(new java.util.LinkedHashSet<String>(), (set, s) -> {
+                var spec = s.getSpec();
+                if (spec == null || set.size() >= limit) return set;
+                String value = switch (field) {
+                    case "email" -> nz(spec.getEmail());
+                    case "school" -> nz(spec.getSchool());
+                    case "wall" -> nz(spec.getWall());
+                    case "nickname" -> nz(spec.getNickname());
+                    default -> "";
+                };
+                if (!value.isEmpty() && (keyword.isEmpty()
+                    || value.toLowerCase(java.util.Locale.ROOT).contains(keyword))) {
+                    set.add(value);
+                }
+                return set;
+            })
+            .map(values -> new SuggestView(values.stream().sorted().toList()))
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view));
+    }
+
+    public record SuggestView(java.util.List<String> values) {}
 
     private static boolean matchesSearch(Signup s, String keyword, String status) {
         var spec = s.getSpec();
@@ -1130,7 +1199,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                         .append(csv(spec.getIp())).append(',')
                         .append(csv(spec.getProvince())).append(',')
                         .append(csv(spec.getCity())).append(',')
-                        .append(!Boolean.FALSE.equals(spec.getExchangeSelected()) ? "是" : "否").append(',')
+                        .append(Boolean.TRUE.equals(spec.getExchangeSelected()) ? "是" : "否").append(',')
                         .append(csv(spec.getDeviceId())).append('\n');
                 }
                 return sb.toString();
@@ -1426,7 +1495,6 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
         private final java.util.Map<String, Integer> byUser = new java.util.LinkedHashMap<>();
         private final java.util.Map<String, String> emailSchool = new java.util.LinkedHashMap<>();
         private final java.util.Map<String, Integer> signupCount = new java.util.LinkedHashMap<>();
-        private final java.util.List<MemberStatView> members = new java.util.ArrayList<>();
         private final java.util.Map<String, java.util.Set<String>> successEmailsBySchool =
             new java.util.LinkedHashMap<>();
         private final java.util.Set<String> allSuccessEmails = new java.util.HashSet<>();
@@ -1441,7 +1509,6 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             signupCount.merge(school, 1, Integer::sum);
             var email = lower(spec.getEmail());
             if (!email.isEmpty()) emailSchool.putIfAbsent(email, school);
-            members.add(new MemberStatView(school, nz(spec.getNickname()), email, nz(spec.getStatus())));
         }
 
         void addRecord(SendRecord record) {
@@ -1489,7 +1556,58 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     successBySchool.getOrDefault(school, 0)))
                 .sorted(java.util.Comparator.<SchoolStatView, String>comparing(SchoolStatView::school))
                 .toList();
-            return new StatsView(totalSent, totalFailed, totalRecords, days, users, bySchool, members);
+            return new StatsView(totalSent, totalFailed, totalRecords, days, users, bySchool);
+        }
+    }
+
+    /**
+     * 统计成员明细（manage 专属，按学校分页懒加载）：view 只能拿聚合统计，无法批量窃取邮箱/昵称 PII。
+     * 单遍流式扫描同时累计总数与当前页，避免双遍全表（HALO-233/015/149/025）。
+     */
+    private Mono<ServerResponse> getStatsMembers(ServerRequest request) {
+        var school = nz(request.queryParam("school").orElse("")).trim();
+        int page;
+        int size;
+        try {
+            page = Math.max(0, Integer.parseInt(request.queryParam("page").orElse("0")));
+            size = Math.min(200, Math.max(1, Integer.parseInt(request.queryParam("size").orElse("200"))));
+        } catch (NumberFormatException e) {
+            return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage("分页参数无效"));
+        }
+        long offset = (long) page * size;
+        var acc = new MemberPageAccumulator(school, offset, size);
+        return extensionClient.listAll(Signup.class, null, Sort.unsorted())
+            .reduce(acc, (a, s) -> { a.accept(s); return a; })
+            .map(a -> new StatsMembersView(a.rows, a.total, page, size))
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view));
+    }
+
+    private static final class MemberPageAccumulator {
+        private final String school;
+        private final long offset;
+        private final int size;
+        private long total;
+        private final java.util.List<MemberStatView> rows = new java.util.ArrayList<>();
+
+        MemberPageAccumulator(String school, long offset, int size) {
+            this.school = school;
+            this.offset = offset;
+            this.size = size;
+        }
+
+        void accept(Signup signup) {
+            var spec = signup.getSpec();
+            if (spec == null) return;
+            var s = nz(spec.getSchool());
+            if (s.isEmpty()) return;
+            if (!school.isEmpty() && !school.equals(s)) return;
+            var email = lower(spec.getEmail());
+            if (email.isEmpty()) return;
+            long index = total++;
+            if (index >= offset && rows.size() < size) {
+                rows.add(new MemberStatView(s, nz(spec.getNickname()), email, nz(spec.getStatus())));
+            }
         }
     }
 
@@ -1614,8 +1732,8 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     public record UserStat(String user, int count) {}
     public record StatsView(int totalSent, int totalFailed, int totalRecords,
                             java.util.List<DayStat> byDay, java.util.List<UserStat> byUser,
-                            java.util.List<SchoolStatView> bySchool,
-                            java.util.List<MemberStatView> members) {}
+                            java.util.List<SchoolStatView> bySchool) {}
+    public record StatsMembersView(java.util.List<MemberStatView> items, long total, int page, int size) {}
     public record SchoolStatView(String school, int signups, int sent) {}
     public record UnsubscribeView(String email, String unsubscribedAt, String source) {}
     public record UnsubscribeRemoveRequest(String email) {}

@@ -37,8 +37,8 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
     /** 锁冲突重试最长持续时间：超过则停止自动重试，避免无限推迟。 */
     static final Duration MAX_LOCK_RETRY_WINDOW = Duration.ofMinutes(30);
     /** 单次发送阻塞上限（略大于邮件服务 6 小时整批超时）。 */
-    /** 与批量发信目标时长（1 小时）对齐，避免大名单 5 分钟超时后被误判失败/重复投递。 */
-    static final Duration SEND_TIMEOUT = Duration.ofMinutes(70);
+    /** 略大于批量发信 6 小时整批超时，大名单不会被外层提前取消；逐封即时落库保证已发记录不丢。 */
+    static final Duration SEND_TIMEOUT = Duration.ofHours(7);
     /** sending 状态卡死阈值：大名单发送可能超过 90 分钟，阈值放宽到 8 小时避免误判。 */
     static final Duration SENDING_STALE = Duration.ofHours(8);
     static final String LOCK_RETRY_FLAG = "锁冲突推迟重试";
@@ -321,13 +321,32 @@ public class GoodnightLetterReconciler implements Reconciler<Reconciler.Request>
         return false;
     }
 
+    /**
+     * 字段级合并写回：只更新 status 与「停用」标记，不拿旧快照整包覆盖并发编辑的正文/标题/收件配置（HALO-028）。
+     */
     private void safeUpdate(GoodnightLetter letter) {
-        try {
-            bodyStore.offload(letter);
-            client.update(letter);
-        } catch (Throwable e) {
-            log.warn("定时晚安信状态写回失败: {}", e.toString());
+        var name = letter.getMetadata() == null ? null : letter.getMetadata().getName();
+        if (name == null || name.isBlank()) {
+            return;
         }
+        var desiredStatus = letter.getStatus();
+        boolean desiredDisable = letter.getSpec() != null && !letter.getSpec().isEnabled();
+        updateFresh(name, fresh -> {
+            if (fresh.getSpec() != null && desiredDisable) {
+                fresh.getSpec().setEnabled(false);
+            }
+            if (desiredStatus != null) {
+                var st = ensureStatus(fresh);
+                st.setSent(desiredStatus.isSent());
+                st.setSending(desiredStatus.isSending());
+                st.setSendingSince(desiredStatus.getSendingSince());
+                st.setLastRunAt(desiredStatus.getLastRunAt());
+                st.setNextRunAt(desiredStatus.getNextRunAt());
+                st.setLastSentCount(desiredStatus.getLastSentCount());
+                st.setLastFailedCount(desiredStatus.getLastFailedCount());
+                st.setMessage(desiredStatus.getMessage());
+            }
+        });
     }
 
     private void updateFresh(String name, Consumer<GoodnightLetter> editor) {

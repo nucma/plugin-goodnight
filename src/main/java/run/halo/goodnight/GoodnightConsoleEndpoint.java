@@ -55,6 +55,7 @@ public class GoodnightConsoleEndpoint implements CustomEndpoint {
     private final GoodnightSendExecutor sendExecutor;
     private final ReactiveExtensionClient extensionClient;
     private final LoginGuard loginGuard;
+    private final GoodnightCronGuard cronGuard;
 
     /** token -> 过期时间（静态保存，设置页改授权码时可一次性吊销全部旧会话）。 */
     private static final Map<String, Instant> SESSIONS = new ConcurrentHashMap<>();
@@ -309,7 +310,14 @@ public class GoodnightConsoleEndpoint implements CustomEndpoint {
                         spec.setMailBody(body.body() == null ? "" : body.body());
                         return existing;
                     })
-                    .flatMap(extensionClient::update)))
+                    .flatMap(extensionClient::update)
+                    // 备份用户自定义 cron，避免插件升级重新应用 YAML 时被覆盖回默认值（HALO-045）
+                    .flatMap(saved -> {
+                        var cron = saved.getSpec() == null ? "" : saved.getSpec().getCron();
+                        return Mono.fromRunnable(() -> cronGuard.backup(cron))
+                            .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                            .thenReturn(saved);
+                    })))
             .flatMap(saved -> ok(new OkView(true)))
             .onErrorResume(UnauthorizedException.class, e -> unauthorized(e.getMessage()));
     }

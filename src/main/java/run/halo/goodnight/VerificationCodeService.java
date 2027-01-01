@@ -277,14 +277,15 @@ public class VerificationCodeService {
 
     /**
      * 锁定按「邮箱 + IP」组合（HALO-187）：第三方从其它 IP 输错不会锁住受害者；
-     * 另对确实发过验证码的邮箱设跨 IP 的分布式爆破阈值，兼顾「不能被分布式爆破」与「不能被他人续锁」。
+     * 跨 IP 分布式失败只按时间窗衰减计分并渐进增加校验延迟，绝不硬锁受害者邮箱。
      */
     private static final int MAX_FAILURES_PER_EMAIL = 5;
-    private static final int MAX_DISTRIBUTED_FAILURES = 20;
+    private static final double DISTRIBUTED_DELAY_THRESHOLD = 20.0;
     private static final Duration FAILURE_LOCK = Duration.ofMinutes(10);
+    private static final Duration FAILURE_DECAY_WINDOW = Duration.ofSeconds(60);
     private static final int MAX_TRACKED_FAILURES = 2000;
     private static final String DEFAULT_IP = "unknown";
-    private record FailureState(int count, Instant lockedUntil) {}
+    private record FailureState(double score, Instant lastFailure, Instant lockedUntil) {}
     private final Map<String, FailureState> failures = new ConcurrentHashMap<>();
     private final Map<String, FailureState> distributedFailures = new ConcurrentHashMap<>();
 
@@ -292,11 +293,18 @@ public class VerificationCodeService {
         return normalized + "|" + (ip == null || ip.isBlank() ? DEFAULT_IP : ip);
     }
 
+    /** 指数时间窗衰减：60 秒内无新失败则旧分数持续衰减，避免历史失败永久累积。 */
+    private static double decayedScore(FailureState old, Instant now) {
+        if (old == null) return 0.0;
+        long elapsed = Math.max(0L, Duration.between(old.lastFailure(), now).toMillis());
+        return old.score() * Math.exp(-elapsed / (double) FAILURE_DECAY_WINDOW.toMillis());
+    }
+
     private void pruneFailures(Instant now) {
         for (var map : java.util.List.of(failures, distributedFailures)) {
             map.entrySet().removeIf(e -> e.getValue() == null
-                || (e.getValue().lockedUntil() != null && !e.getValue().lockedUntil().isAfter(now))
-                    && e.getValue().count() == 0);
+                || (decayedScore(e.getValue(), now) < 0.5
+                    && (e.getValue().lockedUntil() == null || !e.getValue().lockedUntil().isAfter(now))));
             if (map.size() > MAX_TRACKED_FAILURES) {
                 // 只淘汰未锁定条目并保留活跃锁定，绝不 clear() 整表
                 int excess = map.size() - MAX_TRACKED_FAILURES;
@@ -314,39 +322,48 @@ public class VerificationCodeService {
 
     private boolean isLocked(String normalized, String ip, Instant now) {
         var local = failures.get(failureKey(normalized, ip));
-        if (local != null && local.lockedUntil() != null && local.lockedUntil().isAfter(now)) {
-            return true;
-        }
+        return local != null && local.lockedUntil() != null && local.lockedUntil().isAfter(now);
+    }
+
+    /** 分布式高频失败只渐进延迟（上限 800ms），不设置锁定，避免他人恶意续锁受害者邮箱。 */
+    private void progressiveDistributedDelay(String normalized, Instant now) {
         var global = distributedFailures.get(normalized);
-        return global != null && global.lockedUntil() != null && global.lockedUntil().isAfter(now);
+        if (global == null) return;
+        double score = decayedScore(global, now);
+        if (score < DISTRIBUTED_DELAY_THRESHOLD) return;
+        long millis = Math.min(800L, (long) ((score - DISTRIBUTED_DELAY_THRESHOLD + 1) * 20));
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void recordFailure(String normalized, String ip, Instant now) {
         pruneFailures(now);
         var key = failureKey(normalized, ip);
         failures.compute(key, (k, old) -> {
-            int count = old == null ? 1 : old.count() + 1;
             if (old != null && old.lockedUntil() != null && old.lockedUntil().isAfter(now)) {
                 return old; // 仍在锁定期，不累加也不解锁
             }
-            if (count >= MAX_FAILURES_PER_EMAIL) {
-                return new FailureState(0, now.plus(FAILURE_LOCK));
+            double score = decayedScore(old, now) + 1.0;
+            if (score >= MAX_FAILURES_PER_EMAIL) {
+                return new FailureState(0.0, now, now.plus(FAILURE_LOCK));
             }
-            return new FailureState(count, null);
+            return new FailureState(score, now, null);
         });
-        // 仅对「确实发过验证码」的邮箱累计跨 IP 失败，避免无关第三方通过猜测锁住受害者
+        // 仅对「确实发过验证码」的邮箱累计跨 IP 失败，且永不硬锁（只渐进延迟）
         if (codes.containsKey(normalized)) {
             distributedFailures.compute(normalized, (k, old) -> {
-                int count = old == null ? 1 : old.count() + 1;
-                if (old != null && old.lockedUntil() != null && old.lockedUntil().isAfter(now)) {
-                    return old;
-                }
-                if (count >= MAX_DISTRIBUTED_FAILURES) {
-                    return new FailureState(0, now.plus(FAILURE_LOCK));
-                }
-                return new FailureState(count, null);
+                double score = Math.min(100.0, decayedScore(old, now) + 1.0);
+                return new FailureState(score, now, null);
             });
         }
+    }
+
+    private void clearFailures(String normalized, String ip) {
+        failures.remove(failureKey(normalized, ip));
+        distributedFailures.remove(normalized);
     }
 
     /** 校验验证码，成功即消费（一次性）：匹配到就清空该邮箱全部码，未匹配不得消费任何码。 */
@@ -393,8 +410,9 @@ public class VerificationCodeService {
             return alive.isEmpty() ? null : alive;
         });
         if (matched[0]) {
-            failures.remove(failureKey(normalized, ip));
+            clearFailures(normalized, ip);
         } else {
+            progressiveDistributedDelay(normalized, now);
             recordFailure(normalized, ip, now);
         }
         return matched[0];
@@ -405,10 +423,6 @@ public class VerificationCodeService {
         var failure = failures.get(key);
         if (failure != null && failure.lockedUntil() != null && !failure.lockedUntil().isAfter(now)) {
             failures.remove(key, failure);
-        }
-        var global = distributedFailures.get(normalized);
-        if (global != null && global.lockedUntil() != null && !global.lockedUntil().isAfter(now)) {
-            distributedFailures.remove(normalized, global);
         }
     }
 
@@ -449,9 +463,10 @@ public class VerificationCodeService {
             return alive.isEmpty() ? null : alive;
         });
         if (matched[0]) {
-            failures.remove(failureKey(normalized, ip));
+            clearFailures(normalized, ip);
             return true;
         }
+        progressiveDistributedDelay(normalized, now);
         recordFailure(normalized, ip, now);
         return false;
     }

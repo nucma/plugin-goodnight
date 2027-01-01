@@ -259,7 +259,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                     return Mono.error(new IllegalArgumentException("填写内容过长"));
                 }
                 // 前置校验收制在发码之前：名额满/学校未参与时直接拦截，不发送验证码邮件，减轻邮件负担
-                var probe = new SignupRequest(email, null, null, school, null, null, null);
+                var probe = new SignupRequest(email, null, null, school, null, null, null, null);
                 return ensureSignupOpen(probe)
                     .then(ensureSchoolAllowed(probe, request))
                     .then(ensureQuotaAvailable(probe))
@@ -684,7 +684,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         if (deviceId != null && deviceId.length() > 128) {
             deviceId = deviceId.substring(0, 128);
         }
-        return Mono.just(new SignupRequest(email, body.code(), nickname, school, wall, wish, deviceId));
+        return Mono.just(new SignupRequest(email, body.code(), nickname, school, wall, wish, deviceId, body.exchangeSelected()));
     }
 
     /** 仅拦截控制字符与尖括号；&、引号、反斜杠由输出层统一转义，不再误拒合法校名。 */
@@ -829,7 +829,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 if (!consumeWaitlistCaptcha(body.captchaToken(), answer, ip)) {
                     return Mono.error(new IllegalArgumentException("验证码错误或已过期，请重新输入"));
                 }
-                return registerWaitlist(normalizeEmail(email));
+                return registerWaitlist(normalizeEmail(email), request);
             })
             .onErrorResume(IllegalArgumentException.class, e -> ServerResponse.badRequest()
                 .contentType(MediaType.APPLICATION_JSON)
@@ -841,14 +841,42 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             }));
     }
 
-    private Mono<ServerResponse> registerWaitlist(String normalized) {
+    /** 候补确认令牌有效期（7 天）与重复登记重发冷却（60 秒）。 */
+    private static final Duration WAITLIST_CONFIRM_TTL = Duration.ofDays(7);
+    private static final long WAITLIST_RESEND_COOLDOWN_MS = 60_000L;
+
+    private Mono<ServerResponse> registerWaitlist(String normalized, ServerRequest request) {
         var options = ListOptions.builder()
             .andQuery(equal("spec.email", normalized)).build();
-        return client.listAll(GoodnightWaitlist.class, options, Sort.unsorted()).collectList()
+        var baseUrl = resolveSiteBaseUrl(request);
+        return baseUrl.flatMap(root -> {
+            if (root == null || root.isBlank()) {
+                return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorResponse("无法确定站点地址，请配置站点根地址后重试"));
+            }
+            return client.listAll(GoodnightWaitlist.class, options, Sort.unsorted()).collectList()
             .flatMap(existing -> {
                 if (!existing.isEmpty()) {
-                    return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                        .bodyValue(new OkView(true, "已登记，无需重复提交"));
+                    var first = existing.get(0);
+                    if (first.getSpec() != null
+                        && Boolean.TRUE.equals(first.getSpec().getVerified())) {
+                        return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                            .bodyValue(new OkView(true, "已登记并确认，无需重复提交"));
+                    }
+                    var lastSent = first.getSpec() == null ? 0L : parseLongSafe(first.getSpec().getConfirmSentAt());
+                    if (System.currentTimeMillis() - lastSent < WAITLIST_RESEND_COOLDOWN_MS) {
+                        return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                            .bodyValue(new OkView(true, "已登记，确认邮件已发送，请查收邮箱（稍后可重新发送）"));
+                    }
+                    // 未确认重复登记：换发一次性新令牌并重发确认信，避免首封丢失导致卡死（HALO-235/021）
+                    var token = randomCaptchaToken() + randomCaptchaToken();
+                    first.getSpec().setConfirmToken(token);
+                    first.getSpec().setConfirmExpiresAt(Instant.now().plus(WAITLIST_CONFIRM_TTL).toString());
+                    first.getSpec().setConfirmSentAt(String.valueOf(System.currentTimeMillis()));
+                    return client.update(first)
+                        .then(sendWaitlistConfirmation(normalized, token, root))
+                        .then(ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                            .bodyValue(new OkView(true, "已重新发送确认邮件，请到邮箱点击确认链接完成订阅")));
                 }
                 var item = new GoodnightWaitlist();
                 var metadata = new Metadata();
@@ -859,15 +887,30 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 spec.setCreatedAt(TIME_FORMATTER.format(Instant.now().atZone(ZONE_SHANGHAI)));
                 spec.setSource("quota-full");
                 spec.setVerified(false);
+                var token = randomCaptchaToken() + randomCaptchaToken();
+                spec.setConfirmToken(token);
+                spec.setConfirmExpiresAt(Instant.now().plus(WAITLIST_CONFIRM_TTL).toString());
+                spec.setConfirmSentAt(String.valueOf(System.currentTimeMillis()));
                 item.setSpec(spec);
                 return client.create(item)
-                    .flatMap(saved -> sendWaitlistConfirmation(normalized).thenReturn(saved))
+                    .flatMap(saved -> sendWaitlistConfirmation(normalized, token, root).thenReturn(saved))
                     .then(ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                         .bodyValue(new OkView(true, "已登记，请到邮箱点击确认链接完成订阅")));
             });
+        });
     }
 
-    /** 候补邮箱所有权确认（双重选择加入）：HMAC 校验通过后把该邮箱标记为已验证。 */
+    private static long parseLongSafe(String raw) {
+        try {
+            return raw == null || raw.isBlank() ? 0L : Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
+    }
+
+    /**
+     * 候补邮箱所有权确认（双重选择加入）：一次性且 7 天内有效的随机令牌校验通过后标记已验证并清空令牌。
+     */
     private Mono<ServerResponse> confirmWaitlist(ServerRequest request) {
         var email = StringUtils.trimToNull(request.queryParam("email").orElse(null));
         var token = StringUtils.trimToNull(request.queryParam("token").orElse(null));
@@ -875,41 +918,43 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             return htmlResponse("确认链接无效", "确认链接缺少必要参数。");
         }
         var normalized = normalizeEmail(email);
-        return waitlistConfirmToken(normalized)
-            .flatMap(expected -> {
-                if (!MessageDigest.isEqual(expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                    token.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
-                    return htmlResponse("确认链接无效", "链接已失效或邮箱不匹配，请重新登记。");
+        var options = ListOptions.builder()
+            .andQuery(equal("spec.email", normalized)).build();
+        return client.listAll(GoodnightWaitlist.class, options, Sort.unsorted())
+            .collectList()
+            .flatMap(items -> {
+                if (items.isEmpty()) {
+                    return htmlResponse("未找到登记", "该邮箱尚未登记候补，无需确认。");
                 }
-                var options = ListOptions.builder()
-                    .andQuery(equal("spec.email", normalized)).build();
-                return client.listAll(GoodnightWaitlist.class, options, Sort.unsorted())
-                    .collectList()
-                    .flatMap(items -> {
-                        if (items.isEmpty()) {
-                            return htmlResponse("未找到登记", "该邮箱尚未登记候补，无需确认。");
-                        }
-                        return Mono.when(items.stream()
-                                .filter(item -> item.getSpec() != null
-                                    && !Boolean.TRUE.equals(item.getSpec().getVerified()))
-                                .map(item -> {
-                                    item.getSpec().setVerified(true);
-                                    return client.update(item).then();
-                                })
-                                .toList())
-                            .then(htmlResponse("订阅已确认", "邮箱已验证，下一轮报名开放时将通知你。"));
-                    });
+                var item = items.get(0);
+                var spec = item.getSpec();
+                if (spec == null || Boolean.TRUE.equals(spec.getVerified())) {
+                    return htmlResponse("订阅已确认", "邮箱已验证，无需重复确认。");
+                }
+                var expected = spec.getConfirmToken();
+                if (expected == null || expected.isBlank()
+                    || !MessageDigest.isEqual(expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        token.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+                    return htmlResponse("确认链接无效", "链接已失效或已被使用，请重新登记获取新链接。");
+                }
+                try {
+                    var expires = Instant.parse(spec.getConfirmExpiresAt());
+                    if (expires.isBefore(Instant.now())) {
+                        return htmlResponse("确认链接已过期", "链接已超过 7 天有效期，请重新登记获取新链接。");
+                    }
+                } catch (Exception e) {
+                    return htmlResponse("确认链接无效", "链接已失效，请重新登记获取新链接。");
+                }
+                spec.setVerified(true);
+                spec.setConfirmToken(null);
+                spec.setConfirmExpiresAt(null);
+                return client.update(item)
+                    .then(htmlResponse("订阅已确认", "邮箱已验证，下一轮报名开放时将通知你。"));
             })
             .onErrorResume(error -> {
                 log.warn("候补邮箱确认失败: {}", error.toString());
                 return htmlResponse("确认失败", "系统暂时不可用，请稍后重试。");
             });
-    }
-
-    /** 与退订密钥隔离域名的 HMAC，防止退订令牌复用为候补确认令牌。 */
-    private Mono<String> waitlistConfirmToken(String normalizedEmail) {
-        return secretStore.get().map(secret -> signHmac(
-            "waitlist-confirm|" + normalizedEmail + "|" + secret, secret));
     }
 
     private static String signHmac(String payload, String secret) {
@@ -927,22 +972,57 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         }
     }
 
-    private Mono<Void> sendWaitlistConfirmation(String normalizedEmail) {
-        return waitlistConfirmToken(normalizedEmail).flatMap(token -> setting.get()
-            .map(cfg -> {
-                var root = cfg.getSiteBaseUrl() == null || cfg.getSiteBaseUrl().isBlank()
-                    ? "https://nucma.cn" : cfg.getSiteBaseUrl().replaceAll("/+$", "");
-                var link = root + "/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/waitlist/confirm"
-                    + "?email=" + java.net.URLEncoder.encode(normalizedEmail, java.nio.charset.StandardCharsets.UTF_8)
-                    + "&token=" + token;
-                var html = "<div style='max-width:560px;margin:0 auto;padding:24px;font-family:sans-serif;color:#3b3450'>"
-                    + "<h2>晚安计划 · 候补通知确认</h2>"
-                    + "<p>你已登记下一轮报名开放通知。请点击下面链接确认邮箱所有权，未确认的邮箱不会进入通知名单：</p>"
-                    + "<p><a href='" + link + "' style='display:inline-block;padding:10px 18px;background:#6d4f96;color:#fff;border-radius:8px;text-decoration:none'>确认订阅</a></p>"
-                    + "<p style='font-size:12px;color:#9a8fae'>若非本人操作，忽略本邮件即可。</p></div>";
-                return receiptMailService.sendRaw(normalizedEmail, null,
-                    "晚安计划 · 请确认候补通知订阅", html);
-            }))
+    /**
+     * 动态解析站点根地址：优先后台 siteBaseUrl，未配置时按请求 Host/Forwarded 头生成，
+     * 绝不硬编码第三方域名（HALO-235）。
+     */
+    private Mono<String> resolveSiteBaseUrl(ServerRequest request) {
+        return setting.get().map(cfg -> {
+            var configured = cfg.getSiteBaseUrl();
+            if (configured != null && !configured.isBlank()) {
+                var value = configured.trim().replaceAll("/+$", "");
+                if (value.startsWith("http://") || value.startsWith("https://")) {
+                    return value;
+                }
+            }
+            String scheme = request.uri().getScheme() == null ? "https" : request.uri().getScheme();
+            var forwardedProto = request.headers().firstHeader("X-Forwarded-Proto");
+            if (forwardedProto != null && !forwardedProto.isBlank()) {
+                var first = forwardedProto.split(",")[0].trim().toLowerCase(Locale.ROOT);
+                if (first.equals("http") || first.equals("https")) {
+                    scheme = first;
+                }
+            }
+            var host = request.headers().firstHeader("X-Forwarded-Host");
+            if (host == null || host.isBlank()) {
+                host = request.headers().firstHeader("Host");
+            }
+            if (host != null && !host.isBlank()) {
+                var first = host.split(",")[0].trim();
+                if (first.matches("[A-Za-z0-9.-]+(?::\\d{1,5})?")) {
+                    return scheme + "://" + first;
+                }
+            }
+            return "";
+        });
+    }
+
+    private Mono<Void> sendWaitlistConfirmation(String normalizedEmail, String token, String baseUrl) {
+        if (token == null || token.isBlank()) {
+            return Mono.empty();
+        }
+        var root = baseUrl == null ? "" : baseUrl.trim();
+        var link = (root.isEmpty() ? "" : root)
+            + "/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/waitlist/confirm"
+            + "?email=" + java.net.URLEncoder.encode(normalizedEmail, java.nio.charset.StandardCharsets.UTF_8)
+            + "&token=" + java.net.URLEncoder.encode(token, java.nio.charset.StandardCharsets.UTF_8);
+        var html = "<div style='max-width:560px;margin:0 auto;padding:24px;font-family:sans-serif;color:#3b3450'>"
+            + "<h2>晚安计划 · 候补通知确认</h2>"
+            + "<p>你已登记下一轮报名开放通知。请点击下面链接确认邮箱所有权，未确认的邮箱不会进入通知名单：</p>"
+            + "<p><a href='" + link + "' style='display:inline-block;padding:10px 18px;background:#6d4f96;color:#fff;border-radius:8px;text-decoration:none'>确认订阅</a></p>"
+            + "<p style='font-size:12px;color:#9a8fae'>链接 7 天内有效；若非本人操作，忽略本邮件即可。</p></div>";
+        return receiptMailService.sendRaw(normalizedEmail, null,
+            "晚安计划 · 请确认候补通知订阅", html)
             .then()
             .onErrorResume(error -> {
                 // 确认信非关键路径：发信失败不回滚登记，管理员仍可在后台手动删除未确认条目
@@ -985,6 +1065,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         var image = new java.awt.image.BufferedImage(112, 40,
             java.awt.image.BufferedImage.TYPE_INT_RGB);
             var g = image.createGraphics();
+            try {
             g.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING,
                 java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
             g.setColor(new java.awt.Color(0xfaf7fd));
@@ -1016,7 +1097,10 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                     100 + CAPTCHA_RANDOM.nextInt(80), 140 + CAPTCHA_RANDOM.nextInt(80)));
                 g.fillRect(CAPTCHA_RANDOM.nextInt(112), CAPTCHA_RANDOM.nextInt(40), 1, 1);
             }
-            g.dispose();
+            } finally {
+                // 异常路径也必须释放 AWT 原生绘图资源（HALO-213）
+                g.dispose();
+            }
             var out = new java.io.ByteArrayOutputStream();
             if (!javax.imageio.ImageIO.write(image, "png", out)) {
                 throw new IllegalStateException("PNG 编码器不可用");
@@ -1076,6 +1160,8 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
         spec.setProvince(province);
         spec.setCity(city);
         spec.setDeviceId(body.deviceId());
+        // 明示同意才允许进入交换卡池；未传/历史缺省一律记 false（HALO-236/138）
+        spec.setExchangeSelected(Boolean.TRUE.equals(body.exchangeSelected()));
         signup.setSpec(spec);
         return signup;
     }
@@ -1287,11 +1373,11 @@ button{font:inherit;font-size:14px;padding:10px 20px;border-radius:8px;cursor:po
   <h1 id="ttl">%s</h1>
   <div class="desc" id="desc">%s</div>
   <div class="row" id="step1">
-    <button class="ghost" onclick="location.href='https://nucma.cn'">%s</button>
+    <button class="ghost" onclick="location.href='/'">%s</button>
     <button class="primary" onclick="showWarn()">%s</button>
   </div>
   <div class="row hidden" id="step2">
-    <button class="ghost" onclick="location.href='https://nucma.cn'">%s</button>
+    <button class="ghost" onclick="location.href='/'">%s</button>
     <button class="primary" onclick="doUnsubscribe()">%s</button>
   </div>
   <div class="tip" id="tip">全国高校自媒体联盟 · 晚安计划</div>
@@ -1361,7 +1447,7 @@ h1{font-size:21px;margin:0 0 18px;color:#f4dfae;font-weight:600}
 <div class="card">
   <h1>%s</h1>
   <div class="desc">%s</div>
-  <a class="back" href="https://nucma.cn">返回晚安计划首页</a>
+  <a class="back" href="/">返回晚安计划首页</a>
   <div class="tip">全国高校自媒体联盟 · 晚安计划</div>
 </div>
 </body></html>
@@ -1438,7 +1524,8 @@ h1{font-size:20px;color:#f4dfae}p{line-height:1.9;color:#ded6c6}
     /** 修改本人寄语请求：凭一次性验证码确认归属。 */
     public record WishUpdateRequest(String email, String code, String wish) {}
     public record SignupRequest(String email, String code, String nickname,
-                                String school, String wall, String wish, String deviceId) {}
+                                String school, String wall, String wish, String deviceId,
+                                Boolean exchangeSelected) {}
     public record OkView(boolean ok, String message, int rank, int total) {
         /** 兼容发送验证码 / 退订等不需要名次的返回 */
         public OkView(boolean ok, String message) {

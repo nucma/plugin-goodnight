@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 0.0.63 · 2027-01-01（第四轮复检总表 · 晚安与抽卡清零）
+
+*影响面：发信并发落库与跨实例租约、后台统计权限口径、公开配置与候补确认、邮件通道与后台下拉组件；报名、退订与抽卡数据零迁移。*
+- 【高】发信落库改为逐封即时有界并发（`Sinks.Many<Mono<Void>>` + `flatMap(..., 4)`），不再整批堆积待写任务导致内存与超时风险；新增 ConfigMap 乐观锁租约 `plugin-goodnight-send-lease/lease` 与单调 fencing token（TTL 8h > 整批 7h 上限、冲突重试 5 次、租约损坏 fail-closed），防止多实例重复群发；用户自定义 cron 备份到 `plugin-goodnight-cron-backup` 并在启动恢复。
+- 【高】统计 `StatsView` 移除 `members` 明细，只返回聚合计数，明细移到管理专属 `GET /stats/-/members`；`searchSignups` 改单遍 `SearchAccumulator` 同时计数与取页。
+- 【中】公开配置动态解析 `siteBaseUrl`（配置优先，否则 `X-Forwarded-Proto/Host/Scheme`），移除硬编码 `https://nucma.cn`；候补确认改随机一次性 7 天令牌，未确认重复登记 60s 冷却重发。
+- 【中】`MailOutcome.isAuthenticationFailure` 优先判 `FAILED`，认证失败不再失去换通道机会；SMTP DNS 解析改专用 4 线程有界池并超时取消；`HaloMailService` 改插件自有 fallback 账号，不再直读系统 `notifier-setting-secret`。
+- 【小】`GnSelect.vue` 用 `useId` 生成唯一 `listboxId/controlId`，同步 `aria-controls/aria-labelledby`；后端 172 个单测与构建全通过。
+
 ## 0.0.62 · 2027-01-01（第三轮复检总表 · 晚安与抽卡清零）
 
 *影响面：报名候补确认、验证码与权限、发信与邮箱清理、抽卡记录与统计、发信台 UI；报名、退订与抽卡数据零迁移。*
