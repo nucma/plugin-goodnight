@@ -250,7 +250,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
     private Mono<ServerResponse> setExchangeConsent(ServerRequest request) {
         var name = request.pathVariable("name");
         return request.bodyToMono(ExchangeConsentRequest.class)
-            .flatMap(body -> Mono.<Signup>fromSupplier(() -> client.fetch(Signup.class, name).orElse(null))
+            .flatMap(body -> extensionClient.fetch(Signup.class, name)
                 .flatMap(signup -> {
                     var spec = signup.getSpec();
                     if (spec == null) {
@@ -258,12 +258,13 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                         signup.setSpec(spec);
                     }
                     spec.setExchangeSelected(Boolean.TRUE.equals(body.exchangeSelected()));
-                    return Mono.fromRunnable(() -> client.update(signup));
+                    return extensionClient.update(signup);
                 })
-                .then(ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .flatMap(updated -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                     .bodyValue(new OkView(true)))
-                .switchIfEmpty(ServerResponse.status(404).contentType(MediaType.APPLICATION_JSON)
-                    .bodyValue(new ErrorMessage("报名记录不存在"))));
+                .switchIfEmpty(Mono.defer(() -> ServerResponse.status(404)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorMessage("报名记录不存在")))));
     }
 
     public record ExchangeConsentRequest(Boolean exchangeSelected) {}
