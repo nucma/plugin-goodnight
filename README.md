@@ -31,4 +31,4 @@ export CI=true
 
 ## 版本
 
-`0.MINOR.PATCH`：体系级改动升 MINOR，修复升 PATCH；分支 `cqxql` 开发，`main` 只发版。当前版本 `0.0.65`。报名页新增「抽卡翻信交换同意」勾选并传 `exchangeSelected`（未勾选不影响收信，存量 `null` 按未同意处理，管理员可在后台报名列表补录）；发信邮箱新增备用通道入口。清单 `metadata.name: PluginGoodnight` 为历史大写名，涉及现网数据与 URL，明确不改名。
+`0.MINOR.PATCH`：体系级改动升 MINOR，修复升 PATCH；分支 `cqxql` 开发，`main` 只发版。当前版本 `0.0.66`。报名页新增「抽卡翻信交换同意」勾选并传 `exchangeSelected`（未勾选不影响收信，存量 `null`/`false` 按未同意处理，管理员可在后台报名列表通过 `/signups/{name}/exchange-consent` 补录，0.0.66 修复该入口响应式更新）；发信邮箱新增备用通道入口。清单 `metadata.name: PluginGoodnight` 为历史大写名，涉及现网数据与 URL，明确不改名。
