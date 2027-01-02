@@ -207,12 +207,65 @@ async function resetCounterNow() {
   }
 }
 
+// ===== 卡池计数与空池原因（HALO-353） =====
+const poolStats = reactive({
+  signups: 0,
+  sent: 0,
+  pending: 0,
+  consent: 0,
+  eligible: 0,
+  sentNoConsent: 0,
+  consentNotSent: 0,
+  emptyReason: "",
+  poolRule: "",
+});
+const poolLoading = ref(false);
+const backfilling = ref(false);
+const showBackfillConfirm = ref(false);
+
+async function fetchPoolStats(silent = false) {
+  if (!silent) poolLoading.value = true;
+  try {
+    const { data } = await axiosInstance.get(`${BASE}/pool-stats`);
+    if (data) Object.assign(poolStats, data);
+  } catch (e: any) {
+    if (!silent) {
+      Toast.error("读取卡池诊断失败：" + (e?.response?.data?.error || e?.message || "请稍后重试"));
+    }
+  } finally {
+    if (!silent) poolLoading.value = false;
+  }
+}
+
+async function batchBackfillConsent() {
+  if (backfilling.value) return;
+  backfilling.value = true;
+  try {
+    const { data } = await axiosInstance.post(
+      "/apis/goodnight.plugin.halo.run/v1alpha1/signups/-/exchange-consent/batch",
+      { exchangeSelected: true, scope: "SENT" },
+      { headers: { "Content-Type": "application/json" } }
+    );
+    showBackfillConfirm.value = false;
+    Toast.success(`已补录同意 ${data?.updated ?? 0} 条（扫描已发信 ${data?.scanned ?? 0} 条，失败 ${data?.failed ?? 0} 条）`);
+    await fetchPoolStats(true);
+  } catch (e: any) {
+    Toast.error("批量补录失败：" + (e?.response?.data?.message || e?.message || "请稍后重试"));
+  } finally {
+    backfilling.value = false;
+  }
+}
+
 let timer: ReturnType<typeof setInterval> | null = null;
 onMounted(() => {
   fetchStats();
+  fetchPoolStats();
   fetchSettings();
   timer = setInterval(() => {
-    if (autoRefresh.value && !document.hidden) fetchStats(true);
+    if (autoRefresh.value && !document.hidden) {
+      fetchStats(true);
+      fetchPoolStats(true);
+    }
   }, 8000);
 });
 
@@ -292,6 +345,44 @@ onBeforeUnmount(() => {
           <span>前台「重置存档」</span>
           <strong>{{ serverAllowReset ? "允许" : "禁止" }}</strong>
           <small>可在「设置 → 抽卡设置」中修改</small>
+        </div>
+      </div>
+
+      <div class="cf-divider"></div>
+
+      <!-- 卡池诊断与存量同意批量补录（HALO-353） -->
+      <div class="cf-pool-card">
+        <div class="cf-toolbar" style="margin-bottom:12px">
+          <div>
+            <h3 class="cf-card-title" style="margin-bottom:4px">公开交换卡池诊断</h3>
+            <p class="cf-help">{{ poolStats.poolRule || "仅收录 status=SENT 且 exchangeSelected=true 且有寄语的报名" }}</p>
+          </div>
+          <div class="cf-spacer"></div>
+          <VButton size="sm" :loading="poolLoading" @click="fetchPoolStats(false)">刷新卡池</VButton>
+        </div>
+        <div class="cf-pool-grid">
+          <div class="cf-pool-item"><span>报名总数</span><strong>{{ poolStats.signups }}</strong></div>
+          <div class="cf-pool-item"><span>已发信 SENT</span><strong>{{ poolStats.sent }}</strong></div>
+          <div class="cf-pool-item"><span>待发信 PENDING</span><strong>{{ poolStats.pending }}</strong></div>
+          <div class="cf-pool-item"><span>已同意交换</span><strong>{{ poolStats.consent }}</strong></div>
+          <div class="cf-pool-item"><span>已发信未同意</span><strong>{{ poolStats.sentNoConsent }}</strong></div>
+          <div class="cf-pool-item cf-pool-eligible"><span>实际入池</span><strong>{{ poolStats.eligible }}</strong></div>
+        </div>
+        <div v-if="poolStats.emptyReason" class="cf-pool-reason" role="status">
+          空池原因：{{ poolStats.emptyReason }}
+        </div>
+        <div v-if="!showBackfillConfirm" class="cf-actions" style="margin-top:12px">
+          <VButton size="sm" type="primary" :disabled="poolStats.sentNoConsent === 0"
+            @click="showBackfillConfirm = true">批量补录已发信同意</VButton>
+          <span class="cf-muted">把 status=SENT 且未同意的存量报名补录为同意交换（仅改同意字段，逐条写审计日志）</span>
+        </div>
+        <div v-else class="cf-confirm-box">
+          <div class="cf-confirm-title">确认为已发信的 {{ poolStats.sentNoConsent }} 条报名补录「同意进入交换卡池」吗？</div>
+          <div class="cf-confirm-desc">此操作仅将已发信报名的 exchangeSelected 置为 true，不修改邮箱、寄语或其它字段；每条变更都会写入审计日志。补录完成后前台刷新即可抽到真卡。</div>
+          <div class="cf-actions" style="margin-top:12px">
+            <VButton size="sm" type="primary" :loading="backfilling" @click="batchBackfillConsent">确认补录</VButton>
+            <VButton size="sm" :disabled="backfilling" @click="showBackfillConfirm = false">取消</VButton>
+          </div>
         </div>
       </div>
 
@@ -440,6 +531,17 @@ onBeforeUnmount(() => {
 .cf-overview-card small { font-size: 11px; color: #9a8fae; line-height: 1.5; }
 .cf-counter-main strong.cf-big-number { font-size: 44px; font-weight: 750; color: #6d4f96; line-height: 1.15;
   font-variant-numeric: tabular-nums; letter-spacing: -.5px; }
+
+.cf-pool-card { padding: 16px 18px; border: 1px solid #e5dcf0; border-radius: 12px; background: #faf8fe; }
+.cf-pool-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; }
+.cf-pool-item { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 8px;
+  border: 1px solid #ece6f5; background: #fff; }
+.cf-pool-item span { font-size: 11px; color: #8f8298; }
+.cf-pool-item strong { font-size: 19px; color: #4a3a6a; font-variant-numeric: tabular-nums; }
+.cf-pool-eligible { border-color: #bbf7d0; background: #f0fdf4; }
+.cf-pool-reason { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: #fffbeb;
+  border: 1px solid #fde68a; color: #92400e; font-size: 12px; line-height: 1.6; }
+@media (max-width: 900px) { .cf-pool-grid { grid-template-columns: repeat(3, 1fr); } }
 
 .cf-divider { height: 1px; background: #efe9f6; margin: 20px 0; }
 .cf-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }

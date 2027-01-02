@@ -102,7 +102,7 @@ public class GoodnightResendService {
                       String letterTitle, boolean rawHtml, String taskName) {}
 
     private record PreparedJob(List<ResendItem> items, String sourceLabel, String startedAt,
-                               RunSignals signals, String lockToken) {}
+                               RunSignals signals, String lockToken, long fence) {}
 
     /** 单次运行信号：cancel=管理员手动取消；abortReason=连续失败等原因自动中止。 */
     static final class RunSignals {
@@ -465,7 +465,8 @@ public class GoodnightResendService {
             progress.set(new ResendProgress(true, "RUNNING", sourceLabel, items.size(), 0, 0, 0,
                 items.get(0).email(), "补发进行中（每封间隔随机 3–5 秒）", startedAt, "", List.of()));
 
-            return new PreparedJob(items, sourceLabel, startedAt, signals, lockToken);
+            return new PreparedJob(items, sourceLabel, startedAt, signals, lockToken,
+                sendLock.currentFence());
         } catch (RuntimeException e) {
             // 仅释放本次真正拿到的锁；锁冲突时 lockToken 为 null，绝不能释放别人持有的锁
             if (lockToken != null) {
@@ -498,6 +499,9 @@ public class GoodnightResendService {
 
     private void launch(PreparedJob job) {
         var signals = job.signals();
+        // HALO-045：长补发共用心跳，每 5 分钟续期租约，避免超过 30min 被其它实例抢占
+        var heartbeat = Flux.interval(Duration.ofMinutes(5), Duration.ofMinutes(5))
+            .subscribe(tick -> sendLock.renew(job.lockToken()));
         Disposable disposable;
         try {
             disposable = buildSendFlux(job.items(), signals,
@@ -509,10 +513,14 @@ public class GoodnightResendService {
                 email -> progress.updateAndGet(p -> new ResendProgress(p.running(), p.state(),
                     p.sourceLabel(), p.total(), p.done(), p.sent(), p.failed(), email,
                     p.message(), p.startedAt(), p.finishedAt(), p.recent())))
-            .doFinally(signal -> finishRun(job, signals))
+            .doFinally(signal -> {
+                heartbeat.dispose();
+                finishRun(job, signals);
+            })
             .subscribeOn(Schedulers.boundedElastic())
             .subscribe();
         } catch (RuntimeException e) {
+            heartbeat.dispose();
             sendLock.release(job.lockToken());
             running.set(false);
             if (activeSignals == signals) activeSignals = null;
@@ -625,6 +633,12 @@ public class GoodnightResendService {
 
         for (int attempt = 0; attempt < 3; attempt++) {
             try {
+                // HALO-289/045：补发落库同样校验 fence 代次与本地 token，旧持有者不得覆盖新批次状态
+                if (sendLock.currentFence() != job.fence()
+                    || !job.lockToken().equals(sendLock.currentToken())) {
+                    log.warn("补发租约 fence 已变更，拒绝旧批次写入: {}", item.email());
+                    return;
+                }
                 var fresh = client.fetch(Signup.class, item.signup().getMetadata().getName())
                     .orElse(item.signup());
                 var spec = fresh.getSpec();

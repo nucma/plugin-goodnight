@@ -255,7 +255,9 @@ public class GoodnightMailService {
                 return new SendResult(sent, failed, outcomes);
             }))
             .subscribeOn(Schedulers.boundedElastic())
-            .timeout(Duration.ofHours(6))
+            // HALO-210：内层整批超时略小于 reconciler 7h 外层，避免底层仍在发送时外层先超时误判；
+            // 超大名单分片仍为后续架构改造项
+            .timeout(Duration.ofMinutes(410))
             .onErrorResume(error -> {
                 log.warn("批量发信超时或异常中断，保留已完成结果: {}", error.toString());
                 Map<String, Boolean> outcomes = new LinkedHashMap<>();

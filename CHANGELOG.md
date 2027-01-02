@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 0.0.67 · 2027-01-02（第六轮总表晚安与抽卡侧处置）
+
+*影响面：晚安后台报名页与统计页、抽卡额度与回执、交换同意补录、发信队列与租约、验证码与清理；报名、退订与抽卡数据零迁移。*
+- 【高】HALO-352：后台报名页 `listMembers()` 从 `page=1` 起，设置加载改 `Promise.allSettled` 并先赋值，失败降级 Toast 带真实原因，不再导致设置加载失败。
+- 【高】HALO-353：卡池新增 `poolDiagnostics` 与可读 `invalid_card` 文案，统计页展示报名/SENT/同意/入池与空池原因；内置静态卡禁止假卡回退，空池明确提示。
+- 【高】HALO-321：抽卡双 ConfigMap 改为明细先写、额度失败补偿回滚、幂等重放补写明细，单条目上限拒绝新身份不再淘汰旧记录。
+- 【高】HALO-325：新增 `POST /signups/-/exchange-consent/batch` 批量补录，空 body/spec 拒绝、冲突 409、写审计日志；后台单条与批量补录加确认与 busy。
+- 【中】HALO-324/243：验证码按 purpose 隔离（my-card 专用发码与模糊响应），失败分桶限流；HALO-040/234/323：落库队列 `lifecycleLock` 原子化、offer 受理状态、5 分钟排空上限与 fence 本地代次；HALO-042：KMP 重叠匹配与寄语缓存；HALO-045/289：发信锁 5 分钟心跳+fence、损坏租约可 reset；HALO-210：内层超时 6h50m；HALO-034/212：SMTP 不可变 allowlist 与 DNS 缓存 256；HALO-021：`verified=null` 按已确认；HALO-025：索引小写归一与 `exchangeSelected` 索引；HALO-142：邮箱清理异步限时 close；HALO-288：改 `sendAt` 清备份。
+- 【低】HALO-319：`GoodnightTexts` 补 `agree.exchange` 中英文案。
+- 【残留】HALO-025：仍有 37 处 `listAll`；HALO-210 超大名单分片未实施；HALO-032 requires 上界；HALO-295 仅口径说明。
+- 【验证】`./gradlew test` 185 项全绿（含新增 `R7ResidualFixTest` 7 项）。
+
 ## 0.0.66 · 2027-01-02（HALO-282 后台交换同意补录入口修复）
 
 *影响面：晚安后台报名交换同意补录入口；报名、退订与抽卡数据零迁移。*

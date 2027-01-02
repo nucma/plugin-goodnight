@@ -440,14 +440,15 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 if (!EMAIL_PATTERN.matcher(email).matches()) {
                     throw new IllegalArgumentException("邮箱格式不正确");
                 }
+                // HALO-243：未报名邮箱也返回模糊成功，不泄露报名存在性；只在确有报名时发码
                 return findMySignup(email)
-                    .switchIfEmpty(Mono.error(new IllegalArgumentException("该邮箱没有报名记录")))
                     .flatMap(signup -> codeService.sendCodeFast(
-                        email, nz(signup.getSpec().getSchool()), nz(signup.getSpec().getWall())));
+                        email, nz(signup.getSpec().getSchool()), nz(signup.getSpec().getWall())))
+                    .defaultIfEmpty(VerificationCodeService.SendOutcome.SENT);
             })
             .flatMap(outcome -> switch (outcome) {
                 case SENT -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                    .bodyValue(new OkView(true, "验证码已发送，请查收邮件"));
+                    .bodyValue(new OkView(true, "若该邮箱已报名，验证码已发送，请查收邮件"));
                 case THROTTLED -> ServerResponse.status(429).contentType(MediaType.APPLICATION_JSON)
                     .bodyValue(new ErrorResponse("发送过于频繁，请 60 秒后再试"));
                 case FAILED -> ServerResponse.status(503).contentType(MediaType.APPLICATION_JSON)
@@ -859,7 +860,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 if (!existing.isEmpty()) {
                     var first = existing.get(0);
                     if (first.getSpec() != null
-                        && Boolean.TRUE.equals(first.getSpec().getVerified())) {
+                        && !Boolean.FALSE.equals(first.getSpec().getVerified())) {
                         return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                             .bodyValue(new OkView(true, "已登记并确认，无需重复提交"));
                     }
@@ -929,7 +930,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 }
                 var item = items.get(0);
                 var spec = item.getSpec();
-                if (spec == null || Boolean.TRUE.equals(spec.getVerified())) {
+                if (spec == null || !Boolean.FALSE.equals(spec.getVerified())) {
                     return htmlResponse("订阅已确认", "邮箱已验证，无需重复确认。");
                 }
                 var expected = spec.getConfirmToken();
@@ -1005,8 +1006,11 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
                 var scheme = uri.getScheme();
                 var host = uri.getHost();
                 if (("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
-                    && host != null && !host.isBlank() && uri.getRawUserInfo() == null
-                    && host.matches("[A-Za-z0-9.-]+")
+                    && uri.getRawUserInfo() == null
+                    && uri.getRawQuery() == null && uri.getRawFragment() == null
+                    && (uri.getRawPath() == null || uri.getRawPath().isEmpty()
+                        || "/".equals(uri.getRawPath()))
+                    && isValidBaseHost(host)
                     && (uri.getPort() == -1 || (uri.getPort() >= 1 && uri.getPort() <= 65535))) {
                     return value;
                 }
@@ -1015,6 +1019,28 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             }
             return "";
         });
+    }
+
+    /** HALO-235：允许 IPv6 与 IDN 域名，拒绝伪造主机名，避免拼坏确认链接。 */
+    private static boolean isValidBaseHost(String host) {
+        if (host == null || host.isBlank()) {
+            return false;
+        }
+        if (host.startsWith("[") && host.endsWith("]")) {
+            try {
+                return java.net.InetAddress.getByName(host.substring(1, host.length() - 1))
+                    instanceof java.net.Inet6Address;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        try {
+            var ascii = java.net.IDN.toASCII(host, java.net.IDN.USE_STD3_ASCII_RULES);
+            return ascii.matches("(?i)^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+                + "(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$");
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private Mono<Void> sendWaitlistConfirmation(String normalizedEmail, String token, String baseUrl) {
@@ -1071,6 +1097,23 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
     }
 
     /** 候补图形验证码：栅格化为 PNG（随机字体/旋转/噪线），不再是可按路径指纹反推的矢量笔画。 */
+    /** HALO-213：字体枚举只做一次并缓存，避免每次取码 getAllFonts 放大 CPU。 */
+    private static volatile java.awt.Font[] CAPTCHA_FONTS;
+
+    private static java.awt.Font[] captchaFonts() {
+        var cached = CAPTCHA_FONTS;
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (GoodnightPublicEndpoint.class) {
+            if (CAPTCHA_FONTS == null) {
+                var fonts = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().getAllFonts();
+                CAPTCHA_FONTS = fonts == null ? new java.awt.Font[0] : fonts.clone();
+            }
+            return CAPTCHA_FONTS;
+        }
+    }
+
     private static String captchaPng(String code) throws Exception {
         var image = new java.awt.image.BufferedImage(112, 40,
             java.awt.image.BufferedImage.TYPE_INT_RGB);
@@ -1088,7 +1131,7 @@ public class GoodnightPublicEndpoint implements CustomEndpoint {
             }
             // 无字体容器中 AWT 逻辑字体可能缺字形：优先挑一个能完整渲染验证码字符的物理字体，
             // 避免豆腐块；全都没有时明确报错由上层返回 503，而不是返回空图（HALO-213）
-            var fonts = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().getAllFonts();
+            var fonts = captchaFonts();
             if (fonts == null || fonts.length == 0) {
                 throw new IllegalStateException("容器缺少可用 AWT 字体，无法生成验证码");
             }

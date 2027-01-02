@@ -62,6 +62,7 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
         return RouterFunctions.route()
             .GET("/draw-stats", this::getStats)
             .DELETE("/draw-stats", this::resetStats)
+            .GET("/pool-stats", this::getPoolStats)
             .PUT("/allow-reset-archive", this::updateAllowResetArchive)
             .GET("/settings", this::getSettings)
             .PUT("/settings", this::saveSettings)
@@ -101,6 +102,93 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
         body.put("allowResetArchive", allowResetArchive);
         body.put("updatedAt", updatedAt == null ? "" : updatedAt);
         return Mono.just(body);
+    }
+
+    /** 卡池计数与空池原因（HALO-353）：走索引 countBy + 分页 listBy，口径与公开 /cardflip/api/cards 同源。 */
+    private Mono<ServerResponse> getPoolStats(ServerRequest request) {
+        var sentOptions = run.halo.app.extension.ListOptions.builder()
+            .andQuery(run.halo.app.extension.index.query.Queries.equal("spec.status", "SENT"))
+            .build();
+        var consentOptions = run.halo.app.extension.ListOptions.builder()
+            .andQuery(run.halo.app.extension.index.query.Queries.equal("spec.exchangeSelected", true))
+            .build();
+        var sentConsentOptions = run.halo.app.extension.ListOptions.builder()
+            .andQuery(run.halo.app.extension.index.query.Queries.equal("spec.status", "SENT"))
+            .andQuery(run.halo.app.extension.index.query.Queries.equal("spec.exchangeSelected", true))
+            .build();
+        var pendingOptions = run.halo.app.extension.ListOptions.builder()
+            .andQuery(run.halo.app.extension.index.query.Queries.equal("spec.status", "PENDING"))
+            .build();
+        return Mono.zip(
+                client.countBy(CardFlipRouter.SignupView.class, null).defaultIfEmpty(0L),
+                client.countBy(CardFlipRouter.SignupView.class, sentOptions).defaultIfEmpty(0L),
+                client.countBy(CardFlipRouter.SignupView.class, pendingOptions).defaultIfEmpty(0L),
+                client.countBy(CardFlipRouter.SignupView.class, consentOptions).defaultIfEmpty(0L),
+                client.countBy(CardFlipRouter.SignupView.class, sentConsentOptions).defaultIfEmpty(0L)
+            )
+            .flatMap(t -> countEligibleWishes(sentConsentOptions, t.getT5(), 0, 0L)
+                .map(eligible -> {
+                    long total = t.getT1();
+                    long sent = t.getT2();
+                    long pending = t.getT3();
+                    long consent = t.getT4();
+                    long sentConsent = t.getT5();
+                    long sentNoConsent = Math.max(0L, sent - sentConsent);
+                    String emptyReason = "";
+                    if (eligible == 0) {
+                        if (total == 0) {
+                            emptyReason = "暂无报名记录，请等待报名开放";
+                        } else if (sent == 0) {
+                            emptyReason = "尚无已发信（SENT）报名：" + pending
+                                + " 条待发信，请先完成发信再抽卡";
+                        } else if (sentNoConsent == sent) {
+                            emptyReason = "已发信的 " + sent
+                                + " 条报名均未同意进入交换卡池，请站长在后台批量补录同意";
+                        } else {
+                            emptyReason = "满足「已发信 + 同意交换 + 有寄语」的卡为 0，请检查寄语或补录同意";
+                        }
+                    }
+                    var body = new LinkedHashMap<String, Object>();
+                    body.put("signups", total);
+                    body.put("sent", sent);
+                    body.put("pending", pending);
+                    body.put("consent", consent);
+                    body.put("eligible", eligible);
+                    body.put("sentNoConsent", sentNoConsent);
+                    body.put("consentNotSent", Math.max(0L, consent - sentConsent));
+                    body.put("emptyReason", emptyReason);
+                    body.put("poolRule", "仅收录 status=SENT 且 exchangeSelected=true 且有寄语的报名");
+                    return body;
+                }))
+            .flatMap(this::okJson)
+            .onErrorResume(e -> {
+                log.warn("读取卡池诊断失败", e);
+                return errorJson(500, "读取卡池诊断失败：" + e.getMessage());
+            });
+    }
+
+    private Mono<Long> countEligibleWishes(
+        run.halo.app.extension.ListOptions options, long total, int page, long acc) {
+        if (acc >= total || page > 100) {
+            return Mono.just(acc);
+        }
+        return client.listBy(CardFlipRouter.SignupView.class, options,
+                run.halo.app.extension.PageRequestImpl.of(page, 100,
+                    org.springframework.data.domain.Sort.unsorted()))
+            .map(result -> result.getItems())
+            .flatMap(items -> {
+                long next = acc;
+                for (var item : items) {
+                    var spec = item == null ? null : item.getSpec();
+                    if (spec != null && spec.getWish() != null && !spec.getWish().isBlank()) {
+                        next++;
+                    }
+                }
+                if (items.size() < 100) {
+                    return Mono.just(next);
+                }
+                return countEligibleWishes(options, total, page + 1, next);
+            });
     }
 
     private Mono<ServerResponse> getSettings(ServerRequest request) {

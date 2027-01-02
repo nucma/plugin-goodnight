@@ -251,7 +251,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                     return jsonResponse(reject("rate_limited", "操作过于频繁，请稍后再试"));
                 }
                 if (cardId.isEmpty()) {
-                    return jsonResponse(reject("invalid_card", "卡片不存在"));
+                    return jsonResponse(reject("invalid_card", "卡片不存在，请刷新页面重新抽卡"));
                 }
                 final String nonceKey = nonce.isEmpty() ? null : nonce + "|" + identity;
                 if (nonceKey != null) {
@@ -268,7 +268,8 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                             if (nonceKey != null) {
                                 seenNonces.remove(nonceKey);
                             }
-                            return jsonResponse(reject("invalid_card", "卡片不存在"));
+                            return jsonResponse(reject("invalid_card",
+                                "这张卡已不在公开交换卡池中（可能尚未完成发信或站长尚未补录同意），请刷新页面后重试"));
                         }
                         return drawStore.recordDraw(identity, cardId, nonce,
                                 cfg.getDailyDrawLimit(), cfg.isAllowDuplicates())
@@ -321,8 +322,55 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
     }
 
     /**
+     * POST 查本人卡专用发码（HALO-243/324）：验证码绑定 purpose=my-card，
+     * 不能用于查改寄语；未报名邮箱统一模糊成功响应，避免报名存在性枚举。
+     */
+    Mono<ServerResponse> sendMyCardCode(ServerRequest request) {
+        var ip = ClientIpUtils.of(request);
+        if (!rateAllowed("my-card-code:" + ip, 5)) {
+            return jsonResponse(Map.of("ok", true, "message", "若该邮箱已报名，验证码已发送，请查收邮件"));
+        }
+        return request.bodyToMono(Map.class)
+            .defaultIfEmpty(Map.of())
+            .flatMap(body -> {
+                var raw = body.get("email");
+                var email = raw == null ? "" : raw.toString().trim().toLowerCase(Locale.ROOT);
+                if (email.isEmpty() || email.length() > 254 || !email.contains("@")) {
+                    return jsonResponse(Map.of("ok", true, "message", "若该邮箱已报名，验证码已发送，请查收邮件"));
+                }
+                if (!rateAllowed("my-card-code-email:" + email, 3)) {
+                    return jsonResponse(Map.of("ok", true, "message", "若该邮箱已报名，验证码已发送，请查收邮件"));
+                }
+                if (codeService == null) {
+                    return jsonResponse(Map.of("ok", false, "message", "验证码服务暂不可用"));
+                }
+                var options = ListOptions.builder().andQuery(equal("spec.email", email)).build();
+                return client.listBy(SignupView.class, options,
+                        run.halo.app.extension.PageRequestImpl.of(0, 1, Sort.unsorted()))
+                    .map(result -> result.getItems())
+                    .flatMap(items -> {
+                        if (items.isEmpty()) {
+                            return Mono.just(VerificationCodeService.SendOutcome.SENT);
+                        }
+                        var spec = items.get(0) == null ? null : items.get(0).getSpec();
+                        return codeService.sendCodeFast(email,
+                            spec == null ? null : spec.getSchool(),
+                            spec == null ? null : spec.getWall(),
+                            VerificationCodeService.PURPOSE_MY_CARD);
+                    })
+                    .defaultIfEmpty(VerificationCodeService.SendOutcome.SENT)
+                    .onErrorResume(e -> {
+                        LoggerFactory.getLogger(CardFlipRouter.class)
+                            .warn("查本人卡发码失败: {}", e.toString());
+                        return Mono.just(VerificationCodeService.SendOutcome.SENT);
+                    })
+                    .then(jsonResponse(Map.of("ok", true, "message", "若该邮箱已报名，验证码已发送，请查收邮件")));
+            });
+    }
+
+    /**
      * POST 按邮箱查本人卡（经 {@code /apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/my-card}）。
-     * 邮箱走请求体，不进访问日志；按 IP 限流；响应不暴露报名实体 UUID。
+     * 邮箱走请求体，不进访问日志；按 IP + 邮箱双限流；响应不暴露报名实体 UUID。
      */
     Mono<ServerResponse> myCard(ServerRequest request) {
         var ip = ClientIpUtils.of(request);
@@ -352,7 +400,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                     if (code.isEmpty()) {
                         return jsonResponse(Map.of("found", false, "error", "code_required"));
                     }
-                    if (!codeService.verify(normalized, code, ip)) {
+                    if (!codeService.verify(normalized, code, ip, VerificationCodeService.PURPOSE_MY_CARD)) {
                         return jsonResponse(Map.of("found", false, "error", "invalid_code"));
                     }
                 }
@@ -487,6 +535,65 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         body.put("signups", signups.size());
         body.put("count", cards.size());
         body.put("cards", cards);
+        body.put("pool", poolDiagnostics(signups));
+        return body;
+    }
+
+    /**
+     * 卡池诊断（HALO-353）：只输出计数与空池原因，不泄露任何报名邮箱/寄语/UUID。
+     * 口径与 {@link #buildExchangeCards} 严格一致：status=SENT 且 exchangeSelected=true 且寄语非空。
+     */
+    public static Map<String, Object> poolDiagnostics(List<SignupView> signups) {
+        int total = 0;
+        int sent = 0;
+        int pending = 0;
+        int consent = 0;
+        int eligible = 0;
+        int sentNoConsent = 0;
+        int consentNotSent = 0;
+        if (signups != null) {
+            for (var signup : signups) {
+                if (signup == null) continue;
+                total++;
+                var spec = signup.getSpec();
+                if (spec == null) continue;
+                var status = spec.getStatus() == null ? ""
+                    : spec.getStatus().trim().toUpperCase(Locale.ROOT);
+                boolean isSent = "SENT".equals(status);
+                if (isSent) sent++;
+                else if ("PENDING".equals(status)) pending++;
+                boolean agreed = Boolean.TRUE.equals(spec.getExchangeSelected());
+                if (agreed) consent++;
+                if (isSent && agreed) {
+                    if (spec.getWish() != null && !spec.getWish().isBlank()) eligible++;
+                } else if (isSent) {
+                    sentNoConsent++;
+                } else if (agreed) {
+                    consentNotSent++;
+                }
+            }
+        }
+        String emptyReason = "";
+        if (eligible == 0) {
+            if (total == 0) {
+                emptyReason = "暂无报名记录，请等待报名开放";
+            } else if (sent == 0) {
+                emptyReason = "尚无已发信（SENT）报名：" + pending + " 条待发信，请先完成发信再抽卡";
+            } else if (consent == 0 || sentNoConsent == sent) {
+                emptyReason = "已发信的 " + sent + " 条报名均未同意进入交换卡池，请站长在后台批量补录同意";
+            } else {
+                emptyReason = "满足「已发信 + 同意交换 + 有寄语」的卡为 0，请检查寄语或补录同意";
+            }
+        }
+        var body = new LinkedHashMap<String, Object>();
+        body.put("signups", total);
+        body.put("sent", sent);
+        body.put("pending", pending);
+        body.put("consent", consent);
+        body.put("eligible", eligible);
+        body.put("sentNoConsent", sentNoConsent);
+        body.put("consentNotSent", consentNotSent);
+        body.put("emptyReason", emptyReason);
         return body;
     }
 
@@ -717,7 +824,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             private String wish;
             private String status;
             private String sentAt;
-            /** 是否同意公开交换：true=同意，false=明确拒绝，null=旧数据缺省按已同意处理（防卡池恒空）。 */
+            /** 是否同意公开交换：true=同意，false/null=未同意（存量 null 需站长补录，HALO-236/353）。 */
             private Boolean exchangeSelected;
 
             public Boolean getExchangeSelected() {

@@ -52,6 +52,9 @@ public final class GoodnightTexts {
         m.put("field.wish.ph", "想说的话，都写在这里…");
         // 按钮与说明
         m.put("agree.text", "我已阅读并同意<a href=\"#\" data-gn-open=\"privacy\">《隐私说明》</a>，同意接收晚安计划邮件，并知晓每封邮件均可退订。");
+        // 卡池交换同意勾选（HALO-319）：中英文案均登记，主题报名页 data-gn="agree.exchange" 直接读取
+        m.put("agree.exchange", "我愿意让寄出的晚安信进入「抽卡翻信」交换卡池（未勾选不影响收信，可联系管理员补录）");
+        m.put("agree.exchange.en", "I agree to let my goodnight message join the card-draw exchange pool (optional; you can still receive letters, and admins can add consent later).");
         m.put("submit.text", "写下晚安 · 收下第一封信");
         // 隐私说明弹层
         m.put("privacy.linktext", "《隐私说明》");
@@ -156,6 +159,8 @@ public final class GoodnightTexts {
         m.put("field.wish.example", "晚安内容示例");
         m.put("field.wish.ph", "晚安内容占位");
         m.put("agree.text", "同意条款（支持 HTML）");
+        m.put("agree.exchange", "卡池交换同意勾选（中文）");
+        m.put("agree.exchange.en", "卡池交换同意勾选（英文）");
         m.put("submit.text", "提交按钮");
         m.put("privacy.linktext", "入口链接文字");
         m.put("privacy.title", "弹层标题");

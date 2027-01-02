@@ -79,8 +79,16 @@ public class VerificationCodeService {
     /** 发码结果：区分限流、已派发、投递失败，避免把真实故障误报成「太频繁」。 */
     public enum SendOutcome { SENT, THROTTLED, FAILED }
 
+    /** 用途隔离（HALO-243/324）：报名/查改寄语/查本人卡各自只认本用途发出的码。 */
+    public static final String PURPOSE_WISH = "wish";
+    public static final String PURPOSE_MY_CARD = "my-card";
+
     /** 一条验证码记录；包级可见，便于 {@link #putCode} 把新建的实例返回给回滚逻辑。 */
-    record CodeEntry(String code, Instant expiresAt) {}
+    record CodeEntry(String code, Instant expiresAt, String purpose) {
+        CodeEntry(String code, Instant expiresAt) {
+            this(code, expiresAt, null);
+        }
+    }
 
     /**
      * 同一邮箱可保留最近几次发出的有效验证码：重发会换新码（旧邮件可能还在路上/置顶），
@@ -140,9 +148,13 @@ public class VerificationCodeService {
     }
 
     CodeEntry putCode(String email, String code, Instant expiresAt) {
+        return putCode(email, code, expiresAt, null);
+    }
+
+    CodeEntry putCode(String email, String code, Instant expiresAt, String purpose) {
         pruneIfNeeded();
         var normalized = normalize(email);
-        var entry = new CodeEntry(code, expiresAt);
+        var entry = new CodeEntry(code, expiresAt, purpose);
         codes.compute(normalized, (key, list) -> {
             var now = Instant.now();
             var next = new java.util.ArrayList<CodeEntry>();
@@ -187,9 +199,14 @@ public class VerificationCodeService {
      * 后台投递失败仍按原逻辑回滚验证码与限流占位，用户 60 秒后即可重试。
      */
     public Mono<SendOutcome> sendCodeFast(String email, String school, String wall) {
+        return sendCodeFast(email, school, wall, null);
+    }
+
+    /** 带用途隔离的快速发码（HALO-243/324）。 */
+    public Mono<SendOutcome> sendCodeFast(String email, String school, String wall, String purpose) {
         return Mono.defer(() -> {
             var sink = Sinks.<SendOutcome>one();
-            sendCode(email, school, wall).subscribe(
+            sendCode(email, school, wall, purpose).subscribe(
                 outcome -> sink.tryEmitValue(outcome),
                 error -> {
                     if (sink.tryEmitError(error).isFailure()) {
@@ -211,6 +228,11 @@ public class VerificationCodeService {
 
     /** 带学校参数的版本：独立 SMTP 时按学校选对应校墙的发信邮箱。 */
     public Mono<SendOutcome> sendCode(String email, String school, String wall) {
+        return sendCode(email, school, wall, null);
+    }
+
+    /** 带用途隔离的版本（HALO-243/324）：发出的码只能通过同用途 verify/check 消费。 */
+    public Mono<SendOutcome> sendCode(String email, String school, String wall, String purpose) {
         var normalized = normalize(email);
         var now = Instant.now();
         // 限流检查与时间戳占位合并为同一次 compute（ConcurrentHashMap 对同 key 原子执行）：
@@ -230,7 +252,7 @@ public class VerificationCodeService {
             return Mono.just(SendOutcome.THROTTLED); // 60 秒内不允许重发
         }
         var code = String.format("%06d", random.nextInt(1000000));
-        var entry = putCode(normalized, code, now.plus(CODE_TTL));
+        var entry = putCode(normalized, code, now.plus(CODE_TTL), purpose);
 
         var html = renderCodeHtml(code, wall);
         // 验证码同时放进标题：收件箱列表、锁屏推送里不用点开邮件就能看到。
@@ -284,13 +306,18 @@ public class VerificationCodeService {
     private static final Duration FAILURE_LOCK = Duration.ofMinutes(10);
     private static final Duration FAILURE_DECAY_WINDOW = Duration.ofSeconds(60);
     private static final int MAX_TRACKED_FAILURES = 2000;
-    private static final String DEFAULT_IP = "unknown";
+    static final String DEFAULT_IP = "unknown";
     private record FailureState(double score, Instant lastFailure, Instant lockedUntil) {}
     private final Map<String, FailureState> failures = new ConcurrentHashMap<>();
     private final Map<String, FailureState> distributedFailures = new ConcurrentHashMap<>();
 
     private static String failureKey(String normalized, String ip) {
-        return normalized + "|" + (ip == null || ip.isBlank() ? DEFAULT_IP : ip);
+        return failureKey(normalized, ip, null);
+    }
+
+    private static String failureKey(String normalized, String ip, String purpose) {
+        return normalized + "|" + (ip == null || ip.isBlank() ? DEFAULT_IP : ip)
+            + (purpose == null || purpose.isBlank() ? "" : "|" + purpose);
     }
 
     /** 指数时间窗衰减：60 秒内无新失败则旧分数持续衰减，避免历史失败永久累积。 */
@@ -321,8 +348,8 @@ public class VerificationCodeService {
         distributedNextAllowed.entrySet().removeIf(e -> e.getValue() == null || !e.getValue().isAfter(now));
     }
 
-    private boolean isLocked(String normalized, String ip, Instant now) {
-        var local = failures.get(failureKey(normalized, ip));
+    private boolean isLocked(String normalized, String ip, Instant now, String purpose) {
+        var local = failures.get(failureKey(normalized, ip, purpose));
         return local != null && local.lockedUntil() != null && local.lockedUntil().isAfter(now);
     }
 
@@ -348,9 +375,9 @@ public class VerificationCodeService {
         }
     }
 
-    private void recordFailure(String normalized, String ip, Instant now) {
+    private void recordFailure(String normalized, String ip, Instant now, String purpose) {
         pruneFailures(now);
-        var key = failureKey(normalized, ip);
+        var key = failureKey(normalized, ip, purpose);
         failures.compute(key, (k, old) -> {
             if (old != null && old.lockedUntil() != null && old.lockedUntil().isAfter(now)) {
                 return old; // 仍在锁定期，不累加也不解锁
@@ -370,8 +397,8 @@ public class VerificationCodeService {
         }
     }
 
-    private void clearFailures(String normalized, String ip) {
-        failures.remove(failureKey(normalized, ip));
+    private void clearFailures(String normalized, String ip, String purpose) {
+        failures.remove(failureKey(normalized, ip, purpose));
         distributedFailures.remove(normalized);
         distributedNextAllowed.remove(normalized);
     }
@@ -383,16 +410,22 @@ public class VerificationCodeService {
 
     /** 带客户端 IP 的校验：锁定按邮箱+IP 组合。 */
     public boolean verify(String email, String code, String ip) {
+        return verify(email, code, ip, null);
+    }
+
+
+    /** 带用途隔离的校验（HALO-243/324）：只消费同用途的码，失败计数也按用途分桶。 */
+    public boolean verify(String email, String code, String ip, String purpose) {
         if (email == null || code == null) {
             return false;
         }
         var normalized = normalize(email);
         var trimmed = code.trim();
         var now = Instant.now();
-        if (isLocked(normalized, ip, now) || isDistributedDelayActive(normalized, now)) {
+        if (isLocked(normalized, ip, now, purpose) || isDistributedDelayActive(normalized, now)) {
             return false;
         }
-        expireLocalLock(normalized, ip, now);
+        expireLocalLock(normalized, ip, now, purpose);
         boolean[] matched = {false};
         // 校验与消费合并为同一次 compute（ConcurrentHashMap 对同 key 原子执行）：
         // 旧写法「先 check 再 codes.remove」在并发下存在中间窗口，会误删校验期间刚重发的新码。
@@ -406,7 +439,8 @@ public class VerificationCodeService {
                 if (e.expiresAt().isBefore(now)) {
                     continue; // 顺带清掉过期项
                 }
-                if (constantTimeEquals(e.code(), trimmed)) {
+                if (java.util.Objects.equals(e.purpose(), purpose)
+                    && constantTimeEquals(e.code(), trimmed)) {
                     hit = true;
                 }
                 alive.add(e);
@@ -420,16 +454,16 @@ public class VerificationCodeService {
             return alive.isEmpty() ? null : alive;
         });
         if (matched[0]) {
-            clearFailures(normalized, ip);
+            clearFailures(normalized, ip, purpose);
         } else {
-            recordFailure(normalized, ip, now);
+            recordFailure(normalized, ip, now, purpose);
             scheduleProgressiveDelay(normalized, now);
         }
         return matched[0];
     }
 
-    private void expireLocalLock(String normalized, String ip, Instant now) {
-        var key = failureKey(normalized, ip);
+    private void expireLocalLock(String normalized, String ip, Instant now, String purpose) {
+        var key = failureKey(normalized, ip, purpose);
         var failure = failures.get(key);
         if (failure != null && failure.lockedUntil() != null && !failure.lockedUntil().isAfter(now)) {
             failures.remove(key, failure);
@@ -448,16 +482,22 @@ public class VerificationCodeService {
 
     /** 带客户端 IP 的只读校验。 */
     public boolean check(String email, String code, String ip) {
+        return check(email, code, ip, null);
+    }
+
+
+    /** 带用途隔离的只读校验（HALO-243/324）。 */
+    public boolean check(String email, String code, String ip, String purpose) {
         if (email == null || code == null) {
             return false;
         }
         var normalized = normalize(email);
         var trimmed = code.trim();
         var now = Instant.now();
-        if (isLocked(normalized, ip, now) || isDistributedDelayActive(normalized, now)) {
+        if (isLocked(normalized, ip, now, purpose) || isDistributedDelayActive(normalized, now)) {
             return false;
         }
-        expireLocalLock(normalized, ip, now);
+        expireLocalLock(normalized, ip, now, purpose);
         boolean[] matched = {false};
         codes.computeIfPresent(normalized, (key, list) -> {
             var alive = new java.util.ArrayList<CodeEntry>();
@@ -466,17 +506,18 @@ public class VerificationCodeService {
                     continue;
                 }
                 alive.add(e);
-                if (constantTimeEquals(e.code(), trimmed)) {
+                if (java.util.Objects.equals(e.purpose(), purpose)
+                    && constantTimeEquals(e.code(), trimmed)) {
                     matched[0] = true;
                 }
             }
             return alive.isEmpty() ? null : alive;
         });
         if (matched[0]) {
-            clearFailures(normalized, ip);
+            clearFailures(normalized, ip, purpose);
             return true;
         }
-        recordFailure(normalized, ip, now);
+        recordFailure(normalized, ip, now, purpose);
         scheduleProgressiveDelay(normalized, now);
         return false;
     }

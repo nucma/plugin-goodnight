@@ -184,6 +184,7 @@ public class ExchangeDistributionService {
             return new Plan(assignments, List.of());
         }
         var size = entries.size();
+        var blockedCache = new java.util.HashMap<String, boolean[]>();
         for (var signup : recipients) {
             var s = signup.getSpec();
             if (s == null || s.getEmail() == null) {
@@ -191,14 +192,22 @@ public class ExchangeDistributionService {
             }
             var email = normalize(s.getEmail());
             var wishCompact = compactNeedle(nz(s.getWish()));
+            // HALO-042：相同寄语只扫描一次卡池，避免逐收件人重复全文扫描
+            var blocked = blockedCache.computeIfAbsent(wishCompact, needle -> {
+                var flags = new boolean[size];
+                if (!needle.isEmpty()) {
+                    for (int i = 0; i < size; i++) {
+                        flags[i] = containsIgnoringWhitespace(entries.get(i).body(), needle);
+                    }
+                }
+                return flags;
+            });
             int seen = 0;
             int chosenIdx = -1;
             // 按该邮箱的固定排列找第 nightIndex 个可用信件（不重复、不把本人寄语发回本人）
             for (var idx : shuffledOrder(size, email)) {
-                var entry = entries.get(idx);
-                boolean blocked = entry.hasWishToken()
-                    || (!wishCompact.isEmpty() && containsIgnoringWhitespace(entry.body(), wishCompact));
-                if (blocked) {
+                boolean isBlocked = entries.get(idx).hasWishToken() || blocked[idx];
+                if (isBlocked) {
                     continue;
                 }
                 if (seen == nightIndex) {
@@ -251,17 +260,31 @@ public class ExchangeDistributionService {
         return sb.toString();
     }
 
+    /** KMP 流式忽略空白匹配：单次线性扫描，正确处理重叠前缀（wish=aab、正文 aaab，HALO-042）。 */
     static boolean containsIgnoringWhitespace(String body, String compactNeedle) {
         if (body == null || compactNeedle == null || compactNeedle.isEmpty()) return false;
+        int n = compactNeedle.length();
+        int[] lps = new int[n];
+        for (int i = 1, len = 0; i < n; ) {
+            char c = compactNeedle.charAt(i);
+            if (c == compactNeedle.charAt(len)) {
+                lps[i++] = ++len;
+            } else if (len > 0) {
+                len = lps[len - 1];
+            } else {
+                lps[i++] = 0;
+            }
+        }
         int matched = 0;
         for (int i = 0; i < body.length(); i++) {
             char c = body.charAt(i);
             if (Character.isWhitespace(c)) continue;
+            while (matched > 0 && c != compactNeedle.charAt(matched)) {
+                matched = lps[matched - 1];
+            }
             if (c == compactNeedle.charAt(matched)) {
                 matched++;
-                if (matched == compactNeedle.length()) return true;
-            } else {
-                matched = (c == compactNeedle.charAt(0)) ? 1 : 0;
+                if (matched == n) return true;
             }
         }
         return false;

@@ -753,13 +753,21 @@ public class MailboxCleanupService {
 
     private void abortActiveStore(String key) {
         var store = activeStores.remove(key);
-        if (store != null) {
-            try {
-                store.close();
-            } catch (Exception ignored) {
-                // 关闭失败忽略，socket 读超时也会很快终止
-            }
+        if (store == null) {
+            return;
         }
+        // HALO-142：store.close() 本身可能阻塞，放到 boundedElastic 异步执行并限 3 秒，
+        // 绝不阻塞 Reactor 超时回调或占用账号锁更久
+        Mono.fromRunnable(() -> {
+                try {
+                    store.close();
+                } catch (Exception ignored) {
+                    // 关闭失败忽略，socket 读超时最终会终止底层连接
+                }
+            })
+            .subscribeOn(Schedulers.boundedElastic())
+            .timeout(java.time.Duration.ofSeconds(3))
+            .subscribe(null, e -> log.debug("异步关闭 IMAP Store 超时: {}", e.toString()));
     }
 
     private MailboxDeleteResult deleteSelectedInner(GoodnightSetting.MailAccount acc,
@@ -1944,17 +1952,22 @@ public class MailboxCleanupService {
     }
 
     /**
-     * 无 SPECIAL-USE 时的名称兜底只允许标准根路径（顶层、INBOX、[Gmail]），
-     * 防止用户自建的「项目/Trash」「归档/Sent」被误判为可自动清理文件夹（HALO-143）。
+     * 无 SPECIAL-USE 时的名称兜底只允许恰好两段标准路径（可选 [Gmail] / INBOX 前缀 + 一个标准末段名），
+     * 防止「[Gmail]/子目录/Trash」「INBOX/项目/Trash」「项目.Trash」被误判为可自动清理文件夹（HALO-143）。
      */
     private static boolean allowedNameFallbackRoot(String rawName) {
         if (rawName == null) {
             return false;
         }
         var s = rawName.trim().toLowerCase(Locale.ROOT);
-        var slash = s.indexOf('/');
-        var parent = slash < 0 ? "" : s.substring(0, slash).trim();
-        return parent.isEmpty() || parent.equals("inbox") || parent.equals("[gmail]");
+        if (s.startsWith("[gmail]/")) {
+            s = s.substring("[gmail]/".length());
+        } else if (s.startsWith("inbox/")) {
+            s = s.substring("inbox/".length());
+        } else if (s.startsWith("inbox.")) {
+            s = s.substring("inbox.".length());
+        }
+        return !s.isEmpty() && s.indexOf('/') < 0 && s.indexOf('.') < 0;
     }
 
     /** 取层级路径的最后一段小写名：处理 INBOX/已发送、[Gmail]/Trash、INBOX.Sent Messages。 */

@@ -36,6 +36,7 @@ public class CardFlipPublicEndpoint implements CustomEndpoint {
         return RouterFunctions.route()
             .POST("/plugins/PluginGoodnight/records", router::record)
             .POST("/plugins/PluginGoodnight/my-card", router::myCard)
+            .POST("/plugins/PluginGoodnight/my-card/send-code", router::sendMyCardCode)
             .build();
     }
 

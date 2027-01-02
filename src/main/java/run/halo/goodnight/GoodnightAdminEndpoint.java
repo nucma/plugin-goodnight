@@ -234,6 +234,10 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 builder -> builder.operationId("SetGoodnightExchangeConsent")
                     .description("站长补录/撤销单条报名的卡池公开同意（存量 null 按未同意）")
                     .tag(tag))
+            .POST("/signups/-/exchange-consent/batch", this::batchExchangeConsent,
+                builder -> builder.operationId("BatchSetGoodnightExchangeConsent")
+                    .description("批量补录/撤销卡池公开同意（仅按 scope=SENT/ALL 过滤，并记录审计日志）")
+                    .tag(tag))
             .POST("/send-lock/reset", this::resetSendLock,
                 builder -> builder.operationId("ResetGoodnightSendLock")
                     .description("人工重置损坏或过期的发信租约（活跃批次不可重置）")
@@ -246,28 +250,134 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
         return GroupVersion.parseAPIVersion("goodnight.plugin.halo.run/v1alpha1");
     }
 
-    /** 站长补录/撤销存量的交换寄语公开同意（HALO-138/236/282）：仅改 consent，不触碰其它报名字段。 */
+    /** 站长补录/撤销存量的交换寄语公开同意（HALO-138/236/282/325）：仅改 consent，不触碰其它报名字段。 */
     private Mono<ServerResponse> setExchangeConsent(ServerRequest request) {
         var name = request.pathVariable("name");
         return request.bodyToMono(ExchangeConsentRequest.class)
-            .flatMap(body -> extensionClient.fetch(Signup.class, name)
-                .flatMap(signup -> {
+            .flatMap(body -> {
+                // HALO-325：空 body / null 不能按 false 撤销；spec 缺失不新建覆盖
+                if (body == null || body.exchangeSelected() == null) {
+                    return badRequest("必须明确传入 exchangeSelected（true 或 false）");
+                }
+                return extensionClient.fetch(Signup.class, name)
+                    .flatMap(signup -> {
+                        var spec = signup.getSpec();
+                        if (spec == null) {
+                            return Mono.error(new IllegalArgumentException("报名数据不完整，缺少 spec，无法修改同意状态"));
+                        }
+                        Boolean before = spec.getExchangeSelected();
+                        if (java.util.Objects.equals(before, body.exchangeSelected())) {
+                            return Mono.just(signup);
+                        }
+                        spec.setExchangeSelected(body.exchangeSelected());
+                        return extensionClient.update(signup)
+                            .doOnSuccess(updated -> log.info(
+                                "[audit][exchange-consent] single name={} before={} after={}",
+                                name, before, body.exchangeSelected()));
+                    })
+                    .flatMap(updated -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(new OkView(true)))
+                    .switchIfEmpty(Mono.defer(() -> ServerResponse.status(404)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(new ErrorMessage("报名记录不存在"))))
+                    .onErrorResume(e -> consentErrorResponse(e, "修改同意状态"));
+            })
+            .switchIfEmpty(Mono.defer(() -> badRequest("请求体不能为空")));
+    }
+
+    /** 批量补录/撤销卡池公开同意（HALO-353/325）：仅改 exchangeSelected，逐条写审计日志。 */
+    private Mono<ServerResponse> batchExchangeConsent(ServerRequest request) {
+        return request.bodyToMono(BatchExchangeConsentRequest.class)
+            .flatMap(body -> {
+                if (body == null || body.exchangeSelected() == null) {
+                    return badRequest("必须明确传入 exchangeSelected（true 或 false）");
+                }
+                String scope = body.scope() == null ? "SENT" : body.scope().trim().toUpperCase(java.util.Locale.ROOT);
+                if (!scope.equals("SENT") && !scope.equals("ALL")) {
+                    return badRequest("scope 只支持 SENT 或 ALL");
+                }
+                var options = run.halo.app.extension.ListOptions.builder();
+                if (scope.equals("SENT")) {
+                    options.andQuery(Queries.equal("spec.status", "SENT"));
+                }
+                var query = options.build();
+                return extensionClient.countBy(Signup.class, query).defaultIfEmpty(0L)
+                    .flatMap(total -> batchConsentPages(query, total, 0, body.exchangeSelected(), 0, 0, 0))
+                    .flatMap(result -> {
+                        log.info("[audit][exchange-consent] batch scope={} target={} scanned={} updated={} failed={}",
+                            scope, body.exchangeSelected(), result.scanned(), result.updated(), result.failed());
+                        return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                            .bodyValue(result);
+                    })
+                    .onErrorResume(e -> consentErrorResponse(e, "批量补录同意"));
+            })
+            .switchIfEmpty(Mono.defer(() -> badRequest("请求体不能为空")));
+    }
+
+    private record BatchConsentResult(boolean ok, long scanned, long updated, long failed) {}
+
+    private Mono<BatchConsentResult> batchConsentPages(
+        run.halo.app.extension.ListOptions query, long total, int page,
+        boolean target, long scanned, long updated, long failed) {
+        if (page > 200 || scanned >= total) {
+            return Mono.just(new BatchConsentResult(true, scanned, updated, failed));
+        }
+        return extensionClient.listBy(Signup.class, query,
+                PageRequestImpl.of(page, 100, Sort.unsorted()))
+            .map(result -> result.getItems())
+            .flatMap(items -> Flux.fromIterable(items)
+                .concatMap(signup -> {
                     var spec = signup.getSpec();
-                    if (spec == null) {
-                        spec = new Signup.SignupSpec();
-                        signup.setSpec(spec);
+                    if (spec == null || java.util.Objects.equals(spec.getExchangeSelected(), target)) {
+                        return Mono.just(new long[] {1, 0, 0});
                     }
-                    spec.setExchangeSelected(Boolean.TRUE.equals(body.exchangeSelected()));
-                    return extensionClient.update(signup);
+                    Boolean before = spec.getExchangeSelected();
+                    spec.setExchangeSelected(target);
+                    return extensionClient.update(signup)
+                        .doOnSuccess(v -> log.info(
+                            "[audit][exchange-consent] batch name={} before={} after={}",
+                            signup.getMetadata() == null ? "" : signup.getMetadata().getName(),
+                            before, target))
+                        .map(v -> new long[] {1, 1, 0})
+                        .onErrorResume(e -> {
+                            log.warn("[audit][exchange-consent] batch failed name={}: {}",
+                                signup.getMetadata() == null ? "" : signup.getMetadata().getName(),
+                                e.toString());
+                            return Mono.just(new long[] {1, 0, 1});
+                        });
                 })
-                .flatMap(updated -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                    .bodyValue(new OkView(true)))
-                .switchIfEmpty(Mono.defer(() -> ServerResponse.status(404)
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .bodyValue(new ErrorMessage("报名记录不存在")))));
+                .reduce(new long[] {0, 0, 0}, (a, b) -> new long[] {
+                    a[0] + b[0], a[1] + b[1], a[2] + b[2]})
+                .flatMap(acc -> batchConsentPages(query, total, page + 1, target,
+                    scanned + acc[0], updated + acc[1], failed + acc[2])));
+    }
+
+    private Mono<ServerResponse> badRequest(String message) {
+        return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
+            .bodyValue(new ErrorMessage(message));
+    }
+
+    private Mono<ServerResponse> consentErrorResponse(Throwable e, String action) {
+        String msg = String.valueOf(e.getMessage());
+        String lower = msg.toLowerCase(java.util.Locale.ROOT);
+        boolean conflict = msg.contains("409") || msg.contains("OptimisticLock")
+            || msg.contains("Conflict") || lower.contains("optimistic lock")
+            || msg.contains("VersionMismatch");
+        if (e instanceof IllegalArgumentException) {
+            return badRequest(msg);
+        }
+        if (conflict) {
+            return ServerResponse.status(409).contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorMessage(action + "失败：记录已被其他人修改，请刷新后重试"));
+        }
+        log.warn("{}失败", action, e);
+        return ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON)
+            .bodyValue(new ErrorMessage(action + "失败：" + msg));
     }
 
     public record ExchangeConsentRequest(Boolean exchangeSelected) {}
+
+    public record BatchExchangeConsentRequest(Boolean exchangeSelected, String scope) {}
 
     /** 损坏租约人工重置通道（HALO-045）：仅当本 JVM 无活跃批次且远端租约已失效/损坏时生效。 */
     private Mono<ServerResponse> resetSendLock(ServerRequest request) {
@@ -1043,7 +1153,8 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     spec == null ? "" : nz(spec.getEmail()),
                     spec == null ? "" : nz(spec.getCreatedAt()),
                     spec == null ? "" : nz(spec.getSource()),
-                    spec == null || !Boolean.TRUE.equals(spec.getVerified()));
+                    // HALO-021：统一 verified=null 口径（存量按已确认），仅 FALSE 表示待确认
+                    Boolean.FALSE.equals(spec == null ? null : spec.getVerified()));
             })
             .collectList()
             .flatMap(list -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
@@ -1071,7 +1182,7 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                 for (var item : items) {
                     var spec = item.getSpec();
                     if (spec == null) continue;
-                    boolean verified = Boolean.TRUE.equals(spec.getVerified());
+                    boolean verified = !Boolean.FALSE.equals(spec.getVerified());
                     if (!includeUnverified && !verified) continue;
                     sb.append(csv(spec.getEmail())).append(',')
                         .append(csv(spec.getCreatedAt())).append(',')
@@ -1141,10 +1252,11 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
         }
         // 走 Halo 索引查询 + DB 分页：countBy/listBy，不再全表 listAll（HALO-025/291）
         var options = searchOptions(keyword, status);
+        // HALO-240：稳定按 metadata.name 排序，并发增删时分页不重不漏；total 与页同源
         return Mono.zip(
                 extensionClient.countBy(Signup.class, options).defaultIfEmpty(0L),
                 extensionClient.listBy(Signup.class, options,
-                        PageRequestImpl.of(page, size, Sort.unsorted()))
+                        PageRequestImpl.of(page, size, Sort.by(Sort.Order.asc("metadata.name"))))
                     .map(result -> result.getItems()))
             .map(tuple -> new SignupSearchView(tuple.getT2(), tuple.getT1(), page, size))
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view));
@@ -1184,18 +1296,29 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorMessage("limit 参数无效"));
         }
-        // 走索引前缀查询 + 按字段升序 DB 排序，全局排序后再截断（HALO-025/291）
+        // HALO-291：索引 contains 支持中间子串，按字段升序 DB 分页直到去重后凑满 limit 才截断
         var indexField = "spec." + field;
         var query = keyword.isEmpty()
             ? Queries.all(indexField)
-            : Queries.startsWith(indexField, keyword);
+            : Queries.contains(indexField, keyword);
         var options = run.halo.app.extension.ListOptions.builder().andQuery(query).build();
-        int pageSize = Math.min(500, Math.max(limit * 4, 50));
+        return collectSuggestValues(options, indexField, field, 0, 100, limit,
+                new java.util.TreeSet<String>(String.CASE_INSENSITIVE_ORDER))
+            .map(values -> new SuggestView(new java.util.ArrayList<>(values).stream().limit(limit).toList()))
+            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view));
+    }
+
+    private Mono<java.util.TreeSet<String>> collectSuggestValues(
+        run.halo.app.extension.ListOptions options, String indexField, String field,
+        int page, int pageSize, int limit, java.util.TreeSet<String> values) {
+        if (values.size() >= limit || page >= 50) {
+            return Mono.just(values);
+        }
         return extensionClient.listBy(Signup.class, options,
-                PageRequestImpl.of(0, pageSize, Sort.by(Sort.Order.asc(indexField))))
-            .map(result -> {
-                var values = new java.util.TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
-                for (var s : result.getItems()) {
+                PageRequestImpl.of(page, pageSize, Sort.by(Sort.Order.asc(indexField))))
+            .map(result -> result.getItems())
+            .flatMap(items -> {
+                for (var s : items) {
                     var spec = s.getSpec();
                     if (spec == null) continue;
                     String value = switch (field) {
@@ -1207,11 +1330,11 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
                     };
                     if (!value.isEmpty()) values.add(value);
                 }
-                // 全局字母序稳定排序后再截断（空关键词返回字母序前 N）
-                return new SuggestView(new java.util.ArrayList<>(values).stream()
-                    .limit(limit).toList());
-            })
-            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(view));
+                if (items.size() < pageSize) {
+                    return Mono.just(values);
+                }
+                return collectSuggestValues(options, indexField, field, page + 1, pageSize, limit, values);
+            });
     }
 
     public record SuggestView(java.util.List<String> values) {}
@@ -1649,18 +1772,19 @@ public class GoodnightAdminEndpoint implements CustomEndpoint {
             return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorMessage("分页参数无效"));
         }
-        // 学校条件走索引 + DB 分页，不再循环拉全部分页或全表 listAll（HALO-025）
-        var options = school.isEmpty()
-            ? null
-            : run.halo.app.extension.ListOptions.builder()
-                .andQuery(Queries.equal("spec.school", school)).build();
-        var count = options == null
-            ? extensionClient.countBy(Signup.class, null)
-            : extensionClient.countBy(Signup.class, options);
-        var items = extensionClient.listBy(Signup.class, options,
-            PageRequestImpl.of(page, size, Sort.unsorted()))
-            .map(result -> result.getItems());
-        return Mono.zip(count.defaultIfEmpty(0L), items)
+        // HALO-025：total 与可展示行口径一致（只统计有学校+邮箱的索引行），稳定按 metadata.name 排序
+        var builder = run.halo.app.extension.ListOptions.builder()
+            .andQuery(Queries.all("spec.school"))
+            .andQuery(Queries.all("spec.email"));
+        if (!school.isEmpty()) {
+            builder.andQuery(Queries.equal("spec.school", school.toLowerCase(java.util.Locale.ROOT)));
+        }
+        var options = builder.build();
+        return Mono.zip(
+                extensionClient.countBy(Signup.class, options).defaultIfEmpty(0L),
+                extensionClient.listBy(Signup.class, options,
+                        PageRequestImpl.of(page, size, Sort.by(Sort.Order.asc("metadata.name"))))
+                    .map(result -> result.getItems()))
             .map(tuple -> new StatsMembersView(
                 tuple.getT2().stream()
                     .map(MemberPageAccumulator::toView)

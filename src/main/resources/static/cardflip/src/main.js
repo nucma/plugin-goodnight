@@ -1,4 +1,4 @@
-import { PACK_BRAND, PACK_THEMES, RARITY_META, MASCOT_CONFIG, CARD_POOL, PACKS, deviceId, loadDrawState, recordDraw } from './cards-config.js';
+import { PACK_BRAND, PACK_THEMES, RARITY_META, MASCOT_CONFIG, CARD_POOL, PACKS, POOL_EMPTY, POOL_EMPTY_REASON, deviceId, loadDrawState, recordDraw } from './cards-config.js';
 import { CARD_PALETTE_POOL } from './goodnight-content.js';
 import { createSoundController } from './sound.js';
 // 全站 header 改由主题模板渲染（page_cardflip.html 套 modules/layout），
@@ -634,7 +634,7 @@ function renderGalleryProgress() {
 // 抽卡额度 UI：用尽时卡包置灰提示
 function updateDrawLimitUi() {
   if (!packGrid) return;
-  const exhausted = drawLimitExhausted;
+  const exhausted = POOL_EMPTY || drawLimitExhausted;
   for (const item of fanItems) {
     item.btn.classList.toggle('is-exhausted', exhausted);
   }
@@ -768,6 +768,12 @@ function flyPackToStage(btn, pack) {
 }
 
 function selectPack(pack, sourceBtn) {
+  // HALO-353：公开卡池为空时明确告知原因并阻止抽卡，绝不回退内置假卡冒充真抽
+  if (POOL_EMPTY) {
+    sound.call('click');
+    showPullBanner('暂无可抽的晚安信', POOL_EMPTY_REASON || '当前交换卡池为空，请联系站长确认发信与同意补录', 5000);
+    return;
+  }
   if (drawLimitExhausted) {
     sound.call('click');
     const msg = (drawState && drawState.quotaExhaustedMessage) || '今日抽卡次数已用完，明天再来吧。';
@@ -2477,7 +2483,7 @@ async function sendSelfMailCode() {
   selfMailMsg.textContent = '正在发送验证码…';
   selfMailMsg.className = 'self-mail-msg is-loading';
   try {
-    const url = new URL('/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/signups/mine/send-code', location.origin);
+    const url = new URL('/apis/api.plugin.halo.run/v1alpha1/plugins/PluginGoodnight/my-card/send-code', location.origin);
     const res = await fetch(url, {
       method: 'POST',
       headers: { accept: 'application/json', 'content-type': 'application/json' },
@@ -2782,6 +2788,11 @@ function triggerPackBurst() {
     } else if (r && r.reason === 'quota_exhausted') {
       // 额度已用尽：拉一次最新状态，让卡包置灰
       refreshDrawState();
+    } else if (r && r.reason === 'invalid_card') {
+      // HALO-353：后端明确告知卡已不在公开池，给出可懂提示而不是笼统「额度可能不扣」
+      showPullBanner('卡片已失效', r.message || '这张卡已不在公开交换卡池中，请刷新页面后重试', 4200);
+    } else if (r && (r.reason === 'duplicate_card' || r.reason === 'duplicate_request')) {
+      showPullBanner('提示', r.message || '重复抽卡请求，请重新抽卡', 3200);
     } else if (drawState && drawState.dailyDrawLimit > 0 && pullBanner.hidden) {
       // 上报失败（403/500/网络）：别让用户以为额度已扣 —— 提示一次
       showPullBanner('提示', '抽卡记录上报失败，今日额度可能不会扣减', 3200);
@@ -3598,6 +3609,10 @@ renderPackGallery();
 binderBtn.setAttribute('aria-label', `晚安信册（查看已收录的晚安信，共 ${CARD_POOL.length} 封）`);
 enterFreshPack();
 showPackGallery();
+if (POOL_EMPTY) {
+  // HALO-353：空池首屏即给出明确原因，防止用户误以为卡包可抽
+  showPullBanner('暂无可抽的晚安信', POOL_EMPTY_REASON || '当前交换卡池为空，请联系站长确认发信与同意补录', 6000);
+}
 playFanIntro(); // 首屏摆转盘入场：卡包从弧线左端沿弧线向右依次扫入
 if (!stageLoopPaused) stageRaf = requestAnimationFrame(tick);
 
