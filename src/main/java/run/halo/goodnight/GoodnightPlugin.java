@@ -55,18 +55,20 @@ public class GoodnightPlugin extends BasePlugin {
         // 报名按 email/status/school 建索引：后台去重、按状态筛选、按校墙统计都依赖这几列。
         schemeManager.register(Signup.class, indexSpecs -> {
             indexSpecs.add(IndexSpecs.<Signup, String>single("spec.email", String.class)
-                .indexFunc(signup -> signup.getSpec() == null ? null : trimToNull(signup.getSpec().getEmail())));
+                .indexFunc(signup -> signup.getSpec() == null ? null : lowerTrim(signup.getSpec().getEmail())));
             indexSpecs.add(IndexSpecs.<Signup, String>single("spec.status", String.class)
                 .indexFunc(signup -> signup.getSpec() == null ? null : trimToNull(signup.getSpec().getStatus())));
+            indexSpecs.add(IndexSpecs.<Signup, Boolean>single("spec.exchangeSelected", Boolean.class)
+                .indexFunc(signup -> signup.getSpec() == null ? null : signup.getSpec().getExchangeSelected()));
             indexSpecs.add(IndexSpecs.<Signup, String>single("spec.school", String.class)
-                .indexFunc(signup -> signup.getSpec() == null ? null : trimToNull(signup.getSpec().getSchool())));
+                .indexFunc(signup -> signup.getSpec() == null ? null : lowerTrim(signup.getSpec().getSchool())));
             indexSpecs.add(IndexSpecs.<Signup, String>single("spec.deviceId", String.class)
                 .indexFunc(signup -> signup.getSpec() == null ? null : trimToNull(signup.getSpec().getDeviceId())));
-            // 定向联想与服务端搜索按校墙/昵称索引前缀查，避免全表扫描（HALO-025/291）
+            // 定向联想与服务端搜索按校墙/昵称索引前缀查，索引统一小写以兼容混合大小写记录（HALO-025/291）
             indexSpecs.add(IndexSpecs.<Signup, String>single("spec.wall", String.class)
-                .indexFunc(signup -> signup.getSpec() == null ? null : trimToNull(signup.getSpec().getWall())));
+                .indexFunc(signup -> signup.getSpec() == null ? null : lowerTrim(signup.getSpec().getWall())));
             indexSpecs.add(IndexSpecs.<Signup, String>single("spec.nickname", String.class)
-                .indexFunc(signup -> signup.getSpec() == null ? null : trimToNull(signup.getSpec().getNickname())));
+                .indexFunc(signup -> signup.getSpec() == null ? null : lowerTrim(signup.getSpec().getNickname())));
         });
         // 旧定时任务配置模型（单例资源，独立发信台兼容用）。
         schemeManager.register(GoodnightSchedule.class);
@@ -203,5 +205,10 @@ public class GoodnightPlugin extends BasePlugin {
         }
         var trimmed = value.trim();
         return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private static String lowerTrim(String value) {
+        var trimmed = trimToNull(value);
+        return trimmed == null ? null : trimmed.toLowerCase(java.util.Locale.ROOT);
     }
 }

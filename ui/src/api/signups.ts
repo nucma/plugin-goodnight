@@ -54,11 +54,12 @@ export interface MemberItem {
   };
 }
 
-/** 按安全分页逐页拉取全部成员，不再用单次 size:100 静默截断，也不吞错误为空数组。 */
+/** 按安全分页逐页拉取全部成员，不再用单次 size:100 静默截断，也不吞错误为空数组。
+ *  PluginMembers 公开接口要求 page 为 1..1000000（1 起，HALO-352），不能从 0 开始。 */
 export async function listMembers(): Promise<MemberItem[]> {
   const all: MemberItem[] = [];
   const size = 100;
-  for (let page = 0; ; page++) {
+  for (let page = 1; ; page++) {
     const { data } = await axiosInstance.get(
       "/apis/api.plugin.halo.run/v1alpha1/plugins/PluginMembers/members",
       { params: { page, size } }

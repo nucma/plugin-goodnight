@@ -314,7 +314,10 @@ public class GoodnightConsoleEndpoint implements CustomEndpoint {
                     // 备份用户自定义 cron，避免插件升级重新应用 YAML 时被覆盖回默认值（HALO-045）
                     .flatMap(saved -> {
                         var cron = saved.getSpec() == null ? "" : saved.getSpec().getCron();
-                        return Mono.fromRunnable(() -> cronGuard.backup(cron))
+                        var sendAt = saved.getSpec() == null ? "" : saved.getSpec().getSendAt();
+                        // HALO-288：sendAt 模式 cron 为空时清备份，避免重启旧 cron 复活
+                        var cronForBackup = sendAt == null || sendAt.isBlank() ? cron : "";
+                        return Mono.fromRunnable(() -> cronGuard.backup(cronForBackup))
                             .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
                             .thenReturn(saved);
                     })))

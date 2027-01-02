@@ -32,14 +32,15 @@ public class GoodnightCronGuard {
     public void backup(String cron) {
         var trimmed = safeTrim(cron);
         boolean isDefault = DEFAULT_CRON.equals(trimmed);
-        if (!isDefault && (trimmed.isEmpty() || !CronExpression.isValidExpression(trimmed))) {
+        boolean clearBackup = isDefault || trimmed.isEmpty();
+        if (!clearBackup && !CronExpression.isValidExpression(trimmed)) {
             return;
         }
         try {
             var cm = fetchOrCreate();
             var data = cm.getData() == null
                 ? new java.util.HashMap<String, String>() : new java.util.HashMap<>(cm.getData());
-            if (isDefault) {
+            if (clearBackup) {
                 data.remove(CRON_KEY);
             } else {
                 data.put(CRON_KEY, trimmed);
@@ -56,6 +57,12 @@ public class GoodnightCronGuard {
         var schedule = client.fetch(GoodnightSchedule.class,
             GoodnightScheduleReconciler.SCHEDULE_NAME).orElse(null);
         if (schedule == null || schedule.getSpec() == null) {
+            return;
+        }
+        var sendAt = safeTrim(schedule.getSpec().getSendAt());
+        // HALO-288：sendAt 定时模式不依赖 cron，清掉旧备份防止重启后复活已废弃 cron
+        if (!sendAt.isEmpty()) {
+            backup("");
             return;
         }
         var current = safeTrim(schedule.getSpec().getCron());

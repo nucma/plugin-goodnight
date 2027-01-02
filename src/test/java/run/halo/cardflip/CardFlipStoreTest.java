@@ -146,11 +146,36 @@ class CardFlipStoreTest {
         when(client.fetch(eq(ConfigMap.class), eq(quotaMapName())))
             .thenReturn(Mono.just(quotaCm));
 
+        // HALO-321：幂等命中且明细已含 c1 时不重复追加、不写盘
+        var intact = store.recordDraw("id-a", "c1", "req-1", 5, false).block();
+
+        assertThat(intact.replayed()).isTrue();
+        assertThat(intact.drawn()).containsExactly("c1");
+        verify(client, never()).update(any(ConfigMap.class));
+    }
+
+    @Test
+    void drawIdempotentReplayRepairsMissingDetail() {
+        var client = mock(ReactiveExtensionClient.class);
+        var store = new CardFlipDrawStore(client);
+        var key = drawKey("id-a");
+        var existing = cm(CardFlipDrawStore.CONFIG_MAP_NAME, Map.of(key, "[\"c1\"]"));
+        var quotaCm = cm(quotaMapName(),
+            Map.of(idemKey("id-a"), "[\"" + sha256("req-1") + "\"]", quotaKey("id-a"), "1"));
+        when(client.fetch(eq(ConfigMap.class), eq(CardFlipDrawStore.CONFIG_MAP_NAME)))
+            .thenReturn(Mono.just(existing));
+        when(client.fetch(eq(ConfigMap.class), eq(quotaMapName())))
+            .thenReturn(Mono.just(quotaCm));
+        when(client.update(any(ConfigMap.class)))
+            .thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+
+        // HALO-321：此前 detail 写失败但 quota/idem 已落盘时，重放补写明细而不重复扣额度
         var result = store.recordDraw("id-a", "c2", "req-1", 5, false).block();
 
         assertThat(result.replayed()).isTrue();
-        assertThat(result.drawn()).containsExactly("c1");
-        verify(client, never()).update(any(ConfigMap.class));
+        assertThat(result.drawn()).containsExactly("c1", "c2");
+        assertThat(result.usedToday()).isEqualTo(1);
+        verify(client, times(1)).update(any(ConfigMap.class));
     }
 
     @Test

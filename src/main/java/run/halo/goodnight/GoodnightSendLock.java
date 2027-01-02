@@ -161,9 +161,13 @@ public class GoodnightSendLock {
         try {
             var cm = client.fetch(ConfigMap.class, LEASE_CONFIG_MAP).orElse(null);
             if (cm == null) return true;
-            Lease current = parseLease(cm);
-            if (current != null && current.active(System.currentTimeMillis())) {
-                return false; // 活跃租约不可被人工抢占
+            // HALO-289：损坏租约（非法 JSON / 字段缺失）不能被 parseLease 当成活跃租约挡住重置
+            Lease current = null;
+            if (!isCorruptLeaseData(cm)) {
+                current = parseLease(cm);
+                if (current != null && current.active(System.currentTimeMillis())) {
+                    return false; // 活跃租约不可被人工抢占
+                }
             }
             var data = cm.getData() == null ? new HashMap<String, String>() : new HashMap<>(cm.getData());
             long fence = current == null ? 0L : Math.max(0L, current.fence());
@@ -305,6 +309,22 @@ public class GoodnightSendLock {
         } catch (Exception e) {
             // 损坏数据按活跃租约处理，避免覆盖未知持有者
             return new Lease("corrupt", Long.MAX_VALUE, 0L, "unknown");
+        }
+    }
+
+    private static boolean isCorruptLeaseData(ConfigMap cm) {
+        if (cm == null || cm.getData() == null) {
+            return false;
+        }
+        var raw = cm.getData().get(LEASE_KEY);
+        if (raw == null || raw.isBlank()) {
+            return false;
+        }
+        try {
+            var parsed = MAPPER.readValue(raw, Lease.class);
+            return parsed == null || parsed.token() == null;
+        } catch (Exception e) {
+            return true;
         }
     }
 

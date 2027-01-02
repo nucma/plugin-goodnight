@@ -190,10 +190,12 @@ public class SmtpMailService {
         }
         if (account.isSsl()) {
             props.put("mail.smtp.ssl.enable", "true");
+            props.put("mail.smtp.ssl.checkserveridentity", "true");
         } else if (!Boolean.getBoolean("nucma.mail.allowLoopbackForTests")) {
             // 非 SSL 明文连接一律强制 STARTTLS 升级，防止被降级为明文
             props.put("mail.smtp.starttls.enable", "true");
             props.put("mail.smtp.starttls.required", "true");
+            props.put("mail.smtp.ssl.checkserveridentity", "true");
         }
         // QQ 邮箱要求 HELO 与账号域名一致时可开启；一般无需，留默认。
 
@@ -270,16 +272,30 @@ public class SmtpMailService {
         return thread;
     });
 
-    /** 设置页维护的白名单（与系统属性合并生效，纯内存镜像，随每次读取配置刷新）。 */
-    private static volatile String configuredAllowedSmtpHosts = "";
+    /** 设置页维护的白名单（不可变快照，杜绝静态全局镜像并发竞态，HALO-034）。 */
+    private static volatile java.util.List<String> configuredAllowedSmtpHosts = java.util.List.of();
 
     /** 由设置读取路径调用，把设置页 white list 同步到端点校验。 */
     static void configureAllowedSmtpHosts(String hosts) {
-        configuredAllowedSmtpHosts = hosts == null ? "" : hosts;
+        configuredAllowedSmtpHosts = parseAllowlist(hosts);
+    }
+
+    private static java.util.List<String> parseAllowlist(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return java.util.List.of();
+        }
+        var out = new java.util.ArrayList<String>();
+        for (var part : raw.split(",")) {
+            var entry = part.trim().toLowerCase(java.util.Locale.ROOT);
+            if (!entry.isEmpty()) {
+                out.add(entry);
+            }
+        }
+        return java.util.List.copyOf(out);
     }
 
     /**
-     * 合法内网 SMTP 白名单（逗号分隔主机名，精确匹配或 *.suffix）：
+     * 合法内网 SMTP 白名单（逗号分隔主机名，精确匹配或 *.suffix 按标签段匹配）：
      * 通过系统属性 {@code nucma.mail.allowedSmtpHosts} 或设置页 allowedSmtpHosts 显式授权，
      * 未配置时一律拦截内网（HALO-034）。
      */
@@ -288,19 +304,20 @@ public class SmtpMailService {
             return false;
         }
         String lower = host.toLowerCase(java.util.Locale.ROOT).trim();
-        for (var raw : java.util.List.of(
-            System.getProperty("nucma.mail.allowedSmtpHosts", ""), configuredAllowedSmtpHosts)) {
-            if (raw == null || raw.isBlank()) {
-                continue;
+        var entries = new java.util.ArrayList<String>(parseAllowlist(System.getProperty("nucma.mail.allowedSmtpHosts", "")));
+        entries.addAll(configuredAllowedSmtpHosts);
+        for (var entry : entries) {
+            if (entry.equals(lower)) {
+                return true;
             }
-            for (var part : raw.split(",")) {
-                var entry = part.trim().toLowerCase(java.util.Locale.ROOT);
-                if (entry.isEmpty()) {
-                    continue;
-                }
-                if (entry.equals(lower)
-                    || (entry.startsWith("*.") && lower.endsWith(entry.substring(1)) && lower.length() > entry.length())) {
-                    return true;
+            if (entry.startsWith("*.")) {
+                String suffix = entry.substring(1); // ".example.com"
+                if (lower.endsWith(suffix) && lower.length() > suffix.length()) {
+                    String sub = lower.substring(0, lower.length() - suffix.length());
+                    // 按标签段匹配：*.example.com 命中 a.example.com，不命中 example.com / a.b.example.com
+                    if (sub.matches("[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")) {
+                        return true;
+                    }
                 }
             }
         }
@@ -309,8 +326,24 @@ public class SmtpMailService {
 
     /** DNS 结果短时缓存：慢 DNS 只影响单个主机的首次解析，不放大成所有发信线程长期占满（HALO-212）。 */
     private static final java.util.Map<String, CachedDns> DNS_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final int MAX_DNS_CACHE_ENTRIES = 256;
     private static final long DNS_SUCCESS_TTL_MS = 30_000L;
     private static final long DNS_FAILURE_TTL_MS = 5_000L;
+
+    /** HALO-212：DNS 缓存有界，先清过期再按最早过期淘汰，避免慢 DNS 场景缓存无界增长。 */
+    private static void putDnsCache(String host, CachedDns value, long now) {
+        DNS_CACHE.entrySet().removeIf(e -> e.getValue() == null || e.getValue().expiresAt() <= now);
+        if (DNS_CACHE.size() >= MAX_DNS_CACHE_ENTRIES && !DNS_CACHE.containsKey(host)) {
+            DNS_CACHE.entrySet().stream()
+                .sorted(java.util.Comparator.comparingLong(e -> e.getValue() == null
+                    ? Long.MIN_VALUE : e.getValue().expiresAt()))
+                .limit(DNS_CACHE.size() - MAX_DNS_CACHE_ENTRIES + 1)
+                .map(java.util.Map.Entry::getKey)
+                .toList()
+                .forEach(DNS_CACHE::remove);
+        }
+        DNS_CACHE.put(host, value);
+    }
 
     private record CachedDns(InetAddress[] addresses, long expiresAt, String error) {}
 
@@ -333,21 +366,21 @@ public class SmtpMailService {
         try {
             var addresses = future.get(SMTP_DNS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             if (addresses == null || addresses.length == 0) {
-                DNS_CACHE.put(host, new CachedDns(null, now + DNS_FAILURE_TTL_MS, "无法解析 SMTP 服务器地址"));
+                putDnsCache(host, new CachedDns(null, now + DNS_FAILURE_TTL_MS, "无法解析 SMTP 服务器地址"), now);
                 throw new IllegalArgumentException("无法解析 SMTP 服务器地址");
             }
-            DNS_CACHE.put(host, new CachedDns(addresses, now + DNS_SUCCESS_TTL_MS, null));
+            putDnsCache(host, new CachedDns(addresses, now + DNS_SUCCESS_TTL_MS, null), now);
             return addresses;
         } catch (TimeoutException e) {
             future.cancel(true);
-            DNS_CACHE.put(host, new CachedDns(null, now + DNS_FAILURE_TTL_MS, "解析 SMTP 服务器地址超时"));
+            putDnsCache(host, new CachedDns(null, now + DNS_FAILURE_TTL_MS, "解析 SMTP 服务器地址超时"), now);
             throw new IllegalArgumentException("解析 SMTP 服务器地址超时");
         } catch (InterruptedException e) {
             future.cancel(true);
             Thread.currentThread().interrupt();
             throw new IllegalArgumentException("解析 SMTP 服务器地址被中断");
         } catch (ExecutionException e) {
-            DNS_CACHE.put(host, new CachedDns(null, now + DNS_FAILURE_TTL_MS, "无法解析 SMTP 服务器地址"));
+            putDnsCache(host, new CachedDns(null, now + DNS_FAILURE_TTL_MS, "无法解析 SMTP 服务器地址"), now);
             throw new IllegalArgumentException("无法解析 SMTP 服务器地址");
         }
     }

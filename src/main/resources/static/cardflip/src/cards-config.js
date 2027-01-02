@@ -5,7 +5,7 @@
  * 其余字段仅控制卡包外观与稀有度光环，原仓库角色名与品牌文案已全部替换。
  */
 
-import { GOODNIGHT_CARD_POOL, buildRemoteCardPool } from './goodnight-content.js';
+import { buildRemoteCardPool } from './goodnight-content.js';
 
 export const PACK_BRAND = {
   logo: '晚安计划',
@@ -45,25 +45,32 @@ export const MASCOT_CONFIG = {
   sweat: { x: 63.0, y: 34.0, width: 6.2 },
 };
 
-/* ---------- 卡池：只读拉取 PluginGoodnight 的真实数据（失败/为空回退内置 10 张交换晚安） ---------- */
+/* ---------- 卡池：只读拉取 PluginGoodnight 的真实数据；空池禁止回退内置假卡冒充真抽（HALO-353） ---------- */
 async function loadRemotePool() {
   try {
     // 本文件位于 /cardflip/src/ 下，接口在 /cardflip/api/cards，故用 ../api/cards
     const res = await fetch(new URL('../api/cards', import.meta.url), { headers: { accept: 'application/json' } });
-    if (!res.ok) return null;
+    if (!res.ok) return { cards: [], error: `卡池接口返回 HTTP ${res.status}`, reason: '' };
     const data = await res.json();
     const cards = buildRemoteCardPool(Array.isArray(data?.cards) ? data.cards : []);
-    return cards.length ? cards : null;
+    return {
+      cards,
+      error: cards.length ? '' : '公开交换卡池为空',
+      reason: data?.pool?.emptyReason || '',
+    };
   } catch (err) {
-    console.warn('[cardflip] 远程卡池不可用，回退内置交换晚安：', err && err.message ? err.message : err);
-    return null;
+    console.warn('[cardflip] 远程卡池不可用：', err && err.message ? err.message : err);
+    return { cards: [], error: '卡池接口不可用，请稍后刷新重试', reason: '' };
   }
 }
 
 const remotePool = await loadRemotePool();
 
-export const CARD_SOURCE = remotePool ? 'goodnight' : 'builtin';
-export const CARD_POOL = remotePool || GOODNIGHT_CARD_POOL;
+export const CARD_SOURCE = 'goodnight';
+export const CARD_POOL = remotePool.cards;
+export const POOL_ERROR = remotePool.error;
+export const POOL_EMPTY_REASON = remotePool.reason || remotePool.error;
+export const POOL_EMPTY = CARD_POOL.length === 0;
 
 /* ---------- 抽卡规则与额度（后端 /api/state，前端回退默认） ---------- */
 const DEVICE_KEY = 'cardflip.deviceId';
@@ -183,4 +190,7 @@ function buildPacksFromPool(pool) {
   return packs.length ? packs : BUILTIN_PACKS;
 }
 
-export const PACKS = remotePool ? buildPacksFromPool(remotePool) : BUILTIN_PACKS;
+// 空池时只保留外观皮肤，ids 全空并标记 empty，绝不把内置假卡用于抽卡
+export const PACKS = POOL_EMPTY
+  ? BUILTIN_PACKS.map((p) => ({ ...p, ids: [], empty: true }))
+  : buildPacksFromPool(remotePool.cards);

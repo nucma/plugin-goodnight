@@ -314,16 +314,56 @@ onBeforeUnmount(() => {
   document.removeEventListener("click", closeSchoolDropOnOutside);
 });
 
-async function toggleExchangeConsent(signup: Signup) {
-  const next = !signup.spec.exchangeSelected;
+const resettingSendLock = ref(false);
+function confirmResetSendLock() {
+  if (resettingSendLock.value) return;
+  Dialog.warning({
+    title: "重置损坏发信租约？",
+    description: "仅当没有活跃发信批次且租约数据损坏/过期时生效；活跃批次不会被抢占。",
+    confirmText: "确认重置",
+    onConfirm: async () => {
+      resettingSendLock.value = true;
+      try {
+        await axiosInstance.post("/apis/goodnight.plugin.halo.run/v1alpha1/send-lock/reset");
+        Toast.success("发信租约已重置（若仍有活跃批次则未改动）");
+      } catch (error: any) {
+        Toast.error("重置发信租约失败：" + (error?.response?.data?.message || error?.message || "请稍后重试"));
+      } finally {
+        resettingSendLock.value = false;
+      }
+    },
+  });
+}
+
+const consentBusy = ref<Record<string, boolean>>({});
+async function applyExchangeConsent(signup: Signup, next: boolean) {
+  const key = signup.metadata.name;
+  if (consentBusy.value[key]) return;
+  consentBusy.value[key] = true;
   try {
-    await setExchangeConsent(signup.metadata.name, next);
+    await setExchangeConsent(key, next);
     signup.spec.exchangeSelected = next;
     Toast.success(next ? "已补录卡池公开同意，可进入交换卡池" : "已撤销卡池公开同意");
-  } catch (error) {
+  } catch (error: any) {
     console.error("更新公开同意失败", error);
-    Toast.error("更新公开同意失败，请稍后重试");
+    Toast.error("更新公开同意失败：" + (error?.response?.data?.message || error?.message || "请稍后重试"));
+  } finally {
+    delete consentBusy.value[key];
   }
+}
+
+function toggleExchangeConsent(signup: Signup) {
+  const key = signup.metadata.name;
+  if (consentBusy.value[key]) return;
+  const next = !signup.spec.exchangeSelected;
+  Dialog.warning({
+    title: next ? "补录卡池公开同意？" : "撤销卡池公开同意？",
+    description: next
+      ? `将「${signup.spec.nickname}（${signup.spec.email}）」标记为同意进入交换卡池，仅修改同意字段。`
+      : `将撤销「${signup.spec.nickname}（${signup.spec.email}）」的卡池公开同意，该报名将退出公开交换卡池。`,
+    confirmText: next ? "确认补录" : "确认撤销",
+    onConfirm: () => applyExchangeConsent(signup, next),
+  });
 }
 
 function removeSignup(signup: Signup) {
@@ -1756,46 +1796,65 @@ function schoolPercent(school: string): number {
   return q > 0 ? Math.min(100, Math.round((schoolUsed(school) / q) * 100)) : 0;
 }
 
+function errorReason(error: unknown): string {
+  const anyErr = error as any;
+  const msg = anyErr?.response?.data?.message || anyErr?.response?.data?.detail
+    || anyErr?.response?.data?.error || anyErr?.message || String(error);
+  return String(msg || "未知错误").slice(0, 200);
+}
+
 let settingsSeq = 0;
 async function loadSettings() {
   const seq = ++settingsSeq;
   settingsLoading.value = true;
-  try {
-    const [s, labels, defaults, ms] = await Promise.all([
-      getSettings(),
-      getTextLabels(),
-      getTextDefaults(),
-      listMembers(),
-    ]);
-    if (seq !== settingsSeq) return;
-    settings.value = s;
-    await nextTick();
-    fitAllTextareas();
-    textLabels.value = labels;
-    textDefaults.value = defaults;
-    members.value = ms;
-    if (!s.mailAccounts || s.mailAccounts.length === 0) {
-      s.mailAccounts = [newAccount()];
-    }
-    if (!s.schoolQuotas) {
-      s.schoolQuotas = {};
-    }
-    if (s.shuffleLetters === undefined) {
-      s.shuffleLetters = false;
-    }
-    if (s.allowedSmtpHosts === undefined || s.allowedSmtpHosts === null) {
-      s.allowedSmtpHosts = "";
-    }
-    for (const acc of s.mailAccounts || []) {
-      if (acc.fallback === undefined || acc.fallback === null) acc.fallback = false;
-    }
-    settingsBaseline.value = JSON.stringify(s);
-  } catch (error) {
-    console.error("加载设置失败", error);
-    Toast.error("加载设置失败，请检查插件是否正常启用");
-  } finally {
-    if (seq === settingsSeq) settingsLoading.value = false;
+  // HALO-352：设置本体与成员列表解耦；成员插件停用或分页异常只降级提示，不拖垮整批设置加载
+  const [sResult, labelsResult, defaultsResult, membersResult] = await Promise.allSettled([
+    getSettings(),
+    getTextLabels(),
+    getTextDefaults(),
+    listMembers(),
+  ]);
+  if (seq !== settingsSeq) return;
+  const s = sResult.status === "fulfilled" ? sResult.value : null;
+  if (!s) {
+    const reason = sResult.status === "rejected" ? errorReason(sResult.reason) : "未知错误";
+    console.error("加载设置失败", sResult.status === "rejected" ? sResult.reason : reason);
+    Toast.error("加载设置失败：" + reason);
+    settingsLoading.value = false;
+    return;
   }
+  settings.value = s;
+  await nextTick();
+  if (seq !== settingsSeq) return;
+  fitAllTextareas();
+  if (labelsResult.status === "fulfilled") textLabels.value = labelsResult.value;
+  else console.warn("加载前台文案说明失败", labelsResult.reason);
+  if (defaultsResult.status === "fulfilled") textDefaults.value = defaultsResult.value;
+  else console.warn("加载前台文案默认值失败", defaultsResult.reason);
+  if (membersResult.status === "fulfilled") {
+    members.value = membersResult.value;
+  } else {
+    const reason = errorReason(membersResult.reason);
+    console.warn("加载成员列表失败", membersResult.reason);
+    Toast.warning("成员列表加载失败，校墙白名单勾选暂不可用：" + reason);
+  }
+  if (!s.mailAccounts || s.mailAccounts.length === 0) {
+    s.mailAccounts = [newAccount()];
+  }
+  if (!s.schoolQuotas) {
+    s.schoolQuotas = {};
+  }
+  if (s.shuffleLetters === undefined) {
+    s.shuffleLetters = false;
+  }
+  if (s.allowedSmtpHosts === undefined || s.allowedSmtpHosts === null) {
+    s.allowedSmtpHosts = "";
+  }
+  for (const acc of s.mailAccounts || []) {
+    if (acc.fallback === undefined || acc.fallback === null) acc.fallback = false;
+  }
+  settingsBaseline.value = JSON.stringify(s);
+  settingsLoading.value = false;
 }
 
 async function handleSaveSettings() {
@@ -2423,6 +2482,7 @@ async function handleSendSignupMail() {
           <p class="gn-help">一眼看清报名、名额、任务和发信是否正常。</p>
         </div>
         <div class="gn-spacer"></div>
+        <VButton size="sm" :loading="resettingSendLock" @click="confirmResetSendLock">重置损坏发信租约</VButton>
         <VButton size="sm" :loading="statsLoading" @click="refreshAllForOverview">刷新</VButton>
       </div>
       <div class="gn-overview-grid">
@@ -2515,11 +2575,12 @@ async function handleSendSignupMail() {
                   <button type="button" class="gn-icon-btn" title="单独发邮件" aria-label="单独发邮件" @click="openMailDialog(signup)">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>
                   </button>
-                  <button type="button" class="gn-icon-btn" :title="signup.spec.exchangeSelected ? '撤销卡池公开同意' : '补录卡池公开同意'"
+                  <button type="button" class="gn-icon-btn" :disabled="!!consentBusy[signup.metadata.name]"
+                    :title="signup.spec.exchangeSelected ? '撤销卡池公开同意' : '补录卡池公开同意'"
                     :aria-label="signup.spec.exchangeSelected ? '撤销卡池公开同意' : '补录卡池公开同意'"
                     :style="signup.spec.exchangeSelected ? 'color:#16803c' : ''"
                     @click="toggleExchangeConsent(signup)">
-                    {{ signup.spec.exchangeSelected ? "✓同意" : "未同意" }}
+                    {{ consentBusy[signup.metadata.name] ? "处理中" : (signup.spec.exchangeSelected ? "✓同意" : "未同意") }}
                   </button>
                   <button type="button" class="gn-icon-btn gn-icon-btn--danger" title="删除报名" aria-label="删除报名" @click="removeSignup(signup)">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 10v6M14 10v6"/></svg>
@@ -3683,7 +3744,7 @@ async function handleSendSignupMail() {
           <div class="gn-two-col">
             <div class="gn-field-row">
               <label>站点根地址</label>
-              <input v-model="settings.siteBaseUrl" class="gn-input" placeholder="https://nucma.cn（留空用默认值）" />
+              <input v-model="settings.siteBaseUrl" class="gn-input" placeholder="必填，例如 https://nucma.cn（留空时候补确认链接无法发出）" />
             </div>
             <div class="gn-field-row">
               <label>签名密钥（改后旧链接失效）</label>

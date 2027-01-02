@@ -395,42 +395,58 @@ public class GoodnightSendExecutor {
             new java.util.concurrent.atomic.AtomicInteger();
         private final java.util.concurrent.atomic.AtomicBoolean completed =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+        private final java.util.concurrent.atomic.AtomicInteger failedPersists =
+            new java.util.concurrent.atomic.AtomicInteger();
         private final java.util.concurrent.CountDownLatch drained =
             new java.util.concurrent.CountDownLatch(1);
+        /** 入队与完成标记同一把锁，消除 complete 与 offer 交错导致队列永不被 pump 的竞态（HALO-040/323）。 */
+        private final Object lifecycleLock = new Object();
 
-        /** 队列满时在 boundedElastic 线程上阻塞等待空位，形成背压而不是丢弃任务。 */
-        void offer(Mono<Void> task) {
-            if (completed.get()) return;
+        /** 队列满时在 boundedElastic 线程上阻塞等待空位，形成背压；返回 false 表示未受理（调用方须报错）。 */
+        boolean offer(Mono<Void> task) {
             try {
                 capacity.acquire();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                return;
+                failedPersists.incrementAndGet();
+                return false;
             }
-            if (completed.get()) {
-                capacity.release();
-                return;
+            synchronized (lifecycleLock) {
+                if (completed.get()) {
+                    capacity.release();
+                    failedPersists.incrementAndGet();
+                    return false;
+                }
+                queue.add(task);
             }
-            queue.add(task);
             pump();
+            return true;
         }
 
         void complete() {
-            if (completed.compareAndSet(false, true)) {
+            boolean changed;
+            synchronized (lifecycleLock) {
+                changed = completed.compareAndSet(false, true);
+            }
+            if (changed) {
                 pump();
             }
         }
 
         private void pump() {
             while (slots.tryAcquire()) {
-                var task = queue.poll();
+                Mono<Void> task;
+                synchronized (lifecycleLock) {
+                    task = queue.poll();
+                }
                 if (task == null) {
                     slots.release();
                     break;
                 }
                 inFlight.incrementAndGet();
                 task.onErrorResume(error -> {
-                    log.warn("单封发信落库失败: {}", error.toString());
+                    failedPersists.incrementAndGet();
+                    log.warn("单封发信落库失败（已发但落库未确认）: {}", error.toString());
                     return Mono.empty();
                 })
                     .doFinally(signal -> {
@@ -441,8 +457,10 @@ public class GoodnightSendExecutor {
                     })
                     .subscribe();
             }
-            if (completed.get() && queue.isEmpty() && inFlight.get() == 0) {
-                drained.countDown();
+            synchronized (lifecycleLock) {
+                if (completed.get() && queue.isEmpty() && inFlight.get() == 0) {
+                    drained.countDown();
+                }
             }
         }
 
@@ -455,18 +473,22 @@ public class GoodnightSendExecutor {
             }
         }
 
-        /** 超时后继续等待到全部落完，期间不发完成信号也不释放发信锁。 */
-        void awaitDrainedUninterruptibly() {
-            boolean interrupted = false;
-            while (true) {
-                try {
-                    drained.await();
-                    break;
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                }
+        /** 排空硬上限：超时返回 false 并明确报错，绝不无限持锁（HALO-040/323）。 */
+        boolean awaitDrainedBounded(long millis) {
+            try {
+                return drained.await(millis, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
             }
-            if (interrupted) Thread.currentThread().interrupt();
+        }
+
+        void markFailed() {
+            failedPersists.incrementAndGet();
+        }
+
+        int failed() {
+            return failedPersists.get();
         }
 
         int remaining() {
@@ -476,6 +498,8 @@ public class GoodnightSendExecutor {
 
     /** drain 超时阈值：超过该时长仍报明确错误（但锁保留到落完，不误报完成）。 */
     private static final long PERSIST_DRAIN_TIMEOUT_MS = 60_000L;
+    /** 排空硬上限：存储永挂时最多再等 5 分钟即释放锁并报「已发落库未确认」。 */
+    private static final long PERSIST_DRAIN_HARD_LIMIT_MS = 5L * 60 * 1000;
 
     /** 统一发信：按邮箱去重，逐封出结果立即落库（在下一封间隔之前）。 */
     private Mono<Result> send(List<Signup> signups, String subject, String body,
@@ -492,8 +516,12 @@ public class GoodnightSendExecutor {
         var persistQueue = new PersistQueue();
         var sendMono = mailService.sendBatch(signups, title, bodyText, rawHtml, dedicated, (email, ok) -> {
             if (persisted.add(email)) {
-                persistQueue.offer(
-                    persistOne(emailToSignup.get(email), ok, taskName, title, letterTitle, batchId));
+                boolean accepted = persistQueue.offer(
+                    persistOne(emailToSignup.get(email), ok, taskName, title, letterTitle, batchId,
+                        persistQueue));
+                if (!accepted) {
+                    log.error("已发邮件落库任务未被受理，请人工核对状态（{}）", email);
+                }
             }
         });
         return sendMono.flatMap(sendResult -> {
@@ -501,8 +529,12 @@ public class GoodnightSendExecutor {
             for (var entry : sendResult.outcomes().entrySet()) {
                 var email = normalize(entry.getKey());
                 if (persisted.add(email)) {
-                    persistQueue.offer(persistOne(emailToSignup.get(email),
-                        Boolean.TRUE.equals(entry.getValue()), taskName, title, letterTitle, batchId));
+                    boolean accepted = persistQueue.offer(persistOne(emailToSignup.get(email),
+                        Boolean.TRUE.equals(entry.getValue()), taskName, title, letterTitle, batchId,
+                        persistQueue));
+                    if (!accepted) {
+                        log.error("已发邮件兜底落库任务未被受理，请人工核对状态（{}）", email);
+                    }
                 }
             }
             var result = new Result(sendResult.sent(), sendResult.failed(), emailToSignup.size());
@@ -511,17 +543,27 @@ public class GoodnightSendExecutor {
             return Mono.fromCallable(() -> {
                 boolean onTime = persistQueue.await(PERSIST_DRAIN_TIMEOUT_MS);
                 if (!onTime) {
-                    // 超时：保留锁直到队列真正落完，再报错，绝不误报完成
-                    log.warn("发信落库收尾超过 {}ms，仍有 {} 条待落库，锁保持占用直至落完",
+                    // 超时：保留锁到硬上限，期间继续排空；硬上限后明确报错释放锁，不无限挂起
+                    log.warn("发信落库收尾超过 {}ms，仍有 {} 条待落库，锁继续保留至硬性上限",
                         PERSIST_DRAIN_TIMEOUT_MS, persistQueue.remaining());
-                    persistQueue.awaitDrainedUninterruptibly();
-                    return false;
+                    onTime = persistQueue.awaitDrainedBounded(
+                        Math.max(1000L, PERSIST_DRAIN_HARD_LIMIT_MS - PERSIST_DRAIN_TIMEOUT_MS));
                 }
-                return true;
+                return onTime;
             })
                 .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
-                .flatMap(onTime -> onTime ? Mono.just(result)
-                    : Mono.<Result>error(new IllegalStateException("发信落库收尾超时，请检查存储可用性后重试")));
+                .flatMap(onTime -> {
+                    int failed = persistQueue.failed();
+                    if (failed > 0) {
+                        return Mono.<Result>error(new IllegalStateException(
+                            "已发送 " + result.sent() + " 封，其中 " + failed
+                                + " 封发信状态/记录落库未确认，请核对后台发信记录后补发"));
+                    }
+                    return onTime ? Mono.just(result)
+                        : Mono.<Result>error(new IllegalStateException(
+                            "发信落库收尾超时（仍有 " + persistQueue.remaining()
+                                + " 条已发落库未确认），请核对后台发信记录后补发"));
+                });
         })
             .doOnCancel(() -> Mono.fromRunnable(() -> {
                 persistQueue.complete();
@@ -588,6 +630,12 @@ public class GoodnightSendExecutor {
      */
     private Mono<Void> persistOne(Signup snapshot, boolean ok, String taskName,
                                   String subject, String letterTitle, String batchId) {
+        return persistOne(snapshot, ok, taskName, subject, letterTitle, batchId, null);
+    }
+
+    private Mono<Void> persistOne(Signup snapshot, boolean ok, String taskName,
+                                  String subject, String letterTitle, String batchId,
+                                  PersistQueue queue) {
         if (snapshot == null || snapshot.getMetadata() == null) {
             return Mono.empty();
         }
@@ -597,9 +645,11 @@ public class GoodnightSendExecutor {
         return Mono.<Void>fromCallable(() -> {
             for (int attempt = 0; attempt < 3; attempt++) {
                 try {
-                    // 下游写入校验 fence：旧持有者/已过期租约的迟到回调不得覆盖新批次状态（HALO-045/289）
+                    // 下游写入校验本地 fence 代次 + 持有 token：旧持有者/已过期租约的迟到回调不得覆盖新批次；
+                    // 不再逐封远程读租约（HALO-040/323：读失败静默丢记录），避免把已发记录误丢
                     if (sendLock.currentFence() != activeFence.get()
-                        || !sendLock.isHeldBy(activeToken.get())) {
+                        || activeToken.get() == null
+                        || !activeToken.get().equals(sendLock.currentToken())) {
                         log.warn("发信租约 fence 已变更或已失去持有权，拒绝旧批次写入: {}", name);
                         return null;
                     }
@@ -640,6 +690,7 @@ public class GoodnightSendExecutor {
                 } catch (RuntimeException e) {
                     if (attempt == 2) {
                         log.warn("发信状态/记录落库失败（{}）: {}", name, e.toString());
+                        if (queue != null) queue.markFailed();
                     }
                 }
             }

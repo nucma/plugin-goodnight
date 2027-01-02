@@ -64,7 +64,8 @@ final class GoodnightMcpReadToolProvider implements McpToolProvider {
                 var lim = parseLimit(inv.arguments(), 100, 500);
                 var options = school.isEmpty()
                     ? ListOptions.builder().build()
-                    : ListOptions.builder().andQuery(equal("spec.school", school)).build();
+                    : ListOptions.builder().andQuery(equal("spec.school",
+                        school.toLowerCase(java.util.Locale.ROOT))).build();
                 // 总量只走 countBy，明细只取前 limit 条（take 提前取消分页流），不把全表拉进内存
                 return Mono.zip(
                         client.countBy(Signup.class, null),
